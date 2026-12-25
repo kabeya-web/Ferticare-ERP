@@ -1,0 +1,6 @@
+{
+  "name": "FertiCare ERP",
+  "description": "Multi-tenant business management platform for fertility care clinics, pharmacies, supplement shops, and retail enterprises — Powered by KABEYA.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

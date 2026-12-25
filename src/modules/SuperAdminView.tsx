@@ -1,0 +1,1638 @@
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import {
+  AlertTriangle,
+  BadgeCheck,
+  Bell,
+  Building2,
+  CheckCircle2,
+  CreditCard,
+  Edit3,
+  Eye,
+  Globe,
+  History,
+  KeyRound,
+  LayoutDashboard,
+  LifeBuoy,
+  Plus,
+  RefreshCw,
+  Save,
+  Settings,
+  Sparkles,
+  Users,
+  Wallet,
+  X,
+} from 'lucide-react';
+import { ErpPageHero, ErpStatCard } from '../components/ErpUi';
+import { WebsiteCmsPanel } from './WebsiteCmsPanel';
+import { auth } from '../lib/firebase';
+import {
+  adminCreatePharmacy,
+  adminUpdateTenantFull,
+  adminUpdateTenantSubscription,
+  createPlatformNotification,
+  createSubscriptionPlan,
+  DEFAULT_PLATFORM_SETTINGS,
+  fetchPlatformSettings,
+  listAllSubscriptionPayments,
+  listAllTenantsAdmin,
+  listAllUsersAdmin,
+  listAuditLogs,
+  listPlatformNotifications,
+  listSubscriptionPlans,
+  listSupportTickets,
+  replySupportTicket,
+  reviewSubscriptionPayment,
+  savePlatformSettings,
+  seedDefaultSubscriptionPlans,
+  toggleSubscriptionPlan,
+  updateSubscriptionPlan,
+} from '../lib/firestoreService';
+import {
+  compressImageToDataUrl,
+  formatDate,
+  formatDateTime,
+  formatMoney,
+  isSafeMediaUrl,
+} from '../lib/format';
+import {
+  BUSINESS_TYPE_LABELS,
+  type AuditLog,
+  type BillingCycle,
+  type BusinessType,
+  type PlatformNotification,
+  type PlatformSettings,
+  type SubscriptionPayment,
+  type SubscriptionPlan,
+  type SubscriptionStatus,
+  type SupportTicket,
+  type Tenant,
+  type UserProfile,
+} from '../types/erp';
+
+type AdminTab =
+  | 'dashboard'
+  | 'pharmacies'
+  | 'plans'
+  | 'payments'
+  | 'website'
+  | 'settings'
+  | 'sms'
+  | 'support'
+  | 'audit';
+
+export function SuperAdminView() {
+  const [activeTab, setActiveTab] = useState<AdminTab>('dashboard');
+  const [loading, setLoading] = useState(true);
+  const [saving, setSaving] = useState(false);
+  const [banner, setBanner] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
+
+  const [tenants, setTenants] = useState<Tenant[]>([]);
+  const [users, setUsers] = useState<UserProfile[]>([]);
+  const [plans, setPlans] = useState<SubscriptionPlan[]>([]);
+  const [payments, setPayments] = useState<SubscriptionPayment[]>([]);
+  const [tickets, setTickets] = useState<SupportTicket[]>([]);
+  const [notifications, setNotifications] = useState<PlatformNotification[]>([]);
+  const [auditLogs, setAuditLogs] = useState<AuditLog[]>([]);
+  const [platformSettings, setPlatformSettings] = useState<PlatformSettings>({
+    id: 'default',
+    ...DEFAULT_PLATFORM_SETTINGS,
+    updatedAt: null,
+  });
+
+  // Register Pharmacy Modal
+  const [showCreatePharmacy, setShowCreatePharmacy] = useState(false);
+  const [newShop, setNewShop] = useState({
+    name: '',
+    tagline: '',
+    businessType: 'pharmacy' as BusinessType,
+    ownerId: '',
+    ownerName: '',
+    phone: '',
+    email: '',
+    address: '',
+    region: '',
+    district: '',
+    currency: 'TZS',
+    isPublicStorefront: true,
+    isVerified: false,
+    maxStaffAccounts: 5,
+    subscriptionStatus: 'trial' as SubscriptionStatus,
+    durationDays: 14,
+  });
+
+  // Edit Pharmacy Modal
+  const [editingTenant, setEditingTenant] = useState<Tenant | null>(null);
+  const [editShopForm, setEditShopForm] = useState({
+    name: '',
+    phone: '',
+    address: '',
+    logoUrl: '',
+    isVerified: false,
+    maxStaffAccounts: 5,
+    isPublicStorefront: true,
+  });
+
+  // Plan Create/Edit Modal
+  const [showPlanModal, setShowPlanModal] = useState(false);
+  const [editingPlan, setEditingPlan] = useState<SubscriptionPlan | null>(null);
+  const [planForm, setPlanForm] = useState({
+    name: '',
+    billingCycle: 'monthly' as BillingCycle,
+    price: '50000',
+    currency: 'TZS',
+    durationDays: '30',
+    trialDays: '14',
+    maxProducts: '500',
+    maxEmployees: '5',
+    description: '',
+    featuresText: '',
+    isActive: true,
+  });
+
+  // Payment Proof & Review
+  const [viewProofPayment, setViewProofPayment] = useState<SubscriptionPayment | null>(null);
+  const [reviewNotes, setReviewNotes] = useState<Record<string, string>>({});
+
+  // Platform Settings Form
+  const [psForm, setPsForm] = useState({ ...DEFAULT_PLATFORM_SETTINGS });
+
+  // Platform SMS Form
+  const [platSmsEnabled, setPlatSmsEnabled] = useState(false);
+  const [platSmsSender, setPlatSmsSender] = useState('');
+  const [platSmsToken, setPlatSmsToken] = useState('');
+  const [testingSms, setTestingSms] = useState(false);
+
+  // Support Reply & Broadcast Notice
+  const [ticketReplies, setTicketReplies] = useState<Record<string, string>>({});
+  const [noticeTitle, setNoticeTitle] = useState('');
+  const [noticeMessage, setNoticeMessage] = useState('');
+  const [noticeTarget, setNoticeTarget] = useState('all');
+  const [noticeSeverity, setNoticeSeverity] = useState<'info' | 'warning' | 'urgent'>('info');
+
+  const loadAll = useCallback(async () => {
+    setLoading(true);
+    try {
+      const [tList, uList, pList, payList, tkList, nList, logList, ps] = await Promise.all([
+        listAllTenantsAdmin(),
+        listAllUsersAdmin(),
+        listSubscriptionPlans(true),
+        listAllSubscriptionPayments(),
+        listSupportTickets(true),
+        listPlatformNotifications(true),
+        listAuditLogs(),
+        fetchPlatformSettings(),
+      ]);
+      setTenants(tList);
+      setUsers(uList);
+      setPlans(pList);
+      setPayments(payList);
+      setTickets(tkList);
+      setNotifications(nList);
+      setAuditLogs(logList);
+      setPlatformSettings(ps);
+      setPsForm({
+        platformName: ps.platformName,
+        platformLogoUrl: ps.platformLogoUrl,
+        platformDescription: ps.platformDescription,
+        primaryColor: ps.primaryColor,
+        supportPhone: ps.supportPhone,
+        supportEmail: ps.supportEmail,
+        website: ps.website,
+        mobileMoneyNumber: ps.mobileMoneyNumber,
+        mobileMoneyAccountName: ps.mobileMoneyAccountName,
+        bankAccountNumber: ps.bankAccountNumber,
+        bankName: ps.bankName,
+        bankAccountName: ps.bankAccountName,
+        defaultReceiptBranding: ps.defaultReceiptBranding,
+        platformSmsEnabled: ps.platformSmsEnabled,
+        platformSmsSenderId: ps.platformSmsSenderId,
+        platformSmsHasToken: ps.platformSmsHasToken,
+        platformSmsBalance: ps.platformSmsBalance,
+        platformSmsLastCheckedAt: ps.platformSmsLastCheckedAt,
+      });
+      setPlatSmsEnabled(Boolean(ps.platformSmsEnabled));
+      setPlatSmsSender(ps.platformSmsSenderId || '');
+    } catch (err) {
+      setBanner({ type: 'error', text: err instanceof Error ? err.message : 'Failed to load admin console data.' });
+    } finally {
+      setLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    loadAll();
+  }, [loadAll]);
+
+  const kpis = useMemo(() => {
+    const nowMs = Date.now();
+    const isTenantExpired = (t: Tenant) => {
+      if (t.subscriptionStatus === 'expired' || t.subscriptionStatus === 'suspended') return true;
+      const expMs = t.subscriptionExpiresAt?.toDate ? t.subscriptionExpiresAt.toDate().getTime() : 0;
+      return expMs > 0 && expMs < nowMs;
+    };
+    const expiredShops = tenants.filter(isTenantExpired).length;
+    const activeShops = tenants.filter(
+      (t) => (t.subscriptionStatus === 'active' || t.subscriptionStatus === 'trial') && !isTenantExpired(t)
+    ).length;
+    const verifiedShops = tenants.filter((t) => t.isVerified).length;
+    const pendingPays = payments.filter((p) => p.status === 'pending').length;
+    const approvedRevenue = payments
+      .filter((p) => p.status === 'approved')
+      .reduce((acc, p) => acc + (p.amount || 0), 0);
+    const openTickets = tickets.filter((t) => t.status !== 'resolved').length;
+    const customerAccounts = users.filter((u) => u.role === 'customer').length;
+    const shopStaffAndOwners = users.length - customerAccounts;
+    return {
+      totalShops: tenants.length,
+      activeShops,
+      expiredShops,
+      verifiedShops,
+      totalUsers: users.length,
+      customerAccounts,
+      shopStaffAndOwners,
+      pendingPays,
+      approvedRevenue,
+      openTickets,
+    };
+  }, [tenants, users, payments, tickets]);
+
+  const handleCreatePharmacy = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!newShop.name.trim()) return;
+    setSaving(true);
+    setBanner(null);
+    try {
+      await adminCreatePharmacy({
+        ...newShop,
+        ownerId: newShop.ownerId.trim() || auth.currentUser?.uid || 'admin_created',
+        subscriptionPlanId: plans[0]?.id || 'trial_14d',
+        subscriptionPlanName: newShop.subscriptionStatus === 'trial' ? '14-Day Trial' : plans[0]?.name || 'Monthly',
+      });
+      setShowCreatePharmacy(false);
+      setBanner({ type: 'success', text: `Registered pharmacy "${newShop.name.trim()}".` });
+      await loadAll();
+    } catch (err) {
+      setBanner({ type: 'error', text: err instanceof Error ? err.message : 'Failed to register pharmacy.' });
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleUpdateTenantFull = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!editingTenant) return;
+    setSaving(true);
+    setBanner(null);
+    try {
+      await adminUpdateTenantFull(editingTenant.id, {
+        name: editShopForm.name.trim(),
+        phone: editShopForm.phone.trim(),
+        address: editShopForm.address.trim(),
+        logoUrl: editShopForm.logoUrl,
+        isVerified: editShopForm.isVerified,
+        maxStaffAccounts: Number(editShopForm.maxStaffAccounts) || 5,
+        isPublicStorefront: editShopForm.isPublicStorefront,
+      });
+      setEditingTenant(null);
+      setBanner({ type: 'success', text: `Updated pharmacy "${editShopForm.name.trim()}".` });
+      await loadAll();
+    } catch (err) {
+      setBanner({ type: 'error', text: err instanceof Error ? err.message : 'Update failed.' });
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleSavePlan = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!planForm.name.trim()) return;
+    setSaving(true);
+    setBanner(null);
+    const payload = {
+      name: planForm.name.trim(),
+      billingCycle: planForm.billingCycle,
+      price: Number(planForm.price) || 0,
+      currency: planForm.currency.trim() || 'TZS',
+      durationDays: Number(planForm.durationDays) || 30,
+      trialDays: Number(planForm.trialDays) || 0,
+      maxProducts: Number(planForm.maxProducts) || 500,
+      maxEmployees: Number(planForm.maxEmployees) || 5,
+      features: planForm.featuresText
+        .split('\n')
+        .map((s) => s.trim())
+        .filter(Boolean),
+      description: planForm.description.trim(),
+      isActive: planForm.isActive,
+    };
+    try {
+      if (editingPlan) {
+        await updateSubscriptionPlan(editingPlan.id, payload);
+        setBanner({ type: 'success', text: `Updated subscription plan "${payload.name}".` });
+      } else {
+        await createSubscriptionPlan(payload);
+        setBanner({ type: 'success', text: `Created subscription plan "${payload.name}".` });
+      }
+      setShowPlanModal(false);
+      await loadAll();
+    } catch (err) {
+      setBanner({ type: 'error', text: err instanceof Error ? err.message : 'Failed to save plan.' });
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleSeedPlans = async () => {
+    setSaving(true);
+    setBanner(null);
+    try {
+      await seedDefaultSubscriptionPlans();
+      setBanner({ type: 'success', text: 'Seeded Monthly, Quarterly, Semi-Annual, and Annual TZ plans.' });
+      await loadAll();
+    } catch (err) {
+      setBanner({ type: 'error', text: err instanceof Error ? err.message : 'Seeding failed.' });
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleReviewPayment = async (pay: SubscriptionPayment, decision: 'approved' | 'rejected') => {
+    setSaving(true);
+    setBanner(null);
+    try {
+      const plan = plans.find((p) => p.id === pay.planId);
+      await reviewSubscriptionPayment(
+        pay,
+        decision,
+        reviewNotes[pay.id] || (decision === 'approved' ? 'Verified and extended.' : 'Payment could not be verified.'),
+        plan?.durationDays || 30,
+        plan?.maxEmployees
+      );
+      setBanner({
+        type: 'success',
+        text: `${decision === 'approved' ? 'Approved' : 'Rejected'} payment ${pay.transactionReference} for ${pay.tenantName}.`,
+      });
+      await loadAll();
+    } catch (err) {
+      setBanner({ type: 'error', text: err instanceof Error ? err.message : 'Payment review failed.' });
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleSavePlatformSettings = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setSaving(true);
+    setBanner(null);
+    try {
+      await savePlatformSettings(psForm);
+      setBanner({ type: 'success', text: 'Platform branding and payment instructions saved.' });
+      await loadAll();
+    } catch (err) {
+      setBanner({ type: 'error', text: err instanceof Error ? err.message : 'Failed to save platform settings.' });
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleSavePlatformSms = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const user = auth.currentUser;
+    if (!user) return;
+    setSaving(true);
+    setBanner(null);
+    try {
+      const idToken = await user.getIdToken();
+      const resp = await fetch('/api/admin/sms/config', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${idToken}`,
+        },
+        body: JSON.stringify({
+          platformSmsEnabled: platSmsEnabled,
+          platformSmsSenderId: platSmsSender.trim(),
+          apiToken: platSmsToken.trim(),
+        }),
+      });
+      const data = (await resp.json()) as { saved?: boolean; error?: string };
+      if (!resp.ok) {
+        setBanner({ type: 'error', text: data.error || 'Failed to save platform SMS settings.' });
+        return;
+      }
+      setPlatSmsToken('');
+      setBanner({ type: 'success', text: 'Platform NextSMS configuration saved securely.' });
+      await loadAll();
+    } catch (err) {
+      setBanner({ type: 'error', text: err instanceof Error ? err.message : 'Network error.' });
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleTestPlatformSms = async () => {
+    const user = auth.currentUser;
+    if (!user) return;
+    setTestingSms(true);
+    setBanner(null);
+    try {
+      const idToken = await user.getIdToken();
+      const resp = await fetch('/api/admin/sms/test', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${idToken}`,
+        },
+        body: JSON.stringify({}),
+      });
+      const data = (await resp.json()) as { connected?: boolean; balance?: string; error?: string };
+      if (!resp.ok || !data.connected) {
+        setBanner({ type: 'error', text: data.error || 'Platform NextSMS connection failed.' });
+      } else {
+        setBanner({ type: 'success', text: `Platform NextSMS connected! Balance: ${data.balance}` });
+      }
+      await loadAll();
+    } catch (err) {
+      setBanner({ type: 'error', text: err instanceof Error ? err.message : 'Test failed.' });
+    } finally {
+      setTestingSms(false);
+    }
+  };
+
+  const handleBroadcastNotice = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!noticeTitle.trim() || !noticeMessage.trim()) return;
+    setSaving(true);
+    try {
+      await createPlatformNotification({
+        title: noticeTitle.trim(),
+        message: noticeMessage.trim(),
+        targetTenantId: noticeTarget,
+        severity: noticeSeverity,
+      });
+      setNoticeTitle('');
+      setNoticeMessage('');
+      setBanner({ type: 'success', text: 'Platform notification published.' });
+      await loadAll();
+    } catch (err) {
+      setBanner({ type: 'error', text: err instanceof Error ? err.message : 'Failed to broadcast notice.' });
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  return (
+    <div className="space-y-6 animate-erp-in">
+      <ErpPageHero
+        eyebrow="SUPER ADMIN CONSOLE"
+        title="Platform Administrator Console"
+        subtitle={`${platformSettings.platformName} global control center — manage pharmacies, plans, payments, SMS gateway, and support.`}
+        icon={<LayoutDashboard className="w-4 h-4 text-white" />}
+        meta={
+          <div className="font-mono-num">
+            <strong className="text-white">{kpis.totalShops}</strong> shops ·{' '}
+            <strong className="text-white">{kpis.pendingPays}</strong> pending payments
+          </div>
+        }
+        actions={
+          <button
+            type="button"
+            disabled={loading}
+            onClick={loadAll}
+            className="erp-btn-hero-primary disabled:opacity-50"
+          >
+            <RefreshCw className={`w-4 h-4 ${loading ? 'animate-spin' : ''}`} />
+            Refresh All
+          </button>
+        }
+      />
+
+      {banner && (
+        <div
+          className={`flex items-center justify-between gap-3 px-4 py-3 rounded-xl border text-xs font-medium ${
+            banner.type === 'success'
+              ? 'bg-emerald-50 dark:bg-emerald-950/50 border-emerald-200 dark:border-emerald-800 text-emerald-800 dark:text-emerald-200'
+              : 'bg-rose-50 dark:bg-rose-950/50 border-rose-200 dark:border-rose-800 text-rose-800 dark:text-rose-200'
+          }`}
+        >
+          <span className="inline-flex items-center gap-2">
+            {banner.type === 'success' ? (
+              <CheckCircle2 className="w-4 h-4 shrink-0" />
+            ) : (
+              <AlertTriangle className="w-4 h-4 shrink-0" />
+            )}
+            {banner.text}
+          </span>
+          <button type="button" onClick={() => setBanner(null)} className="underline">
+            Dismiss
+          </button>
+        </div>
+      )}
+
+      {/* Navigation Tabs */}
+      <div className="flex flex-wrap items-center gap-2">
+        {(
+          [
+            { id: 'dashboard', label: 'Dashboard', icon: <LayoutDashboard className="w-3.5 h-3.5" /> },
+            { id: 'pharmacies', label: `Pharmacies (${tenants.length})`, icon: <Building2 className="w-3.5 h-3.5" /> },
+            { id: 'plans', label: `Plans (${plans.length})`, icon: <CreditCard className="w-3.5 h-3.5" /> },
+            {
+              id: 'payments',
+              label: `Payments${kpis.pendingPays > 0 ? ` (${kpis.pendingPays} pending)` : ''}`,
+              icon: <CheckCircle2 className="w-3.5 h-3.5" />,
+            },
+            { id: 'website', label: 'Website & CMS', icon: <Globe className="w-3.5 h-3.5" /> },
+            { id: 'settings', label: 'Platform Settings', icon: <Settings className="w-3.5 h-3.5" /> },
+            { id: 'sms', label: 'Platform SMS', icon: <KeyRound className="w-3.5 h-3.5" /> },
+            {
+              id: 'support',
+              label: `Support & Notices${kpis.openTickets > 0 ? ` (${kpis.openTickets})` : ''}`,
+              icon: <LifeBuoy className="w-3.5 h-3.5" />,
+            },
+            { id: 'audit', label: 'Audit Trail', icon: <History className="w-3.5 h-3.5" /> },
+          ] as const
+        ).map((t) => (
+          <button
+            key={t.id}
+            type="button"
+            onClick={() => setActiveTab(t.id)}
+            className={`inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold rounded-xl transition-colors ${
+              activeTab === t.id
+                ? 'bg-[#132B67] text-white'
+                : 'bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800'
+            }`}
+          >
+            {t.icon}
+            {t.label}
+          </button>
+        ))}
+      </div>
+
+      {/* TAB 1: DASHBOARD */}
+      {activeTab === 'dashboard' && (
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+          <ErpStatCard
+            label="Registered Pharmacies"
+            value={kpis.totalShops.toLocaleString()}
+            sub={`${kpis.verifiedShops} verified on marketplace`}
+            icon={<Building2 className="w-5 h-5" />}
+            featured
+            onClick={() => setActiveTab('pharmacies')}
+          />
+          <ErpStatCard
+            label="Active Subscriptions"
+            value={kpis.activeShops.toLocaleString()}
+            sub={`${plans.filter((p) => p.isActive).length} active plan(s) available`}
+            icon={<CheckCircle2 className="w-5 h-5" />}
+            tone="emerald"
+            onClick={() => setActiveTab('plans')}
+          />
+          <ErpStatCard
+            label="Expired & Suspended"
+            value={kpis.expiredShops.toLocaleString()}
+            sub="Pharmacies needing renewal or action"
+            icon={<AlertTriangle className="w-5 h-5" />}
+            tone="rose"
+            onClick={() => setActiveTab('pharmacies')}
+          />
+          <ErpStatCard
+            label="Pending Payments"
+            value={kpis.pendingPays.toLocaleString()}
+            sub="Subscription proofs awaiting approval"
+            icon={<CreditCard className="w-5 h-5" />}
+            tone="amber"
+            onClick={() => setActiveTab('payments')}
+          />
+          <ErpStatCard
+            label="Approved Revenue"
+            value={formatMoney(kpis.approvedRevenue, 'TZS')}
+            sub={`${payments.filter((p) => p.status === 'approved').length} approved payment(s)`}
+            icon={<Wallet className="w-5 h-5" />}
+            tone="emerald"
+            onClick={() => setActiveTab('payments')}
+          />
+          <ErpStatCard
+            label="Total Users & Customers"
+            value={kpis.totalUsers.toLocaleString()}
+            sub={`${kpis.shopStaffAndOwners} shop users · ${kpis.customerAccounts} customers`}
+            icon={<Users className="w-5 h-5" />}
+            tone="sky"
+          />
+          <ErpStatCard
+            label="Open Support Tickets"
+            value={kpis.openTickets.toLocaleString()}
+            sub={`${tickets.length} total support requests`}
+            icon={<LifeBuoy className="w-5 h-5" />}
+            tone="amber"
+            onClick={() => setActiveTab('support')}
+          />
+          <ErpStatCard
+            label="Platform NextSMS"
+            value={platformSettings.platformSmsEnabled ? 'Enabled' : 'Disabled'}
+            sub={
+              platformSettings.platformSmsBalance
+                ? `Balance: ${platformSettings.platformSmsBalance}`
+                : platformSettings.platformSmsSenderId
+                  ? `Sender: ${platformSettings.platformSmsSenderId}`
+                  : 'Configure in Platform SMS tab'
+            }
+            icon={<KeyRound className="w-5 h-5" />}
+            tone="navy"
+            onClick={() => setActiveTab('sms')}
+          />
+        </div>
+      )}
+
+      {/* TAB 2: PHARMACIES */}
+      {activeTab === 'pharmacies' && (
+        <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-5 shadow-xs space-y-4">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <h3 className="text-sm font-bold text-slate-900 dark:text-white">
+              Registered Shops & Pharmacies ({tenants.length})
+            </h3>
+            <button
+              type="button"
+              onClick={() => setShowCreatePharmacy(true)}
+              className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-white bg-[#132B67] hover:bg-[#0F2557] rounded-xl"
+            >
+              <Plus className="w-3.5 h-3.5" />
+              Register Pharmacy
+            </button>
+          </div>
+
+          <div className="overflow-x-auto">
+            <table className="w-full text-left border-collapse text-xs sm:text-sm">
+              <thead>
+                <tr className="border-b border-slate-200 dark:border-slate-800 text-[11px] font-bold uppercase text-slate-500">
+                  <th className="py-3 px-3">Shop</th>
+                  <th className="py-3 px-3">Plan & Expiry</th>
+                  <th className="py-3 px-3">Status</th>
+                  <th className="py-3 px-3">Verified</th>
+                  <th className="py-3 px-3">Staff Limit</th>
+                  <th className="py-3 px-3 text-right">Admin Actions</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                {tenants.map((t) => (
+                  <tr key={t.id} className="hover:bg-slate-50/70 dark:hover:bg-slate-800/40">
+                    <td className="py-3 px-3">
+                      <div className="font-bold text-slate-900 dark:text-white">{t.name}</div>
+                      <div className="text-[11px] text-slate-500">
+                        {t.ownerName} · {t.phone}
+                      </div>
+                    </td>
+                    <td className="py-3 px-3 text-xs">
+                      <div className="font-semibold">{t.subscriptionPlanName}</div>
+                      <div className="text-slate-500 font-mono-num">Until {formatDate(t.subscriptionExpiresAt)}</div>
+                    </td>
+                    <td className="py-3 px-3">
+                      <span
+                        className={`inline-flex px-2 py-0.5 text-[11px] font-semibold rounded-md capitalize ${
+                          t.subscriptionStatus === 'active'
+                            ? 'bg-emerald-50 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300'
+                            : t.subscriptionStatus === 'suspended'
+                              ? 'bg-rose-50 dark:bg-rose-950/60 text-rose-700 dark:text-rose-300'
+                              : 'bg-amber-50 dark:bg-amber-950/60 text-amber-700 dark:text-amber-300'
+                        }`}
+                      >
+                        {t.subscriptionStatus}
+                      </span>
+                    </td>
+                    <td className="py-3 px-3">
+                      <button
+                        type="button"
+                        disabled={saving}
+                        onClick={async () => {
+                          await adminUpdateTenantFull(t.id, { isVerified: !t.isVerified });
+                          await loadAll();
+                        }}
+                        className={`inline-flex items-center gap-1 px-2 py-1 text-[11px] font-semibold rounded-lg border ${
+                          t.isVerified
+                            ? 'bg-emerald-50 dark:bg-emerald-950/50 text-emerald-700 dark:text-emerald-300 border-emerald-200 dark:border-emerald-800'
+                            : 'bg-slate-50 dark:bg-slate-800 text-slate-500 border-slate-200 dark:border-slate-700'
+                        }`}
+                      >
+                        <BadgeCheck className="w-3.5 h-3.5" />
+                        {t.isVerified ? 'Verified' : 'Verify'}
+                      </button>
+                    </td>
+                    <td className="py-3 px-3 font-mono-num text-xs">{t.maxStaffAccounts || 5}</td>
+                    <td className="py-3 px-3 text-right">
+                      <div className="inline-flex flex-wrap items-center justify-end gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setEditingTenant(t);
+                            setEditShopForm({
+                              name: t.name,
+                              phone: t.phone,
+                              address: t.address,
+                              logoUrl: t.logoUrl || '',
+                              isVerified: Boolean(t.isVerified),
+                              maxStaffAccounts: t.maxStaffAccounts || 5,
+                              isPublicStorefront: Boolean(t.isPublicStorefront),
+                            });
+                          }}
+                          className="p-1.5 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 rounded-lg"
+                          title="Edit shop"
+                        >
+                          <Edit3 className="w-4 h-4" />
+                        </button>
+                        <button
+                          type="button"
+                          disabled={saving}
+                          onClick={async () => {
+                            await adminUpdateTenantSubscription(t.id, {
+                              subscriptionStatus: 'active',
+                              extendDays: 30,
+                            });
+                            setBanner({ type: 'success', text: `Activated & extended ${t.name} by 30 days.` });
+                            await loadAll();
+                          }}
+                          className="px-2.5 py-1 text-[11px] font-semibold text-emerald-700 dark:text-emerald-300 bg-emerald-50 dark:bg-emerald-950/60 rounded-lg"
+                        >
+                          +30d Active
+                        </button>
+                        <button
+                          type="button"
+                          disabled={saving}
+                          onClick={async () => {
+                            const nextSt: SubscriptionStatus =
+                              t.subscriptionStatus === 'suspended' ? 'active' : 'suspended';
+                            await adminUpdateTenantSubscription(t.id, { subscriptionStatus: nextSt });
+                            setBanner({ type: 'success', text: `Set ${t.name} status to ${nextSt}.` });
+                            await loadAll();
+                          }}
+                          className="px-2.5 py-1 text-[11px] font-semibold text-rose-600 bg-rose-50 dark:bg-rose-950/50 rounded-lg"
+                        >
+                          {t.subscriptionStatus === 'suspended' ? 'Reactivate' : 'Suspend'}
+                        </button>
+                      </div>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      )}
+
+      {/* TAB 3: SUBSCRIPTION PLANS */}
+      {activeTab === 'plans' && (
+        <div className="space-y-4">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <h3 className="text-sm font-bold text-slate-900 dark:text-white">
+              Subscription Plans ({plans.length})
+            </h3>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                disabled={saving}
+                onClick={handleSeedPlans}
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-[#132B67] dark:text-sky-300 bg-sky-50 dark:bg-sky-950/60 border border-sky-200 dark:border-sky-800 rounded-xl"
+              >
+                <Sparkles className="w-3.5 h-3.5" />
+                Seed Standard TZ Plans
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setEditingPlan(null);
+                  setPlanForm({
+                    name: '',
+                    billingCycle: 'monthly',
+                    price: '50000',
+                    currency: 'TZS',
+                    durationDays: '30',
+                    trialDays: '14',
+                    maxProducts: '500',
+                    maxEmployees: '5',
+                    description: '',
+                    featuresText: '',
+                    isActive: true,
+                  });
+                  setShowPlanModal(true);
+                }}
+                className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-white bg-[#132B67] hover:bg-[#0F2557] rounded-xl"
+              >
+                <Plus className="w-3.5 h-3.5" />
+                New Plan
+              </button>
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-4">
+            {plans.map((p) => (
+              <div
+                key={p.id}
+                className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-5 shadow-xs flex flex-col justify-between gap-4"
+              >
+                <div className="space-y-2">
+                  <div className="flex items-center justify-between">
+                    <h4 className="font-extrabold text-slate-900 dark:text-white">{p.name}</h4>
+                    <span
+                      className={`px-2 py-0.5 text-[10px] font-bold uppercase rounded ${
+                        p.isActive ? 'bg-emerald-50 text-emerald-700' : 'bg-slate-100 text-slate-500'
+                      }`}
+                    >
+                      {p.isActive ? 'Active' : 'Inactive'}
+                    </span>
+                  </div>
+                  <div className="text-xl font-extrabold font-mono-num text-[#132B67] dark:text-sky-300">
+                    {formatMoney(p.price, p.currency)}
+                  </div>
+                  <div className="text-xs text-slate-500">
+                    {p.durationDays} days · Max {p.maxEmployees} staff · Max {p.maxProducts} products
+                  </div>
+                  <p className="text-xs text-slate-600 dark:text-slate-300">{p.description}</p>
+                </div>
+
+                <div className="flex items-center gap-2 pt-3 border-t border-slate-100 dark:border-slate-800">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setEditingPlan(p);
+                      setPlanForm({
+                        name: p.name,
+                        billingCycle: p.billingCycle,
+                        price: String(p.price),
+                        currency: p.currency,
+                        durationDays: String(p.durationDays),
+                        trialDays: String(p.trialDays ?? 0),
+                        maxProducts: String(p.maxProducts),
+                        maxEmployees: String(p.maxEmployees),
+                        description: p.description,
+                        featuresText: (p.features || []).join('\n'),
+                        isActive: p.isActive,
+                      });
+                      setShowPlanModal(true);
+                    }}
+                    className="flex-1 py-1.5 text-xs font-semibold text-[#132B67] dark:text-sky-300 bg-sky-50 dark:bg-sky-950/60 rounded-lg"
+                  >
+                    Edit
+                  </button>
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      await toggleSubscriptionPlan(p.id, !p.isActive);
+                      await loadAll();
+                    }}
+                    className="flex-1 py-1.5 text-xs font-semibold text-slate-600 dark:text-slate-300 bg-slate-100 dark:bg-slate-800 rounded-lg"
+                  >
+                    {p.isActive ? 'Disable' : 'Enable'}
+                  </button>
+                </div>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+
+      {/* TAB 4: SUBSCRIPTION PAYMENTS */}
+      {activeTab === 'payments' && (
+        <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-5 shadow-xs overflow-x-auto">
+          <table className="w-full text-left border-collapse text-xs sm:text-sm">
+            <thead>
+              <tr className="border-b border-slate-200 dark:border-slate-800 text-[11px] font-bold uppercase text-slate-500">
+                <th className="py-3 px-3">Date</th>
+                <th className="py-3 px-3">Shop</th>
+                <th className="py-3 px-3">Plan & Amount</th>
+                <th className="py-3 px-3">Reference</th>
+                <th className="py-3 px-3">Proof</th>
+                <th className="py-3 px-3">Status</th>
+                <th className="py-3 px-3 text-right">Review</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+              {payments.length === 0 ? (
+                <tr>
+                  <td colSpan={7} className="py-10 text-center text-slate-500">
+                    No subscription payments submitted yet.
+                  </td>
+                </tr>
+              ) : (
+                payments.map((pay) => (
+                  <tr key={pay.id}>
+                    <td className="py-3 px-3 text-xs text-slate-500 whitespace-nowrap">{formatDateTime(pay.createdAt)}</td>
+                    <td className="py-3 px-3 font-semibold text-slate-900 dark:text-white">{pay.tenantName}</td>
+                    <td className="py-3 px-3">
+                      <div className="font-semibold">{pay.planName}</div>
+                      <div className="font-mono-num text-xs text-slate-500">{formatMoney(pay.amount, pay.currency)}</div>
+                    </td>
+                    <td className="py-3 px-3 font-mono-num text-xs">{pay.transactionReference}</td>
+                    <td className="py-3 px-3">
+                      {pay.proofUrl && isSafeMediaUrl(pay.proofUrl) ? (
+                        <button
+                          type="button"
+                          onClick={() => setViewProofPayment(pay)}
+                          className="inline-flex items-center gap-1 text-xs font-semibold text-sky-600 hover:underline"
+                        >
+                          <Eye className="w-3.5 h-3.5" />
+                          View Proof
+                        </button>
+                      ) : (
+                        '—'
+                      )}
+                    </td>
+                    <td className="py-3 px-3">
+                      <span
+                        className={`inline-flex px-2 py-0.5 text-[11px] font-semibold rounded-md capitalize ${
+                          pay.status === 'approved'
+                            ? 'bg-emerald-50 text-emerald-700'
+                            : pay.status === 'rejected'
+                              ? 'bg-rose-50 text-rose-700'
+                              : 'bg-amber-50 text-amber-700'
+                        }`}
+                      >
+                        {pay.status}
+                      </span>
+                    </td>
+                    <td className="py-3 px-3 text-right">
+                      {pay.status === 'pending' ? (
+                        <div className="flex flex-col items-end gap-1.5">
+                          <input
+                            type="text"
+                            value={reviewNotes[pay.id] || ''}
+                            onChange={(e) => setReviewNotes((prev) => ({ ...prev, [pay.id]: e.target.value }))}
+                            placeholder="Optional note..."
+                            className="w-40 px-2 py-1 text-[11px] bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-lg"
+                          />
+                          <div className="flex gap-1.5">
+                            <button
+                              type="button"
+                              disabled={saving}
+                              onClick={() => handleReviewPayment(pay, 'approved')}
+                              className="px-2.5 py-1 text-[11px] font-semibold text-white bg-emerald-600 hover:bg-emerald-700 rounded-lg"
+                            >
+                              Approve
+                            </button>
+                            <button
+                              type="button"
+                              disabled={saving}
+                              onClick={() => handleReviewPayment(pay, 'rejected')}
+                              className="px-2.5 py-1 text-[11px] font-semibold text-white bg-rose-600 hover:bg-rose-700 rounded-lg"
+                            >
+                              Reject
+                            </button>
+                          </div>
+                        </div>
+                      ) : (
+                        <span className="text-xs text-slate-500">{pay.adminNotes || 'Reviewed'}</span>
+                      )}
+                    </td>
+                  </tr>
+                ))
+              )}
+            </tbody>
+          </table>
+        </div>
+      )}
+
+      {/* TAB 5: PLATFORM SETTINGS */}
+      {activeTab === 'settings' && (
+        <form
+          onSubmit={handleSavePlatformSettings}
+          className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-6 shadow-xs max-w-3xl space-y-4"
+        >
+          <h3 className="text-sm font-bold text-slate-900 dark:text-white">
+            Global Platform Branding & Billing Accounts
+          </h3>
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+            <div>
+              <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">Platform name</label>
+              <input
+                type="text"
+                value={psForm.platformName}
+                onChange={(e) => setPsForm({ ...psForm, platformName: e.target.value })}
+                className="w-full px-3 py-2 text-sm bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl"
+              />
+            </div>
+            <div>
+              <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">Default receipt branding</label>
+              <input
+                type="text"
+                value={psForm.defaultReceiptBranding}
+                onChange={(e) => setPsForm({ ...psForm, defaultReceiptBranding: e.target.value })}
+                className="w-full px-3 py-2 text-sm bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl"
+              />
+            </div>
+            <div>
+              <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">Support phone</label>
+              <input
+                type="text"
+                value={psForm.supportPhone}
+                onChange={(e) => setPsForm({ ...psForm, supportPhone: e.target.value })}
+                className="w-full px-3 py-2 text-sm bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl"
+              />
+            </div>
+            <div>
+              <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">Support email</label>
+              <input
+                type="email"
+                value={psForm.supportEmail}
+                onChange={(e) => setPsForm({ ...psForm, supportEmail: e.target.value })}
+                className="w-full px-3 py-2 text-sm bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl"
+              />
+            </div>
+            <div>
+              <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">Mobile Money Number</label>
+              <input
+                type="text"
+                value={psForm.mobileMoneyNumber}
+                onChange={(e) => setPsForm({ ...psForm, mobileMoneyNumber: e.target.value })}
+                className="w-full px-3 py-2 text-sm font-mono-num bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl"
+              />
+            </div>
+            <div>
+              <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">Mobile Money Account Name</label>
+              <input
+                type="text"
+                value={psForm.mobileMoneyAccountName}
+                onChange={(e) => setPsForm({ ...psForm, mobileMoneyAccountName: e.target.value })}
+                className="w-full px-3 py-2 text-sm bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl"
+              />
+            </div>
+            <div>
+              <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">Bank Name</label>
+              <input
+                type="text"
+                value={psForm.bankName}
+                onChange={(e) => setPsForm({ ...psForm, bankName: e.target.value })}
+                className="w-full px-3 py-2 text-sm bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl"
+              />
+            </div>
+            <div>
+              <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">Bank Account Number</label>
+              <input
+                type="text"
+                value={psForm.bankAccountNumber}
+                onChange={(e) => setPsForm({ ...psForm, bankAccountNumber: e.target.value })}
+                className="w-full px-3 py-2 text-sm font-mono-num bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl"
+              />
+            </div>
+            <div className="sm:col-span-2">
+              <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">Bank Account Name</label>
+              <input
+                type="text"
+                value={psForm.bankAccountName}
+                onChange={(e) => setPsForm({ ...psForm, bankAccountName: e.target.value })}
+                className="w-full px-3 py-2 text-sm bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl"
+              />
+            </div>
+          </div>
+          <div className="flex justify-end pt-2">
+            <button
+              type="submit"
+              disabled={saving}
+              className="inline-flex items-center gap-2 px-5 py-2.5 text-xs font-semibold text-white bg-[#132B67] hover:bg-[#0F2557] rounded-xl"
+            >
+              <Save className="w-4 h-4" />
+              {saving ? 'Saving...' : 'Save Platform Settings'}
+            </button>
+          </div>
+        </form>
+      )}
+
+      {/* TAB 6: PLATFORM SMS */}
+      {activeTab === 'sms' && (
+        <form
+          onSubmit={handleSavePlatformSms}
+          className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-6 shadow-xs max-w-2xl space-y-5"
+        >
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div>
+              <h3 className="text-sm font-bold text-slate-900 dark:text-white">Platform NextSMS API v2 Gateway</h3>
+              <p className="text-xs text-slate-500 mt-0.5">
+                Optional shared NextSMS gateway for shops opting into Platform SMS Service.
+              </p>
+            </div>
+            <button
+              type="button"
+              disabled={testingSms}
+              onClick={handleTestPlatformSms}
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-[#132B67] dark:text-sky-300 bg-sky-50 dark:bg-sky-950/60 border border-sky-200 dark:border-sky-800 rounded-xl"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${testingSms ? 'animate-spin' : ''}`} />
+              Test Balance
+            </button>
+          </div>
+
+          <div className="grid grid-cols-2 gap-3 text-xs p-3.5 rounded-xl bg-slate-50 dark:bg-slate-800/60">
+            <div>
+              <div className="text-slate-500">Live Balance</div>
+              <div className="font-bold font-mono-num text-emerald-700 dark:text-emerald-400 mt-0.5">
+                {platformSettings.platformSmsBalance || '—'}
+              </div>
+            </div>
+            <div>
+              <div className="text-slate-500">Last Checked</div>
+              <div className="font-semibold mt-0.5">
+                {platformSettings.platformSmsLastCheckedAt
+                  ? formatDateTime(platformSettings.platformSmsLastCheckedAt)
+                  : 'Never'}
+              </div>
+            </div>
+          </div>
+
+          <div>
+            <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
+              Default Platform Sender ID
+            </label>
+            <input
+              type="text"
+              value={platSmsSender}
+              onChange={(e) => setPlatSmsSender(e.target.value)}
+              placeholder="e.g. FERTICARE"
+              className="w-full px-3 py-2 text-sm bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl"
+            />
+          </div>
+
+          <div>
+            <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
+              Platform NextSMS Bearer Token {platformSettings.platformSmsHasToken ? '(Saved — enter to replace)' : ''}
+            </label>
+            <input
+              type="password"
+              autoComplete="new-password"
+              value={platSmsToken}
+              onChange={(e) => setPlatSmsToken(e.target.value)}
+              placeholder={platformSettings.platformSmsHasToken ? '••••••••••••••••' : 'Paste NextSMS API v2 token'}
+              className="w-full px-3 py-2 text-sm bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl"
+            />
+          </div>
+
+          <label className="flex items-center gap-2.5 text-xs font-semibold text-slate-800 dark:text-slate-200 cursor-pointer">
+            <input
+              type="checkbox"
+              checked={platSmsEnabled}
+              onChange={(e) => setPlatSmsEnabled(e.target.checked)}
+              className="rounded text-[#132B67]"
+            />
+            Allow shops to select &quot;Use Platform SMS Service&quot;
+          </label>
+
+          <div className="flex justify-end">
+            <button
+              type="submit"
+              disabled={saving}
+              className="inline-flex items-center gap-2 px-5 py-2 text-xs font-semibold text-white bg-[#132B67] hover:bg-[#0F2557] rounded-xl"
+            >
+              <Save className="w-4 h-4" />
+              Save Platform SMS Config
+            </button>
+          </div>
+        </form>
+      )}
+
+      {/* TAB 7: SUPPORT & NOTICES */}
+      {activeTab === 'support' && (
+        <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+          <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-5 shadow-xs space-y-4">
+            <h3 className="text-sm font-bold text-slate-900 dark:text-white">
+              Support Tickets ({tickets.length})
+            </h3>
+            {tickets.length === 0 ? (
+              <p className="text-xs text-slate-500 py-8 text-center">No support tickets.</p>
+            ) : (
+              tickets.map((tk) => (
+                <div key={tk.id} className="p-4 rounded-xl border border-slate-200 dark:border-slate-800 space-y-2 text-xs">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="font-bold text-slate-900 dark:text-white">
+                      {tk.subject} — <span className="text-[#132B67] dark:text-sky-300">{tk.tenantName}</span>
+                    </span>
+                    <span className="uppercase text-[10px] font-bold px-2 py-0.5 rounded bg-slate-100 dark:bg-slate-800">
+                      {tk.status}
+                    </span>
+                  </div>
+                  <p className="text-slate-600 dark:text-slate-300">{tk.message}</p>
+                  <textarea
+                    rows={2}
+                    value={ticketReplies[tk.id] ?? tk.adminReply ?? ''}
+                    onChange={(e) => setTicketReplies((prev) => ({ ...prev, [tk.id]: e.target.value }))}
+                    placeholder="Write admin reply..."
+                    className="w-full px-3 py-1.5 text-xs bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-lg"
+                  />
+                  <div className="flex justify-end gap-2">
+                    <button
+                      type="button"
+                      disabled={saving}
+                      onClick={async () => {
+                        await replySupportTicket(tk.id, 'in_progress', ticketReplies[tk.id] ?? tk.adminReply ?? '');
+                        await loadAll();
+                      }}
+                      className="px-3 py-1 text-[11px] font-semibold bg-amber-50 text-amber-700 rounded-lg"
+                    >
+                      In Progress
+                    </button>
+                    <button
+                      type="button"
+                      disabled={saving}
+                      onClick={async () => {
+                        await replySupportTicket(tk.id, 'resolved', ticketReplies[tk.id] ?? tk.adminReply ?? 'Resolved');
+                        await loadAll();
+                      }}
+                      className="px-3 py-1 text-[11px] font-semibold text-white bg-emerald-600 rounded-lg"
+                    >
+                      Reply & Resolve
+                    </button>
+                  </div>
+                </div>
+              ))
+            )}
+          </div>
+
+          <div className="space-y-6">
+            <form
+              onSubmit={handleBroadcastNotice}
+              className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-5 shadow-xs space-y-3.5"
+            >
+              <h3 className="text-sm font-bold text-slate-900 dark:text-white flex items-center gap-2">
+                <Bell className="w-4 h-4 text-[#132B67] dark:text-sky-400" />
+                Broadcast Platform Notification
+              </h3>
+              <input
+                type="text"
+                required
+                value={noticeTitle}
+                onChange={(e) => setNoticeTitle(e.target.value)}
+                placeholder="Announcement title"
+                className="w-full px-3 py-2 text-sm bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl"
+              />
+              <div className="grid grid-cols-2 gap-3">
+                <select
+                  value={noticeTarget}
+                  onChange={(e) => setNoticeTarget(e.target.value)}
+                  className="px-3 py-2 text-xs bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl"
+                >
+                  <option value="all">All Pharmacies</option>
+                  {tenants.map((t) => (
+                    <option key={t.id} value={t.id}>
+                      {t.name}
+                    </option>
+                  ))}
+                </select>
+                <select
+                  value={noticeSeverity}
+                  onChange={(e) => setNoticeSeverity(e.target.value as 'info' | 'warning' | 'urgent')}
+                  className="px-3 py-2 text-xs bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl"
+                >
+                  <option value="info">Info</option>
+                  <option value="warning">Warning</option>
+                  <option value="urgent">Urgent</option>
+                </select>
+              </div>
+              <textarea
+                rows={3}
+                required
+                value={noticeMessage}
+                onChange={(e) => setNoticeMessage(e.target.value)}
+                placeholder="Write announcement message..."
+                className="w-full px-3 py-2 text-sm bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl"
+              />
+              <button
+                type="submit"
+                disabled={saving}
+                className="px-5 py-2 text-xs font-semibold text-white bg-[#132B67] hover:bg-[#0F2557] rounded-xl"
+              >
+                Publish Notice
+              </button>
+            </form>
+
+            <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-5 shadow-xs space-y-2">
+              <h4 className="text-xs font-bold uppercase text-slate-500">Recent Broadcasts ({notifications.length})</h4>
+              {notifications.slice(0, 6).map((n) => (
+                <div key={n.id} className="p-3 rounded-xl bg-slate-50 dark:bg-slate-800/60 text-xs">
+                  <div className="font-bold text-slate-900 dark:text-white">{n.title}</div>
+                  <div className="text-slate-600 dark:text-slate-300 mt-0.5">{n.message}</div>
+                </div>
+              ))}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* TAB 8: GLOBAL AUDIT TRAIL */}
+      {activeTab === 'audit' && (
+        <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-5 shadow-xs overflow-x-auto">
+          <table className="w-full text-left border-collapse text-xs">
+            <thead>
+              <tr className="border-b border-slate-200 dark:border-slate-800 text-[11px] font-bold uppercase text-slate-500">
+                <th className="py-2.5 px-3">When</th>
+                <th className="py-2.5 px-3">Action</th>
+                <th className="py-2.5 px-3">Summary</th>
+                <th className="py-2.5 px-3">Actor</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+              {auditLogs.map((l) => (
+                <tr key={l.id}>
+                  <td className="py-2.5 px-3 font-mono-num text-slate-500 whitespace-nowrap">{formatDateTime(l.createdAt)}</td>
+                  <td className="py-2.5 px-3 font-mono-num font-bold text-[#132B67] dark:text-sky-300">{l.action}</td>
+                  <td className="py-2.5 px-3 text-slate-800 dark:text-slate-200">{l.summary}</td>
+                  <td className="py-2.5 px-3 text-slate-500">{l.actorEmail}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
+
+      {/* TAB 9: PUBLIC WEBSITE & HOMEPAGE CMS */}
+      {activeTab === 'website' && (
+        <WebsiteCmsPanel onJumpToPlans={() => setActiveTab('plans')} />
+      )}
+
+      {/* Register Pharmacy Modal */}
+      {showCreatePharmacy && (
+        <div className="fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-4">
+          <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-2xl w-full max-w-lg max-h-[90vh] overflow-y-auto p-6 shadow-2xl space-y-4">
+            <div className="flex items-center justify-between">
+              <h3 className="text-base font-bold text-slate-900 dark:text-white">Register New Pharmacy</h3>
+              <button type="button" onClick={() => setShowCreatePharmacy(false)} className="text-slate-400">
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+            <form onSubmit={handleCreatePharmacy} className="space-y-3 text-xs">
+              <input
+                type="text"
+                required
+                placeholder="Shop / Pharmacy Name *"
+                value={newShop.name}
+                onChange={(e) => setNewShop({ ...newShop, name: e.target.value })}
+                className="w-full px-3 py-2 text-sm bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl"
+              />
+              <div className="grid grid-cols-2 gap-3">
+                <select
+                  value={newShop.businessType}
+                  onChange={(e) => setNewShop({ ...newShop, businessType: e.target.value as BusinessType })}
+                  className="px-3 py-2 bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl"
+                >
+                  {(Object.keys(BUSINESS_TYPE_LABELS) as BusinessType[]).map((bt) => (
+                    <option key={bt} value={bt}>{BUSINESS_TYPE_LABELS[bt]}</option>
+                  ))}
+                </select>
+                <input
+                  type="text"
+                  required
+                  placeholder="Owner Name *"
+                  value={newShop.ownerName}
+                  onChange={(e) => setNewShop({ ...newShop, ownerName: e.target.value })}
+                  className="px-3 py-2 bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl"
+                />
+                <input
+                  type="tel"
+                  placeholder="Phone"
+                  value={newShop.phone}
+                  onChange={(e) => setNewShop({ ...newShop, phone: e.target.value })}
+                  className="px-3 py-2 bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl"
+                />
+                <input
+                  type="email"
+                  placeholder="Email"
+                  value={newShop.email}
+                  onChange={(e) => setNewShop({ ...newShop, email: e.target.value })}
+                  className="px-3 py-2 bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl"
+                />
+              </div>
+              <input
+                type="text"
+                placeholder="Address"
+                value={newShop.address}
+                onChange={(e) => setNewShop({ ...newShop, address: e.target.value })}
+                className="w-full px-3 py-2 bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl"
+              />
+              <div className="grid grid-cols-2 gap-3">
+                <input
+                  type="number"
+                  min={1}
+                  placeholder="Max staff"
+                  value={newShop.maxStaffAccounts}
+                  onChange={(e) => setNewShop({ ...newShop, maxStaffAccounts: Number(e.target.value) })}
+                  className="px-3 py-2 bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl"
+                />
+                <input
+                  type="number"
+                  min={1}
+                  placeholder="Duration days"
+                  value={newShop.durationDays}
+                  onChange={(e) => setNewShop({ ...newShop, durationDays: Number(e.target.value) })}
+                  className="px-3 py-2 bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl"
+                />
+              </div>
+              <label className="flex items-center gap-2">
+                <input
+                  type="checkbox"
+                  checked={newShop.isVerified}
+                  onChange={(e) => setNewShop({ ...newShop, isVerified: e.target.checked })}
+                />
+                Mark as Verified Pharmacy
+              </label>
+              <div className="flex justify-end gap-2 pt-2">
+                <button type="button" onClick={() => setShowCreatePharmacy(false)} className="px-4 py-2 text-slate-500">Cancel</button>
+                <button type="submit" disabled={saving} className="px-5 py-2 font-semibold text-white bg-[#132B67] rounded-xl">
+                  Create Pharmacy
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* Edit Pharmacy Modal */}
+      {editingTenant && (
+        <div className="fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-4">
+          <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-2xl w-full max-w-md p-6 shadow-2xl space-y-4">
+            <div className="flex items-center justify-between">
+              <h3 className="text-base font-bold text-slate-900 dark:text-white">Edit Pharmacy — {editingTenant.name}</h3>
+              <button type="button" onClick={() => setEditingTenant(null)} className="text-slate-400">
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+            <form onSubmit={handleUpdateTenantFull} className="space-y-3 text-xs">
+              <input
+                type="text"
+                required
+                value={editShopForm.name}
+                onChange={(e) => setEditShopForm({ ...editShopForm, name: e.target.value })}
+                placeholder="Shop name"
+                className="w-full px-3 py-2 text-sm bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl"
+              />
+              <input
+                type="tel"
+                value={editShopForm.phone}
+                onChange={(e) => setEditShopForm({ ...editShopForm, phone: e.target.value })}
+                placeholder="Phone"
+                className="w-full px-3 py-2 text-sm bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl"
+              />
+              <input
+                type="text"
+                value={editShopForm.address}
+                onChange={(e) => setEditShopForm({ ...editShopForm, address: e.target.value })}
+                placeholder="Address"
+                className="w-full px-3 py-2 text-sm bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl"
+              />
+              <div>
+                <label className="block mb-1 font-semibold">Max Staff Accounts</label>
+                <input
+                  type="number"
+                  min={1}
+                  value={editShopForm.maxStaffAccounts}
+                  onChange={(e) => setEditShopForm({ ...editShopForm, maxStaffAccounts: Number(e.target.value) })}
+                  className="w-full px-3 py-2 text-sm bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl"
+                />
+              </div>
+              <div>
+                <label className="block mb-1 font-semibold">Upload Shop Logo</label>
+                <input
+                  type="file"
+                  accept="image/*"
+                  onChange={async (e) => {
+                    const f = e.target.files?.[0];
+                    if (f) {
+                      const url = await compressImageToDataUrl(f, 360, 0.8);
+                      setEditShopForm((prev) => ({ ...prev, logoUrl: url }));
+                    }
+                  }}
+                />
+              </div>
+              <label className="flex items-center gap-2">
+                <input
+                  type="checkbox"
+                  checked={editShopForm.isVerified}
+                  onChange={(e) => setEditShopForm({ ...editShopForm, isVerified: e.target.checked })}
+                />
+                Verified Pharmacy Badge
+              </label>
+              <label className="flex items-center gap-2">
+                <input
+                  type="checkbox"
+                  checked={editShopForm.isPublicStorefront}
+                  onChange={(e) => setEditShopForm({ ...editShopForm, isPublicStorefront: e.target.checked })}
+                />
+                Listed in FertiCare Marketplace
+              </label>
+              <div className="flex justify-end gap-2 pt-2">
+                <button type="button" onClick={() => setEditingTenant(null)} className="px-4 py-2 text-slate-500">Cancel</button>
+                <button type="submit" disabled={saving} className="px-5 py-2 font-semibold text-white bg-[#132B67] rounded-xl">
+                  Save Changes
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* Create / Edit Plan Modal */}
+      {showPlanModal && (
+        <div className="fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-4">
+          <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-2xl w-full max-w-lg max-h-[90vh] overflow-y-auto p-6 shadow-2xl space-y-4">
+            <div className="flex items-center justify-between">
+              <h3 className="text-base font-bold text-slate-900 dark:text-white">
+                {editingPlan ? `Edit Plan — ${editingPlan.name}` : 'Create Subscription Plan'}
+              </h3>
+              <button type="button" onClick={() => setShowPlanModal(false)} className="text-slate-400">
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+            <form onSubmit={handleSavePlan} className="space-y-3 text-xs">
+              <div className="grid grid-cols-2 gap-3">
+                <input
+                  type="text"
+                  required
+                  placeholder="Plan name *"
+                  value={planForm.name}
+                  onChange={(e) => setPlanForm({ ...planForm, name: e.target.value })}
+                  className="px-3 py-2 text-sm bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl"
+                />
+                <select
+                  value={planForm.billingCycle}
+                  onChange={(e) => setPlanForm({ ...planForm, billingCycle: e.target.value as BillingCycle })}
+                  className="px-3 py-2 bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl"
+                >
+                  <option value="monthly">Monthly</option>
+                  <option value="quarterly">Quarterly</option>
+                  <option value="semi_annual">Semi-Annual</option>
+                  <option value="annual">Annual</option>
+                </select>
+                <input
+                  type="number"
+                  required
+                  placeholder="Price"
+                  value={planForm.price}
+                  onChange={(e) => setPlanForm({ ...planForm, price: e.target.value })}
+                  className="px-3 py-2 font-mono-num bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl"
+                />
+                <input
+                  type="number"
+                  required
+                  placeholder="Duration days"
+                  value={planForm.durationDays}
+                  onChange={(e) => setPlanForm({ ...planForm, durationDays: e.target.value })}
+                  className="px-3 py-2 font-mono-num bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl"
+                />
+                <input
+                  type="number"
+                  required
+                  placeholder="Max staff"
+                  value={planForm.maxEmployees}
+                  onChange={(e) => setPlanForm({ ...planForm, maxEmployees: e.target.value })}
+                  className="px-3 py-2 font-mono-num bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl"
+                />
+                <input
+                  type="number"
+                  required
+                  placeholder="Max products"
+                  value={planForm.maxProducts}
+                  onChange={(e) => setPlanForm({ ...planForm, maxProducts: e.target.value })}
+                  className="px-3 py-2 font-mono-num bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl"
+                />
+              </div>
+              <input
+                type="text"
+                placeholder="Short description"
+                value={planForm.description}
+                onChange={(e) => setPlanForm({ ...planForm, description: e.target.value })}
+                className="w-full px-3 py-2 bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl"
+              />
+              <textarea
+                rows={3}
+                placeholder="Features (one per line)"
+                value={planForm.featuresText}
+                onChange={(e) => setPlanForm({ ...planForm, featuresText: e.target.value })}
+                className="w-full px-3 py-2 bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl"
+              />
+              <div className="flex justify-end gap-2 pt-2">
+                <button type="button" onClick={() => setShowPlanModal(false)} className="px-4 py-2 text-slate-500">Cancel</button>
+                <button type="submit" disabled={saving} className="px-5 py-2 font-semibold text-white bg-[#132B67] rounded-xl">
+                  Save Plan
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* Payment Proof Modal */}
+      {viewProofPayment && (
+        <div className="fixed inset-0 z-50 bg-slate-900/70 backdrop-blur-xs flex items-center justify-center p-4">
+          <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-2xl w-full max-w-lg p-5 shadow-2xl space-y-3">
+            <div className="flex items-center justify-between">
+              <h3 className="text-sm font-bold text-slate-900 dark:text-white">
+                Proof — {viewProofPayment.tenantName} ({viewProofPayment.transactionReference})
+              </h3>
+              <button type="button" onClick={() => setViewProofPayment(null)} className="text-slate-400">
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+            {viewProofPayment.proofUrl && isSafeMediaUrl(viewProofPayment.proofUrl) && (
+              <img
+                src={viewProofPayment.proofUrl}
+                alt="Payment proof"
+                className="w-full max-h-[70vh] object-contain rounded-xl border border-slate-200 dark:border-slate-800"
+              />
+            )}
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}

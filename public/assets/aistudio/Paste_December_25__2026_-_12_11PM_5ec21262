@@ -1,0 +1,1771 @@
+# FERTICARE ERP – MASTER SYSTEM UPGRADE PROMPT
+## Pharmacy, Supplements, Fertility & Business Management ERP
+
+You are working on my existing FertiCare ERP application. I want you to upgrade and improve the existing application according to the complete specifications below.
+
+This is an UPGRADE of the existing application, not a request to create a separate application.
+
+**IMPORTANT PROJECT RULES**
+
+1. Preserve all existing working functionality that is not being changed.
+2. Do not delete existing business records, users, shops, transactions, or uploaded files.
+3. Do not replace the real database with sample data.
+4. Use the uploaded screenshots and design references to reproduce the requested interfaces as accurately as possible.
+5. Every module must be connected to the real database.
+6. Every form, button, filter, search field, menu, report, and action must work.
+7. All sample records mentioned in this specification are examples only. They must never be treated as real business transactions.
+8. All modules must support editing, deleting where permitted, searching, filtering, and viewing historical records.
+9. Maintain a secure multi-tenant architecture.
+10. Do not give TABASAMU FERTILITY CARE special privileges. It is just one pharmacy among all registered pharmacies.
+
+---
+
+# 1. SYSTEM DESIGN AND ANIMATIONS
+
+Upgrade the entire interface into a modern, professional, premium-looking ERP.
+
+The design should be inspired by the uploaded screenshots and examples.
+
+Requirements:
+
+- Modern dashboard.
+- Professional sidebar navigation.
+- Collapsible sidebar.
+- Smooth page transitions.
+- Animated dashboard cards.
+- Animated charts and statistics.
+- Smooth modal transitions.
+- Hover effects on buttons and cards.
+- Animated loading indicators.
+- Skeleton loading states.
+- Smooth dropdown menus.
+- Responsive tables.
+- Attractive empty states.
+- Mobile-friendly navigation.
+- Consistent icons.
+- Professional typography.
+- Light and dark mode if supported.
+
+Animations must be smooth and lightweight. Do not sacrifice performance or accessibility.
+
+The system must look professional on desktop, tablets, and smartphones.
+
+Add a clear Sign Out option at the bottom of the sidebar, together with a Collapse Menu control.
+
+---
+
+# 2. SALES MANAGEMENT
+
+Create a professional Sales Management page.
+
+Page title: Sales Management.
+
+Description:
+Every transaction. Search by customer, receipt number or medicine. Buying prices and profit stay visible to administrators only.
+
+## Sales filters
+
+Provide:
+
+- New Sale button.
+- From date.
+- To date.
+- Search by customer, receipt number or medicine.
+- Status filter.
+
+Statuses:
+- Pending.
+- Confirmed.
+- Purchased.
+- Ready for pickup.
+- Ready for delivery.
+- Delivered.
+- Collected.
+- Cancelled.
+
+## Sales statistics
+
+Display:
+- Sales recorded.
+- Total sales.
+- Profit.
+
+Example figures such as 28 sales, TZS 5,525,000 total sales and TZS 3,200,000 profit are demonstration values only.
+
+All figures must be calculated automatically from actual database transactions.
+
+## Sales history table
+
+Columns:
+
+- Date.
+- Receipt.
+- Customer.
+- Items.
+- Status.
+- Total.
+- Balance.
+- Profit.
+- Action.
+
+Example receipt format:
+
+TFC-YYYYMMDD-XXXXX.
+
+Each sale must have a unique receipt number.
+
+The Open action must display complete transaction details, including:
+
+- Customer information.
+- Products sold.
+- Quantities.
+- Selling prices.
+- Buying prices.
+- Discounts.
+- Total cost.
+- Total sales.
+- Profit.
+- Amount paid.
+- Outstanding balance.
+- Payment methods.
+- Staff member who recorded the transaction.
+- Transaction date.
+- Receipt.
+
+Buying prices, stock cost and profit must only be visible to authorized administrators.
+
+Staff must never access buying prices or profit through the interface, reports, exports, APIs or browser requests.
+
+## New sale workflow
+
+Allow staff and authorized administrators to:
+
+1. Select an existing customer or register a new one.
+2. Search and add products.
+3. Enter quantities.
+4. Automatically retrieve selling prices.
+5. Calculate subtotals.
+6. Apply authorized discounts.
+7. Calculate the total.
+8. Record payment.
+9. Calculate outstanding balance.
+10. Select payment method.
+11. Complete the transaction.
+12. Generate a professional receipt.
+
+Profit must be calculated using the actual historical buying cost of the sold inventory, not a subsequently edited product price.
+
+Support multiple payments against one sale.
+
+Prevent duplicate sales and duplicate receipts.
+
+---
+
+# 3. ORDER MANAGEMENT
+
+Create a dedicated Order Management page.
+
+Page title: Orders.
+
+Description:
+
+Marketplace orders arrive here first. Accept, prepare and complete them. Completing an order records the sale and issues the customer's receipt exactly once.
+
+## Order filters
+
+Provide:
+
+- Search.
+- Open.
+- Pending.
+- Prescription.
+- Accepted.
+- Ready.
+- Completed.
+- All.
+
+## Orders table
+
+Columns:
+
+- Order.
+- Customer.
+- Placed.
+- Medicines.
+- Total.
+- Status.
+- Action.
+
+## Order workflow
+
+Implement the following workflow:
+
+Customer places order → Pharmacy receives order → Pharmacy reviews order → Accept or reject → Prepare medicines → Mark ready for pickup or delivery → Complete order → Record sale → Generate receipt.
+
+For prescription products:
+
+- Allow prescription attachment.
+- Require authorized pharmacist review.
+- Do not allow dispensing before the prescription is approved where legally required.
+- Record who reviewed the prescription.
+
+## Critical financial rule
+
+Completing an order must automatically create the corresponding sale and customer receipt.
+
+This operation must be idempotent.
+
+The same order must never generate two sales, two stock deductions, or two receipts.
+
+If the order is cancelled, handle stock reservations and payment refunds appropriately.
+
+Keep complete order history.
+
+---
+
+# 4. PUBLIC FERTICARE MARKETPLACE
+
+Create a public marketplace where customers can discover registered pharmacies and their available products.
+
+Page title:
+
+Karibu FertiCare Marketplace.
+
+Subtitle:
+
+Find the medicine you need, from a pharmacy near you.
+
+Search placeholder:
+
+Tafuta dawa au duka...
+
+Provide:
+- Search.
+- Pharmacy count.
+- Total medicines listed.
+- Medicines available now.
+- Popular categories.
+- Featured pharmacies.
+- Recently added medicines.
+
+## Medicine categories
+
+- All medicines.
+- Fertility Medicine.
+- Supplements.
+- Test Kits.
+- Consumables.
+- Other.
+
+Category counts must be calculated dynamically.
+
+## Featured pharmacies
+
+Each pharmacy card must display:
+
+- Pharmacy logo.
+- Pharmacy name.
+- Verified badge where applicable.
+- Region.
+- District or area.
+- Number of available medicines.
+- Collection or delivery availability.
+- View pharmacy.
+- Call.
+- WhatsApp.
+
+## Recently added medicines
+
+Product cards must show:
+
+- Product picture.
+- Product name.
+- Brand.
+- Strength.
+- Product description.
+- Pharmacy name.
+- Selling price.
+- Availability.
+- Add to cart.
+
+## Product pricing and privacy
+
+VERY IMPORTANT:
+
+Every pharmacy owner must be able to add products to their own inventory.
+
+Each product must have:
+
+- Buying price.
+- Selling price.
+- Available quantity.
+- Internal stock information.
+- Public availability status.
+
+Buying price and internal stock cost must never be displayed to customers.
+
+Customers must only see the selling price.
+
+Do not expose buying prices through public APIs, page source, browser network responses, or customer-facing data.
+
+## Marketplace inventory
+
+Only active products with available stock should be displayed as available.
+
+If a product has zero stock, show it as unavailable or hide it according to the pharmacy's settings.
+
+Each product must belong to a specific pharmacy.
+
+Customers must be able to browse multiple pharmacies independently.
+
+The marketplace must not expose one pharmacy's internal records to another pharmacy.
+
+---
+
+# 5. CUSTOMER MANAGEMENT
+
+Create a comprehensive Customer Management module.
+
+Page title: Customers.
+
+Description:
+
+One record for every customer and enquiry — purchase history, debts and follow-ups together.
+
+Provide:
+- Follow-ups button.
+- Register Customer button.
+
+## Customer statistics
+
+Display:
+
+- Total customers.
+- Existing customers.
+- Potential customers.
+- Outstanding debts.
+
+All statistics must be dynamically calculated.
+
+## Customer filters
+
+- Everyone.
+- Existing.
+- Potential.
+- Inactive.
+
+## Customer table
+
+Columns:
+
+- Customer.
+- Type.
+- Contact.
+- Visits.
+- Total paid.
+- Balance.
+- Last purchase.
+- Actions.
+
+## Customer records
+
+Every customer must have a detailed profile containing:
+
+1. Full name.
+2. Phone number.
+3. Alternative phone number.
+4. Email.
+5. Physical address.
+6. Region.
+7. District.
+8. Customer type.
+9. Registration date.
+10. Customer notes.
+11. Purchase history.
+12. Order history.
+13. Payment history.
+14. Outstanding debts.
+15. Follow-up history.
+16. Communication history.
+17. Complaints and enquiries.
+18. Assigned staff member.
+
+Provide complete customer history.
+
+Allow authorized users to edit customer information.
+
+Prevent accidental deletion of customers who have financial transactions. Use archiving or deactivation where appropriate.
+
+Customer records must be tenant-specific.
+
+---
+
+# 6. CUSTOMER COMMUNICATION – SMS CENTER
+
+Create a professional SMS Center for every pharmacy.
+
+Page title: Customer Communication.
+
+Subtitle:
+
+Message your own customers about orders, payments and care. Messages never reach another shop's customers.
+
+Provide:
+
+- Templates & Groups.
+- SMS Settings.
+
+## SMS dashboard statistics
+
+Display:
+
+- Customers.
+- Customers with valid phone numbers.
+- SMS parts this month.
+- Delivery success.
+- Campaigns.
+- Scheduled messages.
+- Failed messages.
+- Estimated spend.
+
+These statistics must come from actual SMS records and provider responses.
+
+## New SMS campaign
+
+Fields:
+
+- Campaign name.
+- Internal label.
+- Message type.
+- Transactional or Marketing.
+- Select template.
+- Message content.
+- Recipients.
+
+Recipient options:
+
+- All shop customers.
+- Existing customers.
+- Selected customers.
+- Customer groups.
+- Customers with outstanding debts.
+- Customers due for follow-up.
+- Imported Excel contact list.
+
+Support placeholders:
+
+{customer_name}
+{shop_name}
+{shop_phone}
+
+Provide:
+
+- Character counter.
+- SMS parts calculator.
+- Recipient validation.
+- Duplicate phone detection.
+- Consent validation.
+- Message preview.
+- Estimated SMS cost.
+- Review & Send.
+
+Before sending, display the actual recipient count and SMS parts.
+
+Require confirmation before sending a paid campaign.
+
+Maintain campaign history, delivery status and failed-message records.
+
+Marketing messages must respect customer consent and opt-out preferences.
+
+---
+
+# 7. CUSTOMER CARE – FOLLOW-UP BOARD
+
+Create a professional Follow-up Board.
+
+Page title: Customer Care.
+
+Subtitle:
+
+Customers due for a check-in, overdue contacts and the history of every conversation.
+
+Provide:
+
+- Ask Msaidizi.
+- New Follow-up.
+
+## Follow-up statistics
+
+- Overdue.
+- Due today.
+- Upcoming.
+- Interested.
+- Contacted.
+- Completed.
+- All.
+
+## Msaidizi suggestions
+
+Implement an AI-powered suggestion feature that recommends customer check-ins based on:
+
+- Recorded visits.
+- Purchases.
+- Customer notes.
+- Outstanding payments.
+- Previous follow-ups.
+- Customer enquiries.
+
+The AI must only analyze the current pharmacy's customer records.
+
+## Follow-up cards
+
+Display:
+
+- Customer name.
+- Phone number.
+- Days overdue.
+- Last visit.
+- Previous purchases.
+- Customer notes.
+- Reason for follow-up.
+- Previous conversation.
+- Recommended action.
+
+Actions:
+
+- Call.
+- WhatsApp.
+- Contacted.
+- Reschedule.
+- Done.
+
+When staff contacts a customer, record:
+
+- Date and time.
+- Staff member.
+- Contact method.
+- Conversation notes.
+- Outcome.
+- Next follow-up date.
+
+Never lose completed follow-up history.
+
+---
+
+# 8. DEBT MANAGEMENT
+
+Create a professional Customer Debts page.
+
+Page title: Debt Management.
+
+Subtitle:
+
+Every unpaid balance, built from saved sales and payments. Money owed is never counted as received cash.
+
+## Debt statistics
+
+Display:
+
+- Total outstanding.
+- Already collected.
+- Unpaid invoices.
+- Customers owing.
+
+## Customer debt cards
+
+Each card should show:
+
+- Customer name.
+- Phone number.
+- Number of unpaid invoices.
+- Oldest invoice date.
+- Total amount owed.
+- View details.
+- Record payment.
+
+## Debt functionality
+
+Allow:
+- Partial repayment.
+- Full repayment.
+- Multiple payments.
+- Payment history.
+- Payment receipt.
+- Customer statement.
+- Debt reminders.
+- PDF debt report.
+
+All debt calculations must be based on actual sales and recorded payments.
+
+IMPORTANT:
+
+Unpaid balances must never be counted as cash received or revenue collected.
+
+Do not create duplicate payments.
+
+---
+
+# 9. OPERATING EXPENSES
+
+Create a professional Operating Expenses page.
+
+Description:
+
+Rent, salaries, utilities and other running costs. Every detail — including the date — can be edited later.
+
+## Expense statistics
+
+- Recorded expenses.
+- This month.
+- All time.
+
+## Record an expense form
+
+Fields:
+
+- Expense title.
+- Category.
+- Add new category.
+- Amount.
+- Expense date.
+- Payment method.
+- Optional note.
+- Receipt attachment.
+
+Payment methods:
+- Cash.
+- Bank Transfer.
+- Mobile Money.
+- Other.
+
+## Expense history
+
+Columns:
+
+- Date.
+- Title.
+- Category.
+- Method.
+- Amount.
+- Receipt.
+- Action.
+
+Allow authorized administrators to:
+
+- Edit an expense.
+- Delete or void an expense with proper audit records.
+- Change the expense date.
+- Replace receipt attachment.
+- View full details.
+
+The example expenses provided are sample data only.
+
+All real expenses must be stored independently for each pharmacy.
+
+---
+
+# 10. SAVINGS AND INVESTMENT
+
+Create a separate module titled:
+
+Akiba na Uwekezaji – Savings & Investment.
+
+IMPORTANT BUSINESS RULE:
+
+This module is for tracking money set aside by the business owner into savings groups, investments and other financial arrangements.
+
+It is NOT an operating expense.
+
+It is NOT a sales transaction.
+
+It must NOT be included in operating expenses, sales revenue or normal operating profit calculations.
+
+Treat savings as separate asset movements.
+
+## Main actions
+
+- Record Withdrawal.
+- Record Contribution.
+
+## Tabs
+
+- Overview.
+- Transactions.
+- Monthly Report.
+
+## Statistics
+
+- Total contributions.
+- Total withdrawals.
+- Current savings balance.
+- Savings profit.
+- Pending savings.
+
+## Savings chart
+
+Show monthly:
+
+- Contributions.
+- Principal returned.
+- Closing balance.
+
+Months:
+
+Jan, Feb, Mar, Apr, May, Jun, Jul, Aug, Sep, Oct, Nov, Dec.
+
+## Reminders
+
+Show:
+
+- Maturity dates.
+- Upcoming withdrawals.
+- Overdue withdrawals.
+- Monthly summaries.
+
+## Savings activities
+
+Each savings group or investment must be tracked independently.
+
+Fields:
+
+- Investment or group name.
+- Description.
+- Contribution amount.
+- Date contributed.
+- Expected return date.
+- Amount expected.
+- Principal returned.
+- Profit received.
+- Outstanding balance.
+- Status.
+- Notes.
+- Supporting documents.
+
+## Monthly savings performance
+
+Columns:
+
+- Month.
+- Opening balance.
+- Contributions.
+- Principal returned.
+- Profit.
+- Closing balance.
+
+## Cash and bank reconciliation
+
+Columns:
+
+- Account.
+- Out to savings.
+- Received back.
+- Net movement.
+
+Support:
+- Cash.
+- Bank Transfer.
+- Mobile Money.
+- Other accounts.
+
+Every movement must have an audit record.
+
+Do not automatically classify returned principal as profit. Only the actual investment return above the principal should be classified as savings profit.
+
+---
+
+# 11. FINANCIAL REPORTS – SALES REPORT
+
+Create a comprehensive Financial Reports module.
+
+Page title: Reports.
+
+Description:
+
+Detailed transaction reports with buying costs and profit, plus your operating expenses for the same period.
+
+Export:
+- Excel.
+- PDF.
+
+Date filters:
+- Daily.
+- Weekly.
+- Monthly.
+- Yearly.
+- Custom range.
+
+Custom date fields:
+- From.
+- To.
+
+## Transaction detail report
+
+Columns:
+
+- Date.
+- Receipt.
+- Customer.
+- Product.
+- Quantity.
+- Buy/unit.
+- Sell/unit.
+- Total cost.
+- Total sales.
+- Profit.
+- Payment.
+- Recorded by.
+
+All financial calculations must be based on actual saved transactions.
+
+Provide filters for:
+- Customer.
+- Product.
+- Staff member.
+- Payment method.
+- Date.
+- Receipt number.
+
+Only authorized administrators may view buying costs and profit.
+
+Staff must not be able to access these financial details by manipulating URLs, frontend requests or exported reports.
+
+Generate downloadable Excel and PDF reports.
+
+---
+
+# 12. EXPENSE REPORTS
+
+Create an Expense Analytics module.
+
+Page title: Expense Reports.
+
+Description:
+
+Daily, weekly, monthly, annual or custom ranges using the actual date recorded on each expense.
+
+Export:
+- PDF.
+- Excel.
+- Print.
+
+Date filters:
+- Daily.
+- Weekly.
+- Monthly.
+- Annual.
+- Custom range.
+
+Category filter:
+- All categories.
+- Individual categories.
+
+## Expense statistics
+
+Display:
+- Total expenses.
+- Number of transactions.
+- Top expense category.
+
+## By category
+
+Provide an automatically calculated category breakdown with:
+
+- Category name.
+- Total amount.
+- Percentage of total expenses.
+
+## Expense transaction table
+
+Columns:
+
+- Date.
+- Title.
+- Category.
+- Method.
+- Amount.
+
+Ensure date filtering uses the actual expense date, not the date the record was created.
+
+---
+
+# 13. PRODUCTS AND STOCK MANAGEMENT
+
+Create a professional Product Catalogue.
+
+Page title: Products.
+
+Description:
+
+Every medicine the pharmacy sells, with its picture, selling price and internal buying cost.
+
+Provide:
+- Stock Report.
+- Add Product.
+- Search Products.
+
+## Product cards
+
+Show:
+
+- Product picture.
+- Product name.
+- Category.
+- Description.
+- Selling price.
+- Buying price (authorized administrators only).
+- Stock quantity (internal).
+- Availability.
+
+## Product registration and editing form
+
+Create the following fields:
+
+**Product name**
+
+**Description**
+
+**Brand name**
+
+**Generic name**
+
+**Strength**
+
+**Dosage form**
+
+**Packaging**
+
+**Category**
+
+Categories:
+- Fertility Medicine.
+- Supplements.
+- Test Kits.
+- Consumables.
+- Consultation.
+- Other.
+
+**Selling price**
+
+**Suggested buying price**
+
+**Product picture**
+
+Provide:
+- Upload picture.
+- Change picture.
+- Remove picture.
+- Save changes.
+- Cancel.
+
+Allow JPG, JPEG, PNG and other appropriate image formats.
+
+Customers must see the product picture, name, description, brand, strength and selling price.
+
+Customers must never see:
+- Buying price.
+- Suggested buying price.
+- Profit margin.
+- Internal stock valuation.
+- Internal supplier cost.
+
+## Automatic profit calculation
+
+When an authorized administrator enters:
+
+- Buying price.
+- Selling price.
+- Quantity sold.
+
+Calculate:
+
+Unit profit = Selling price − Buying price.
+
+Total profit = (Selling price − Buying price) × Quantity sold.
+
+Use the actual inventory cost applicable to the sale.
+
+Support stock adjustments, stock movement records, expiry dates, and low-stock alerts.
+
+The product image uploaded must automatically appear in the public marketplace when the product is enabled for marketplace display.
+
+Provide a checkbox:
+
+Show this product in the customer shop.
+
+Provide a checkbox:
+
+Prescription-only: a pharmacist must review a prescription before this is dispensed.
+
+---
+
+# 14. STAFF AND PERMISSIONS
+
+Create a dedicated Team module.
+
+Page title: Team.
+
+Subtitle:
+
+Add the people who work in your pharmacy, give each one exactly the modules they need, and suspend an account the day they leave. Every change is audited.
+
+Provide tabs:
+- Accounts & Permissions.
+- Team Records.
+
+Display:
+- Staff accounts.
+- Current plan account limit.
+- Roles.
+- Add New Staff.
+
+## Staff table
+
+Columns:
+
+- Staff member.
+- Role.
+- Permissions.
+- Registered.
+- Status.
+- Action.
+
+## Staff roles
+
+Allow the shop owner to create and assign custom permissions.
+
+Permissions must be configurable by module.
+
+Modules include:
+- Dashboard.
+- Sales.
+- Orders.
+- Marketplace.
+- Customers.
+- SMS.
+- Follow-ups.
+- Debts.
+- Expenses.
+- Savings.
+- Reports.
+- Products and Stock.
+- Team.
+- Audit Trail.
+- Settings.
+
+CRITICAL:
+
+Buying prices, total stock valuation, financial profit and sensitive financial reports must be administrator-only.
+
+Staff permissions must be enforced on the backend.
+
+The shop owner must be able to:
+- Add staff.
+- Edit permissions.
+- Change roles.
+- Suspend accounts.
+- Reactivate accounts.
+- Remove access when employees leave.
+
+Respect the staff account limits of the subscription plan.
+
+---
+
+# 15. AUDIT TRAIL
+
+Create a complete Audit Trail module.
+
+Page title: Audit Trail.
+
+Section: Financial Changes.
+
+Description:
+
+Every sale and expense recorded in the system, with who saved it and when.
+
+Columns:
+
+- When.
+- Action.
+- Detail.
+- Saved by.
+
+Track events including:
+
+- Sale created.
+- Sale edited.
+- Sale cancelled.
+- Payment received.
+- Debt updated.
+- Expense added.
+- Expense edited.
+- Expense voided.
+- Product created.
+- Product updated.
+- Stock adjusted.
+- Customer registered.
+- Customer updated.
+- Staff added.
+- Permissions changed.
+- Subscription updated.
+- SMS campaign sent.
+- Order completed.
+- Savings contribution.
+- Savings withdrawal.
+- Settings updated.
+
+Audit entries must contain:
+
+- User ID.
+- User name.
+- Shop ID.
+- Action.
+- Entity type.
+- Record ID.
+- Date and time.
+- Previous value where appropriate.
+- New value where appropriate.
+
+Audit records must be protected against unauthorized modification and deletion.
+
+A staff member must not be able to erase their own audit history.
+
+---
+
+# 16. SUBSCRIPTION MANAGEMENT
+
+Improve the subscription system significantly.
+
+Every shop must have an independent subscription.
+
+Page title: Subscription.
+
+Subtitle:
+
+Your plan and payments. Renew, change plan or send a payment reference. Your business data stays untouched while a subscription is inactive.
+
+## Subscription overview
+
+Display:
+
+- Shop name.
+- Shop link.
+- Subscription status.
+- Current plan.
+- Price.
+- Paid until.
+- Days left.
+
+Provide:
+- Pay & Renew.
+- Change Plan.
+- Payment History.
+
+## Subscription plans
+
+Use the following initial plans as configurable examples:
+
+### MONTHLY
+TZS 50,000.
+
+1 month.
+
+4-day trial.
+
+Features:
+- Full sales and receipts.
+- Customers, debts and follow-ups.
+- Expenses and profit reports.
+- 1 owner + 2 staff accounts.
+- 3 user accounts.
+
+### QUARTERLY
+TZS 150,000.
+
+3 months.
+
+5-day trial.
+
+Features:
+- Everything in Monthly.
+- Savings & Investment.
+- AI Business Assistant.
+- Up to 5 staff accounts.
+- 5 user accounts.
+
+### SEMI-ANNUAL
+TZS 300,000.
+
+6 months.
+
+10-day trial.
+
+Features:
+- Everything in Quarterly.
+- Priority support.
+- Up to 10 staff accounts.
+- 10 user accounts.
+
+### ANNUAL
+TZS 600,000.
+
+12 months.
+
+10-day trial.
+
+Features:
+- Everything in Semi-Annual.
+- Unlimited staff accounts.
+
+IMPORTANT:
+
+These are initial configurable examples. The platform administrator must be able to edit all plan names, prices, durations, trial periods, features, and account limits without modifying application code.
+
+## Payment submission
+
+Allow the shop owner to:
+
+- Select a subscription plan.
+- Select payment method.
+- Enter transaction reference.
+- Enter payment amount.
+- Upload payment proof.
+- Submit payment.
+
+Payment status:
+- Pending.
+- Approved.
+- Rejected.
+
+Only an authorized platform administrator can approve payment submissions.
+
+## Payment history
+
+Columns:
+
+- Date paid.
+- Plan.
+- Amount.
+- Method.
+- Reference.
+- Status.
+
+## Payment instructions
+
+Provide configurable payment instructions.
+
+Initial example:
+
+Mobile Money:
++255 759 360 235
+
+Account name:
+MZAKIRU RAMADHAN
+
+Bank Transfer:
+0152659867500
+
+Bank:
+CRDB BANK.
+
+Account name:
+MZAKIRU RAMADHAN.
+
+Support:
++255 759 360 235.
+
+Email:
+mzakiruramadhan95@gmail.com.
+
+All these details must be editable by the platform administrator from the Platform Console.
+
+## Subscription expiry rules
+
+When a subscription expires:
+
+- Preserve all business data.
+- Block restricted create and update operations.
+- Keep records accessible in read-only mode where appropriate.
+- Allow payment submission.
+- Allow subscription renewal.
+- Restore access after approved payment.
+
+Calculate expiry correctly using dates and time zones.
+
+If the customer renews early, add the purchased subscription duration to the later of today's date or the existing subscription expiry date.
+
+Never delete a shop's records when its subscription expires.
+
+---
+
+# 17. SMS API SETTINGS
+
+Create a dedicated SMS settings page for every pharmacy.
+
+Page title: My SMS API Settings.
+
+Description:
+
+Connect your own NextSMS account so your shop pays for its own messages. Your token is stored securely on the server and never shown again.
+
+## Provider
+
+NextSMS API v2.
+
+Fields:
+
+- Provider.
+- Account status.
+- Balance.
+- Last check.
+- Approved Sender ID.
+- API Token.
+- Cost per SMS part (TZS).
+- Enable Sending.
+- Use Platform SMS Service.
+
+The platform SMS service must remain disabled unless the platform administrator explicitly enables and configures it.
+
+## Actions
+
+- Save Settings.
+- Test Connection.
+- Check Balance.
+- Send Test SMS.
+
+Test connection must use the actual documented NextSMS API endpoint.
+
+Do not invent API routes.
+
+If an API endpoint is unavailable, display a meaningful error message.
+
+Do not display a fake successful balance or test result.
+
+## Security
+
+- Encrypt or securely protect API tokens.
+- Store tokens server-side.
+- Never return saved tokens to the frontend.
+- Only the shop owner and authorized platform administrator may manage the settings.
+- Every shop must use its own token.
+- Prevent one shop from sending SMS using another shop's credentials.
+
+## SMS billing
+
+Display clearly:
+
+Your own token: NextSMS bills your shop account directly.
+
+Platform service: Only available when configured and enabled by the platform administrator.
+
+Provider disabled: Sending is blocked until a valid token is saved and sending is enabled.
+
+---
+
+# 18. SHOP SETTINGS
+
+Create a comprehensive Settings page for every shop.
+
+Page title: Settings.
+
+Section: System Settings.
+
+Description:
+
+Your business identity — the name, logo and contacts used across the app, on receipts and on reports.
+
+## A. Your profile
+
+Display:
+- Username.
+- Email.
+- Current role.
+- Two-factor authentication.
+- Sign Out.
+
+## B. Access and privacy
+
+Display the following rules:
+
+Buying prices, stock value, debts and profit are visible to administrators only.
+
+Customer receipts and PDF documents never contain buying cost or profit figures.
+
+Every sale, payment, expense and customer change is written to the audit trail.
+
+Provide an Open Audit Trail button.
+
+## C. Business information
+
+Fields:
+
+- Business / System Name.
+- Motto / Tagline.
+- Phone Number.
+- WhatsApp Number.
+- Email Address.
+- Website.
+- Physical Location / Address.
+- Receipt Footer Message.
+- Business Logo.
+
+Allow the owner to upload, replace or remove the logo.
+
+## D. Receipt preview
+
+Provide a live receipt preview showing:
+
+- Business logo.
+- Business name.
+- Tagline.
+- Address.
+- Phone.
+- Email.
+- Receipt number.
+- Customer.
+- Products.
+- Quantities.
+- Selling prices.
+- Total.
+- Payment.
+- Balance.
+- Footer message.
+
+Customer receipts must never show buying costs or profits.
+
+Show unsaved changes only in the preview until the owner saves.
+
+## E. Marketplace profile
+
+Fields:
+
+- Region.
+- District / Area.
+- WhatsApp Number.
+- Opening Hours.
+- Order fulfilment method.
+- Show phone and WhatsApp to customers.
+- List my pharmacy in the public marketplace.
+
+Order fulfilment options:
+- Collection.
+- Delivery.
+- Collection and delivery.
+
+Services offered:
+- Prescription dispensing.
+- Over-the-counter medicines.
+- Fertility medicines.
+- Family planning.
+- Blood pressure checks.
+- Blood sugar checks.
+- Pregnancy tests.
+- Counselling.
+- Home delivery.
+- Insurance accepted.
+
+Display a verified badge only when the platform administrator has verified the pharmacy.
+
+---
+
+# 19. PLATFORM ADMINISTRATOR CONSOLE
+
+This section is extremely important.
+
+Create a separate and secure Platform Console accessible only to the authorized system administrator.
+
+The platform administrator must be able to manage all registered shops without becoming a normal shop owner.
+
+## Platform dashboard
+
+Display:
+
+- Total registered pharmacies.
+- Active subscriptions.
+- Expired subscriptions.
+- Pending payments.
+- Total subscription revenue.
+- Total platform users.
+- Total customers across the platform.
+- SMS usage where available.
+- Recent platform activities.
+
+## Shop management
+
+Allow the administrator to:
+
+- Register a pharmacy.
+- Edit pharmacy information.
+- Change shop name.
+- Change shop logo.
+- Activate a pharmacy.
+- Suspend a pharmacy.
+- Verify a pharmacy.
+- View subscription.
+- Extend subscription.
+- Change subscription plan.
+- View payment submissions.
+- Approve or reject payments.
+- Manage shop account limits.
+
+## Subscription plan settings
+
+The administrator must be able to:
+
+- Create plans.
+- Edit plans.
+- Delete or deactivate plans when safe.
+- Change prices.
+- Change durations.
+- Change trial periods.
+- Change features.
+- Change staff account limits.
+- Change payment instructions.
+
+Changes must not corrupt existing subscription records.
+
+## Platform branding settings
+
+The administrator must be able to edit:
+
+- Platform name.
+- Platform logo.
+- Platform description.
+- Default colors.
+- Contact details.
+- Support phone.
+- Support email.
+- Website.
+- Payment instructions.
+- Default receipt branding where appropriate.
+
+## Platform SMS settings
+
+Provide a separate platform-level SMS API settings section.
+
+The administrator must be able to:
+
+- Configure the platform's own SMS provider.
+- Save API credentials securely.
+- Set sender ID.
+- Enable or disable the platform SMS service.
+- Check provider connection.
+- Check balance.
+- View platform SMS usage.
+
+Platform SMS credentials must never be mixed with individual shop credentials.
+
+## Platform audit trail
+
+Record all important administrator activities, especially:
+
+- Subscription approvals.
+- Subscription changes.
+- Shop suspensions.
+- Shop verification.
+- Price changes.
+- Platform settings changes.
+- Administrator account changes.
+
+---
+
+# 20. DATABASE AND BUSINESS LOGIC
+
+Do not implement this as a collection of disconnected screens.
+
+Use one properly structured, persistent database.
+
+Maintain clear relationships between:
+
+- Shops.
+- Users.
+- Staff.
+- Roles.
+- Permissions.
+- Customers.
+- Products.
+- Inventory.
+- Stock movements.
+- Sales.
+- Sale items.
+- Payments.
+- Orders.
+- Order items.
+- Debts.
+- Expenses.
+- Expense categories.
+- Savings activities.
+- Follow-ups.
+- SMS campaigns.
+- SMS messages.
+- Subscriptions.
+- Subscription payments.
+- Platform settings.
+- Shop settings.
+- Audit logs.
+
+Every shop-owned record must have a verified tenantId.
+
+Use atomic database transactions or equivalent secure backend operations for:
+
+- Completing sales.
+- Completing orders.
+- Deducting stock.
+- Recording payments.
+- Updating debts.
+- Processing refunds.
+
+Prevent race conditions and duplicate transactions.
+
+Use soft deletion or archival for important financial records where appropriate.
+
+Do not silently erase historical financial data.
+
+---
+
+# 21. SAMPLE DATA AND DEMONSTRATION RECORDS
+
+All names, amounts, dates, receipts, products, statistics and transactions supplied in this specification are illustrative examples.
+
+They are not authoritative records of any real pharmacy.
+
+Rules:
+
+1. Never hardcode sample statistics into the dashboard.
+2. Never treat demonstration records as real sales.
+3. Do not overwrite existing real records with examples.
+4. If sample data is needed for development, store it separately and label it DEMO.
+5. Provide a way for authorized administrators to delete demonstration data.
+6. Make all genuine records editable where business rules permit.
+7. Calculate all statistics from actual database records.
+8. Use empty states when no real records exist.
+
+---
+
+# 22. TESTING AND ACCEPTANCE REQUIREMENTS
+
+Before completing the upgrade, test every module.
+
+### Sales
+- New sale.
+- Historical sales.
+- Receipt generation.
+- Profit calculation.
+- Partial payments.
+- Balance calculations.
+- Sale editing and cancellation.
+
+### Orders
+- New order.
+- Prescription review.
+- Accept order.
+- Prepare order.
+- Complete order.
+- Exactly one sale and receipt per completed order.
+
+### Marketplace
+- Public pharmacy listing.
+- Product search.
+- Product images.
+- Selling prices.
+- Cart.
+- Customer checkout.
+- Stock availability.
+- Tenant isolation.
+
+### Customers
+- Registration.
+- Editing.
+- Purchase history.
+- Debt history.
+- Follow-up history.
+
+### SMS
+- API configuration.
+- Connection testing.
+- Campaign creation.
+- Recipient validation.
+- SMS delivery.
+- Campaign history.
+
+### Debts
+- Outstanding balances.
+- Partial payments.
+- Full repayments.
+- Statements.
+
+### Expenses
+- Add.
+- Edit.
+- Delete or void.
+- Date filtering.
+- PDF and Excel reports.
+
+### Savings
+- Contributions.
+- Withdrawals.
+- Principal returned.
+- Profit.
+- Monthly reconciliation.
+
+### Products
+- Image uploads.
+- Buying prices.
+- Selling prices.
+- Stock.
+- Profit calculations.
+- Marketplace display.
+
+### Staff
+- Role creation.
+- Permissions.
+- Account limits.
+- Suspension.
+
+### Subscriptions
+- Plan selection.
+- Payment submission.
+- Approval.
+- Expiry.
+- Renewal.
+- Access restrictions.
+
+### Security
+- Tenant isolation.
+- Admin-only financial data.
+- Staff permissions.
+- Secure API credentials.
+- Audit logs.
+
+---
+
+# FINAL DEVELOPMENT INSTRUCTIONS
+
+Implement the upgrade systematically.
+
+First inspect the existing codebase and database structure.
+
+Second, identify existing features and preserve them.
+
+Third, implement the requested interface changes.
+
+Fourth, implement the backend and database operations.
+
+Fifth, migrate or preserve existing records.
+
+Sixth, test all workflows and permissions.
+
+Seventh, provide a summary of implemented modules, outstanding integrations, migration issues and deployment requirements.
+
+DO NOT STOP AT A STATIC UI.
+
+DO NOT USE FAKE DATABASE OPERATIONS.
+
+DO NOT REMOVE EXISTING REAL DATA.
+
+DO NOT EXPOSE ADMINISTRATOR FINANCIAL INFORMATION TO STAFF OR CUSTOMERS.
+
+DO NOT GIVE TABASAMU SPECIAL PLATFORM PRIVILEGES.
+
+The final result must be a fully functional, secure, responsive, animated, multi-tenant FertiCare ERP platform.
+
+The application must be ready for real pharmacy and business operations.

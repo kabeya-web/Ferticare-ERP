@@ -1,0 +1,820 @@
+import React, { useEffect, useMemo, useState } from 'react';
+import {
+  AlertTriangle,
+  BadgeCheck,
+  Building2,
+  CheckCircle2,
+  History,
+  Lock,
+  LogOut,
+  Receipt,
+  Save,
+  Store,
+  Upload,
+  User,
+} from 'lucide-react';
+import { ErpPageHero } from '../components/ErpUi';
+import { saveTenantSettings, updateTenantProfile } from '../lib/firestoreService';
+import {
+  compressImageToDataUrl,
+  formatMoney,
+  isSafeMediaUrl,
+} from '../lib/format';
+import {
+  BUSINESS_TYPE_LABELS,
+  PHARMACY_SERVICES,
+  type BusinessType,
+  type FulfilmentMethod,
+  type Tenant,
+  type TenantSettings,
+  type UserProfile,
+} from '../types/erp';
+
+interface ShopSettingsViewProps {
+  tenant: Tenant;
+  settings: TenantSettings | null;
+  profile: UserProfile | null;
+  userEmail: string;
+  roleLabel: string;
+  canWrite: boolean;
+  onOpenAuditTrail: () => void;
+  onSignOut: () => Promise<void>;
+  onRefresh: () => Promise<void>;
+}
+
+export function ShopSettingsView({
+  tenant,
+  settings,
+  profile,
+  userEmail,
+  roleLabel,
+  canWrite,
+  onOpenAuditTrail,
+  onSignOut,
+  onRefresh,
+}: ShopSettingsViewProps) {
+  // Business Information
+  const [name, setName] = useState(tenant.name || '');
+  const [tagline, setTagline] = useState(tenant.tagline || '');
+  const [businessType, setBusinessType] = useState<BusinessType>(tenant.businessType || 'pharmacy');
+  const [ownerName, setOwnerName] = useState(tenant.ownerName || '');
+  const [phone, setPhone] = useState(tenant.phone || '');
+  const [whatsappPhone, setWhatsappPhone] = useState(tenant.whatsappPhone || tenant.phone || '');
+  const [email, setEmail] = useState(tenant.email || '');
+  const [website, setWebsite] = useState(tenant.website || '');
+  const [address, setAddress] = useState(tenant.address || '');
+  const [currency, setCurrency] = useState(tenant.currency || 'TZS');
+  const [logoUrl, setLogoUrl] = useState(tenant.logoUrl || '');
+
+  // Receipt & WhatsApp Settings
+  const [receiptFooter, setReceiptFooter] = useState(
+    settings?.receiptFooter || 'Thank you for choosing us. Get well and stay healthy.'
+  );
+  const [whatsappProvider, setWhatsappProvider] = useState<'whatsapp_cloud_api' | 'twilio' | 'wa_me_direct'>(
+    settings?.whatsappProvider || 'wa_me_direct'
+  );
+  const [whatsappPhoneNumberId, setWhatsappPhoneNumberId] = useState(
+    settings?.whatsappPhoneNumberId || ''
+  );
+  const [whatsappBusinessAccountId, setWhatsappBusinessAccountId] = useState(
+    settings?.whatsappBusinessAccountId || ''
+  );
+  const [followUpDays, setFollowUpDays] = useState(String(settings?.followUpDays ?? 14));
+
+  // Marketplace Profile
+  const [region, setRegion] = useState(tenant.region || '');
+  const [district, setDistrict] = useState(tenant.district || '');
+  const [openingHours, setOpeningHours] = useState(
+    tenant.openingHours || 'Mon – Sat · 8:00 – 18:00'
+  );
+  const [fulfilmentMethod, setFulfilmentMethod] = useState<FulfilmentMethod>(
+    tenant.fulfilmentMethod || 'both'
+  );
+  const [showContactPublicly, setShowContactPublicly] = useState(
+    tenant.showContactPublicly !== false
+  );
+  const [isPublicStorefront, setIsPublicStorefront] = useState(Boolean(tenant.isPublicStorefront));
+  const [servicesOffered, setServicesOffered] = useState<string[]>(
+    tenant.servicesOffered || ['Over-the-counter medicines']
+  );
+
+  const [uploadingLogo, setUploadingLogo] = useState(false);
+  const [saving, setSaving] = useState(false);
+  const [banner, setBanner] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
+
+  useEffect(() => {
+    setName(tenant.name || '');
+    setTagline(tenant.tagline || '');
+    setBusinessType(tenant.businessType || 'pharmacy');
+    setOwnerName(tenant.ownerName || '');
+    setPhone(tenant.phone || '');
+    setWhatsappPhone(tenant.whatsappPhone || tenant.phone || '');
+    setEmail(tenant.email || '');
+    setWebsite(tenant.website || '');
+    setAddress(tenant.address || '');
+    setCurrency(tenant.currency || 'TZS');
+    setLogoUrl(tenant.logoUrl || '');
+    setRegion(tenant.region || '');
+    setDistrict(tenant.district || '');
+    setOpeningHours(tenant.openingHours || 'Mon – Sat · 8:00 – 18:00');
+    setFulfilmentMethod(tenant.fulfilmentMethod || 'both');
+    setShowContactPublicly(tenant.showContactPublicly !== false);
+    setIsPublicStorefront(Boolean(tenant.isPublicStorefront));
+    setServicesOffered(tenant.servicesOffered || ['Over-the-counter medicines']);
+  }, [tenant]);
+
+  useEffect(() => {
+    if (!settings) return;
+    setReceiptFooter(settings.receiptFooter || '');
+    setWhatsappProvider(settings.whatsappProvider || 'wa_me_direct');
+    setWhatsappPhoneNumberId(settings.whatsappPhoneNumberId || '');
+    setWhatsappBusinessAccountId(settings.whatsappBusinessAccountId || '');
+    setFollowUpDays(String(settings.followUpDays ?? 14));
+  }, [settings]);
+
+  const hasUnsavedChanges = useMemo(() => {
+    const savedServices = JSON.stringify([...(tenant.servicesOffered || ['Over-the-counter medicines'])].sort());
+    const currServices = JSON.stringify([...servicesOffered].sort());
+    return (
+      name !== (tenant.name || '') ||
+      tagline !== (tenant.tagline || '') ||
+      businessType !== (tenant.businessType || 'pharmacy') ||
+      ownerName !== (tenant.ownerName || '') ||
+      phone !== (tenant.phone || '') ||
+      whatsappPhone !== (tenant.whatsappPhone || tenant.phone || '') ||
+      email !== (tenant.email || '') ||
+      website !== (tenant.website || '') ||
+      address !== (tenant.address || '') ||
+      currency !== (tenant.currency || 'TZS') ||
+      logoUrl !== (tenant.logoUrl || '') ||
+      region !== (tenant.region || '') ||
+      district !== (tenant.district || '') ||
+      openingHours !== (tenant.openingHours || 'Mon – Sat · 8:00 – 18:00') ||
+      fulfilmentMethod !== (tenant.fulfilmentMethod || 'both') ||
+      showContactPublicly !== (tenant.showContactPublicly !== false) ||
+      isPublicStorefront !== Boolean(tenant.isPublicStorefront) ||
+      savedServices !== currServices ||
+      receiptFooter !== (settings?.receiptFooter ?? 'Thank you for choosing us. Get well and stay healthy.') ||
+      followUpDays !== String(settings?.followUpDays ?? 14)
+    );
+  }, [
+    name,
+    tagline,
+    businessType,
+    ownerName,
+    phone,
+    whatsappPhone,
+    email,
+    website,
+    address,
+    currency,
+    logoUrl,
+    region,
+    district,
+    openingHours,
+    fulfilmentMethod,
+    showContactPublicly,
+    isPublicStorefront,
+    servicesOffered,
+    receiptFooter,
+    followUpDays,
+    tenant,
+    settings,
+  ]);
+
+  const handleLogoUpload = async (file: File) => {
+    setUploadingLogo(true);
+    try {
+      const dataUrl = await compressImageToDataUrl(file, 360, 0.82);
+      setLogoUrl(dataUrl);
+    } catch (err) {
+      setBanner({ type: 'error', text: err instanceof Error ? err.message : 'Logo upload failed.' });
+    } finally {
+      setUploadingLogo(false);
+    }
+  };
+
+  const toggleService = (service: string) => {
+    setServicesOffered((prev) =>
+      prev.includes(service) ? prev.filter((s) => s !== service) : [...prev, service]
+    );
+  };
+
+  const handleSaveAll = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!canWrite) return;
+    if (!name.trim()) {
+      setBanner({ type: 'error', text: 'Business name is required.' });
+      return;
+    }
+
+    setSaving(true);
+    setBanner(null);
+    try {
+      await updateTenantProfile(tenant.id, {
+        name: name.trim(),
+        tagline: tagline.trim(),
+        businessType,
+        ownerName: ownerName.trim() || tenant.ownerName,
+        phone: phone.trim(),
+        whatsappPhone: whatsappPhone.trim(),
+        email: email.trim(),
+        website: website.trim(),
+        address: address.trim(),
+        region: region.trim(),
+        district: district.trim(),
+        openingHours: openingHours.trim(),
+        fulfilmentMethod,
+        showContactPublicly,
+        servicesOffered,
+        currency: currency.trim() || 'TZS',
+        logoUrl,
+        isPublicStorefront,
+      });
+
+      await saveTenantSettings(tenant.id, {
+        whatsappProvider,
+        whatsappPhoneNumberId: whatsappPhoneNumberId.trim(),
+        whatsappBusinessAccountId: whatsappBusinessAccountId.trim(),
+        senderDisplayName: name.trim(),
+        receiptFooter: receiptFooter.trim(),
+        defaultTaxRate: settings?.defaultTaxRate || 0,
+        followUpDays: Math.max(0, Number(followUpDays) || 14),
+        showOutOfStock: Boolean(settings?.showOutOfStock),
+      });
+
+      setBanner({
+        type: 'success',
+        text: 'Shop profile, receipt settings, and marketplace configuration saved.',
+      });
+      await onRefresh();
+    } catch (err) {
+      setBanner({ type: 'error', text: err instanceof Error ? err.message : 'Failed to save settings.' });
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  return (
+    <div className="space-y-6 animate-erp-in max-w-6xl">
+      <ErpPageHero
+        eyebrow="WORKSPACE CONFIGURATION"
+        title="System Settings"
+        subtitle="Manage your profile, shop branding, live customer receipt preview, and marketplace profile."
+        icon={<Building2 className="w-4 h-4 text-white" />}
+        meta={
+          <div>
+            Storefront:{' '}
+            <strong className="text-white">
+              {tenant.isPublicStorefront ? 'Public Marketplace' : 'Private ERP'}
+            </strong>
+          </div>
+        }
+        actions={
+          <button
+            type="button"
+            onClick={onOpenAuditTrail}
+            className="erp-btn-hero-secondary"
+          >
+            <History className="w-4 h-4" />
+            Audit Trail
+          </button>
+        }
+      />
+
+      {banner && (
+        <div
+          className={`flex items-center justify-between gap-3 px-4 py-3 rounded-xl border text-xs font-medium ${
+            banner.type === 'success'
+              ? 'bg-emerald-50 dark:bg-emerald-950/50 border-emerald-200 dark:border-emerald-800 text-emerald-800 dark:text-emerald-200'
+              : 'bg-rose-50 dark:bg-rose-950/50 border-rose-200 dark:border-rose-800 text-rose-800 dark:text-rose-200'
+          }`}
+        >
+          <span className="inline-flex items-center gap-2">
+            {banner.type === 'success' ? (
+              <CheckCircle2 className="w-4 h-4 shrink-0" />
+            ) : (
+              <AlertTriangle className="w-4 h-4 shrink-0" />
+            )}
+            {banner.text}
+          </span>
+          <button type="button" onClick={() => setBanner(null)} className="underline">
+            Dismiss
+          </button>
+        </div>
+      )}
+
+      {/* A & B: Profile + Access & Privacy */}
+      <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+        {/* A. Your Profile */}
+        <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-5 shadow-xs space-y-4">
+          <div className="flex items-center gap-2 text-sm font-bold text-slate-900 dark:text-white">
+            <User className="w-4 h-4 text-[#132B67] dark:text-sky-400" />
+            Your Profile
+          </div>
+          <div className="grid grid-cols-2 gap-3 text-xs">
+            <div className="p-3 rounded-xl bg-slate-50 dark:bg-slate-800/60">
+              <div className="text-slate-500">Account Name</div>
+              <div className="font-bold text-slate-900 dark:text-white mt-0.5">
+                {profile?.displayName || 'Shop User'}
+              </div>
+            </div>
+            <div className="p-3 rounded-xl bg-slate-50 dark:bg-slate-800/60">
+              <div className="text-slate-500">Role</div>
+              <div className="font-bold text-[#132B67] dark:text-sky-300 mt-0.5">{roleLabel}</div>
+            </div>
+            <div className="col-span-2 p-3 rounded-xl bg-slate-50 dark:bg-slate-800/60">
+              <div className="text-slate-500">Signed-in Email</div>
+              <div className="font-mono-num font-semibold text-slate-900 dark:text-white mt-0.5">{userEmail}</div>
+            </div>
+            <div className="col-span-2 p-3 rounded-xl bg-slate-50 dark:bg-slate-800/60 flex items-center justify-between gap-2">
+              <div>
+                <div className="text-slate-500">Two-Factor Authentication (2FA)</div>
+                <div className="font-semibold text-slate-900 dark:text-white mt-0.5">
+                  Protected via Firebase Auth &amp; Google Account 2-Step Verification
+                </div>
+              </div>
+              <span className="inline-flex items-center gap-1 px-2 py-0.5 text-[10px] font-bold rounded-md bg-emerald-50 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300 shrink-0">
+                <CheckCircle2 className="w-3 h-3" />
+                Active
+              </span>
+            </div>
+          </div>
+          <p className="text-[11px] text-slate-500 leading-relaxed">
+            Security tip: Enable 2-Step Verification on your Google sign-in account and use a strong unique password to safeguard shop financial records.
+          </p>
+          <button
+            type="button"
+            onClick={onSignOut}
+            className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-rose-600 dark:text-rose-400 bg-rose-50 dark:bg-rose-950/40 hover:bg-rose-100 rounded-xl"
+          >
+            <LogOut className="w-3.5 h-3.5" />
+            Sign out of FertiCare ERP
+          </button>
+        </div>
+
+        {/* B. Access & Privacy */}
+        <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-5 shadow-xs space-y-4">
+          <div className="flex items-center gap-2 text-sm font-bold text-slate-900 dark:text-white">
+            <Lock className="w-4 h-4 text-[#132B67] dark:text-sky-400" />
+            Access & Privacy Guarantees
+          </div>
+          <ul className="space-y-2.5 text-xs text-slate-600 dark:text-slate-300">
+            <li className="flex items-start gap-2">
+              <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0 mt-0.5" />
+              <span>
+                <strong>Strict Multi-Tenant Isolation:</strong> Your shop&apos;s customers, sales, expenses, stock, and SMS logs are strictly isolated to your shop ID at the database security rules level.
+              </span>
+            </li>
+            <li className="flex items-start gap-2">
+              <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0 mt-0.5" />
+              <span>
+                <strong>Administrator Financial Privacy:</strong> Buying prices, stock valuation at cost, and profit margins are restricted to the Shop Owner and never shown to non-admin staff or on customer receipts.
+              </span>
+            </li>
+            <li className="flex items-start gap-2">
+              <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0 mt-0.5" />
+              <span>
+                <strong>Immutable Audit Trail:</strong> Every financial change, voided expense, stock adjustment, and team permission edit is permanently recorded.
+              </span>
+            </li>
+          </ul>
+          <button
+            type="button"
+            onClick={onOpenAuditTrail}
+            className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-[#132B67] dark:text-sky-300 bg-sky-50 dark:bg-sky-950/60 border border-sky-200 dark:border-sky-800 hover:bg-sky-100 rounded-xl"
+          >
+            <History className="w-3.5 h-3.5" />
+            Open Audit Trail
+          </button>
+        </div>
+      </div>
+
+      {/* Main Editable Form: C (Business Info) + D (Live Receipt Preview) + E (Marketplace Profile) */}
+      <form onSubmit={handleSaveAll} className="space-y-6">
+        <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
+          {/* C. Business Information */}
+          <div className="lg:col-span-2 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-6 shadow-xs space-y-4">
+            <div className="flex items-center gap-2 text-sm font-bold text-slate-900 dark:text-white">
+              <Building2 className="w-4 h-4 text-[#132B67] dark:text-sky-400" />
+              Business Information & Branding
+            </div>
+
+            {/* Shop Logo */}
+            <div className="flex flex-wrap items-center gap-4 p-3.5 rounded-xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700">
+              {logoUrl && isSafeMediaUrl(logoUrl) ? (
+                <img
+                  src={logoUrl}
+                  alt={name}
+                  className="w-16 h-16 rounded-full object-cover border border-slate-200 dark:border-slate-700"
+                />
+              ) : (
+                <div className="w-16 h-16 rounded-full bg-[#0F2557] text-white font-extrabold text-lg flex items-center justify-center">
+                  {(name || 'SH').slice(0, 2).toUpperCase()}
+                </div>
+              )}
+              <div className="space-y-1.5">
+                <div className="text-xs font-semibold text-slate-900 dark:text-white">Shop Logo</div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <label className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-white bg-[#132B67] hover:bg-[#0F2557] rounded-lg cursor-pointer">
+                    <Upload className="w-3.5 h-3.5" />
+                    {uploadingLogo ? 'Processing...' : logoUrl ? 'Replace Logo' : 'Upload Logo'}
+                    <input
+                      type="file"
+                      accept="image/*"
+                      disabled={!canWrite}
+                      className="hidden"
+                      onChange={(e) => {
+                        const f = e.target.files?.[0];
+                        if (f) handleLogoUpload(f);
+                        e.target.value = '';
+                      }}
+                    />
+                  </label>
+                  {logoUrl && canWrite && (
+                    <button
+                      type="button"
+                      onClick={() => setLogoUrl('')}
+                      className="px-2.5 py-1.5 text-xs font-semibold text-rose-600 hover:bg-rose-50 dark:hover:bg-rose-950/40 rounded-lg"
+                    >
+                      Remove
+                    </button>
+                  )}
+                </div>
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                  Business name *
+                </label>
+                <input
+                  type="text"
+                  required
+                  disabled={!canWrite}
+                  value={name}
+                  onChange={(e) => setName(e.target.value)}
+                  className="w-full px-3 py-2 text-sm bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                  Business category
+                </label>
+                <select
+                  disabled={!canWrite}
+                  value={businessType}
+                  onChange={(e) => setBusinessType(e.target.value as BusinessType)}
+                  className="w-full px-3 py-2 text-sm bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl"
+                >
+                  {(Object.keys(BUSINESS_TYPE_LABELS) as BusinessType[]).map((bt) => (
+                    <option key={bt} value={bt}>
+                      {BUSINESS_TYPE_LABELS[bt]}
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <div className="sm:col-span-2">
+                <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                  Tagline / Care Motto
+                </label>
+                <input
+                  type="text"
+                  disabled={!canWrite}
+                  value={tagline}
+                  onChange={(e) => setTagline(e.target.value)}
+                  placeholder="e.g. Compassionate care, every step of the way"
+                  className="w-full px-3 py-2 text-sm bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                  Phone number
+                </label>
+                <input
+                  type="tel"
+                  disabled={!canWrite}
+                  value={phone}
+                  onChange={(e) => setPhone(e.target.value)}
+                  className="w-full px-3 py-2 text-sm font-mono-num bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                  WhatsApp number
+                </label>
+                <input
+                  type="tel"
+                  disabled={!canWrite}
+                  value={whatsappPhone}
+                  onChange={(e) => setWhatsappPhone(e.target.value)}
+                  className="w-full px-3 py-2 text-sm font-mono-num bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                  Business email
+                </label>
+                <input
+                  type="email"
+                  disabled={!canWrite}
+                  value={email}
+                  onChange={(e) => setEmail(e.target.value)}
+                  className="w-full px-3 py-2 text-sm bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                  Website (optional)
+                </label>
+                <input
+                  type="text"
+                  disabled={!canWrite}
+                  value={website}
+                  onChange={(e) => setWebsite(e.target.value)}
+                  placeholder="https://..."
+                  className="w-full px-3 py-2 text-sm bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl"
+                />
+              </div>
+              <div className="sm:col-span-2">
+                <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                  Physical address
+                </label>
+                <input
+                  type="text"
+                  disabled={!canWrite}
+                  value={address}
+                  onChange={(e) => setAddress(e.target.value)}
+                  className="w-full px-3 py-2 text-sm bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                  Currency
+                </label>
+                <select
+                  disabled={!canWrite}
+                  value={currency}
+                  onChange={(e) => setCurrency(e.target.value)}
+                  className="w-full px-3 py-2 text-sm bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl"
+                >
+                  <option value="TZS">TZS — Tanzanian Shilling</option>
+                  <option value="KES">KES — Kenyan Shilling</option>
+                  <option value="UGX">UGX — Ugandan Shilling</option>
+                  <option value="USD">USD — US Dollar</option>
+                </select>
+              </div>
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                  Default follow-up interval (days)
+                </label>
+                <input
+                  type="number"
+                  min={0}
+                  max={365}
+                  disabled={!canWrite}
+                  value={followUpDays}
+                  onChange={(e) => setFollowUpDays(e.target.value)}
+                  className="w-full px-3 py-2 text-sm font-mono-num bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl"
+                />
+              </div>
+              <div className="sm:col-span-2">
+                <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                  Receipt footer message
+                </label>
+                <input
+                  type="text"
+                  disabled={!canWrite}
+                  value={receiptFooter}
+                  onChange={(e) => setReceiptFooter(e.target.value)}
+                  className="w-full px-3 py-2 text-sm bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl"
+                />
+              </div>
+            </div>
+          </div>
+
+          {/* D. Live Receipt Preview */}
+          <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-5 shadow-xs space-y-4 h-fit">
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2 text-sm font-bold text-slate-900 dark:text-white">
+                <Receipt className="w-4 h-4 text-[#132B67] dark:text-sky-400" />
+                Live Customer Receipt Preview
+              </div>
+              {hasUnsavedChanges ? (
+                <span className="text-[10px] font-bold uppercase tracking-wider px-2 py-0.5 rounded-md bg-amber-100 dark:bg-amber-950/70 text-amber-800 dark:text-amber-300">
+                  Unsaved preview
+                </span>
+              ) : (
+                <span className="text-[10px] font-semibold px-2 py-0.5 rounded-md bg-emerald-50 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300">
+                  Synced
+                </span>
+              )}
+            </div>
+
+            {hasUnsavedChanges && (
+              <div className="px-3 py-2 rounded-xl bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800 text-[11px] font-medium text-amber-800 dark:text-amber-200">
+                Unsaved changes are shown live below. Click Save All Shop Settings to publish them.
+              </div>
+            )}
+
+            <div className="p-4 rounded-xl bg-slate-50 dark:bg-slate-950 border border-dashed border-slate-300 dark:border-slate-700 text-xs space-y-3 font-mono">
+              <div className="text-center space-y-1">
+                {logoUrl && isSafeMediaUrl(logoUrl) && (
+                  <img
+                    src={logoUrl}
+                    alt="Receipt logo"
+                    className="w-10 h-10 rounded-full object-cover mx-auto border border-slate-200"
+                  />
+                )}
+                <div className="font-extrabold text-sm text-slate-900 dark:text-white uppercase">
+                  {name || 'Your Shop Name'}
+                </div>
+                {tagline && <div className="text-[10px] text-slate-500">{tagline}</div>}
+                <div className="text-[10px] text-slate-500">
+                  {[phone, address].filter(Boolean).join(' · ') || 'Phone & Address'}
+                </div>
+              </div>
+
+              <div className="border-t border-b border-dashed border-slate-300 dark:border-slate-700 py-2 space-y-1 text-[11px]">
+                <div className="flex justify-between">
+                  <span>Receipt #:</span>
+                  <span className="font-bold">TFC-20261225-00142</span>
+                </div>
+                <div className="flex justify-between">
+                  <span>Customer:</span>
+                  <span>Walk-in Customer</span>
+                </div>
+              </div>
+
+              <div className="space-y-1.5 text-[11px]">
+                <div className="flex justify-between">
+                  <span>Folic Acid 5mg ×2</span>
+                  <span>{formatMoney(10000, currency)}</span>
+                </div>
+                <div className="flex justify-between">
+                  <span>Prenatal Multi ×1</span>
+                  <span>{formatMoney(35000, currency)}</span>
+                </div>
+              </div>
+
+              <div className="border-t border-dashed border-slate-300 dark:border-slate-700 pt-2 space-y-1 text-[11px]">
+                <div className="flex justify-between font-bold text-slate-900 dark:text-white">
+                  <span>TOTAL</span>
+                  <span>{formatMoney(45000, currency)}</span>
+                </div>
+                <div className="flex justify-between text-emerald-700 dark:text-emerald-400">
+                  <span>PAID (CASH)</span>
+                  <span>{formatMoney(45000, currency)}</span>
+                </div>
+              </div>
+
+              <div className="text-center text-[10px] text-slate-500 pt-2 border-t border-dashed border-slate-300 dark:border-slate-700">
+                {receiptFooter || 'Thank you for choosing us.'}
+              </div>
+            </div>
+            <p className="text-[11px] text-slate-500">
+              Customer receipts never include buying costs, supplier prices, or profit margins.
+            </p>
+          </div>
+        </div>
+
+        {/* E. Marketplace Profile */}
+        <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-6 shadow-xs space-y-5">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="flex items-center gap-2 text-sm font-bold text-slate-900 dark:text-white">
+              <Store className="w-4 h-4 text-[#132B67] dark:text-sky-400" />
+              FertiCare Marketplace Profile
+            </div>
+
+            <div className="inline-flex items-center gap-1.5 px-3 py-1 rounded-lg text-xs font-semibold border border-slate-200 dark:border-slate-700">
+              <BadgeCheck
+                className={`w-4 h-4 ${
+                  tenant.isVerified ? 'text-emerald-600' : 'text-slate-400'
+                }`}
+              />
+              {tenant.isVerified ? 'Verified Pharmacy' : 'Verification Pending (Platform Admin managed)'}
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+            <div>
+              <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                Region
+              </label>
+              <input
+                type="text"
+                disabled={!canWrite}
+                value={region}
+                onChange={(e) => setRegion(e.target.value)}
+                placeholder="e.g. Dar es Salaam"
+                className="w-full px-3 py-2 text-sm bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl"
+              />
+            </div>
+            <div>
+              <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                District
+              </label>
+              <input
+                type="text"
+                disabled={!canWrite}
+                value={district}
+                onChange={(e) => setDistrict(e.target.value)}
+                placeholder="e.g. Kinondoni"
+                className="w-full px-3 py-2 text-sm bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl"
+              />
+            </div>
+            <div>
+              <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                Opening hours
+              </label>
+              <input
+                type="text"
+                disabled={!canWrite}
+                value={openingHours}
+                onChange={(e) => setOpeningHours(e.target.value)}
+                placeholder="Mon – Sat · 8:00 – 18:00"
+                className="w-full px-3 py-2 text-sm bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl"
+              />
+            </div>
+            <div>
+              <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                Order fulfilment method
+              </label>
+              <select
+                disabled={!canWrite}
+                value={fulfilmentMethod}
+                onChange={(e) => setFulfilmentMethod(e.target.value as FulfilmentMethod)}
+                className="w-full px-3 py-2 text-sm bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl"
+              >
+                <option value="both">Collection & Delivery</option>
+                <option value="collection">In-shop Collection only</option>
+                <option value="delivery">Home Delivery only</option>
+              </select>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-6">
+            <label className="flex items-center gap-2 text-xs font-semibold text-slate-700 dark:text-slate-300 cursor-pointer">
+              <input
+                type="checkbox"
+                disabled={!canWrite}
+                checked={isPublicStorefront}
+                onChange={(e) => setIsPublicStorefront(e.target.checked)}
+                className="rounded text-[#132B67]"
+              />
+              List my shop publicly in FertiCare Marketplace
+            </label>
+
+            <label className="flex items-center gap-2 text-xs font-semibold text-slate-700 dark:text-slate-300 cursor-pointer">
+              <input
+                type="checkbox"
+                disabled={!canWrite}
+                checked={showContactPublicly}
+                onChange={(e) => setShowContactPublicly(e.target.checked)}
+                className="rounded text-[#132B67]"
+              />
+              Show shop phone & WhatsApp contact buttons to marketplace visitors
+            </label>
+          </div>
+
+          <div>
+            <div className="text-xs font-bold uppercase tracking-wider text-slate-500 mb-2.5">
+              Services Offered ({servicesOffered.length} selected)
+            </div>
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-2">
+              {PHARMACY_SERVICES.map((srv) => (
+                <label
+                  key={srv}
+                  className="flex items-center gap-2 p-2.5 rounded-xl border border-slate-200 dark:border-slate-800 text-xs cursor-pointer hover:bg-slate-50 dark:hover:bg-slate-800/50"
+                >
+                  <input
+                    type="checkbox"
+                    disabled={!canWrite}
+                    checked={servicesOffered.includes(srv)}
+                    onChange={() => toggleService(srv)}
+                    className="rounded text-[#132B67]"
+                  />
+                  <span className="text-slate-700 dark:text-slate-300">{srv}</span>
+                </label>
+              ))}
+            </div>
+          </div>
+
+          {canWrite && (
+            <div className="flex justify-end pt-3 border-t border-slate-200 dark:border-slate-800">
+              <button
+                type="submit"
+                disabled={saving || uploadingLogo}
+                className="inline-flex items-center gap-2 px-6 py-2.5 text-xs sm:text-sm font-semibold text-white bg-[#132B67] hover:bg-[#0F2557] disabled:opacity-50 rounded-xl shadow-sm"
+              >
+                <Save className="w-4 h-4" />
+                {saving ? 'Saving Settings...' : 'Save All Settings'}
+              </button>
+            </div>
+          )}
+        </div>
+      </form>
+    </div>
+  );
+}
