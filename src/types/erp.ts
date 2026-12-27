@@ -1,11 +1,42 @@
 import type { Timestamp } from 'firebase/firestore';
 
 export type UserRole = 'super_admin' | 'shop_owner' | 'shop_staff' | 'customer';
-export type BusinessType = 'fertility_care' | 'pharmacy' | 'supplement_shop' | 'agro_input' | 'general_retail';
+export type BusinessType =
+  | 'general_retail'
+  | 'supplement_shop'
+  | 'fertility_care'
+  | 'agro_input'
+  | 'pharmacy'
+  | 'dispensary'
+  | 'clinic'
+  | 'dental_clinic'
+  | 'hospital'
+  | 'pharmacy_clinic'
+  | 'pharmacy_dental_clinic'
+  | 'hospital_pharmacy';
 export type SubscriptionStatus = 'trial' | 'active' | 'expired' | 'suspended';
 export type BillingCycle = 'monthly' | 'quarterly' | 'semi_annual' | 'annual';
-export type StaffRole = 'manager' | 'pharmacist' | 'cashier' | 'inventory_clerk' | 'accountant' | 'custom';
-export type PaymentMethod = 'cash' | 'mobile_money' | 'bank_transfer' | 'card' | 'credit' | 'other';
+export type StaffRole =
+  | 'manager'
+  | 'hospital_admin'
+  | 'clinic_manager'
+  | 'receptionist'
+  | 'records_officer'
+  | 'nurse'
+  | 'doctor'
+  | 'specialist_doctor'
+  | 'dentist'
+  | 'lab_scientist'
+  | 'radiology_staff'
+  | 'pharmacist'
+  | 'pharmacy_assistant'
+  | 'cashier'
+  | 'inventory_clerk'
+  | 'accountant'
+  | 'insurance_officer'
+  | 'ward_manager'
+  | 'custom';
+export type PaymentMethod = 'cash' | 'mobile_money' | 'bank_transfer' | 'card' | 'credit' | 'insurance' | 'other';
 export type ExpensePaymentMethod = 'cash' | 'mobile_money' | 'bank_transfer' | 'card' | 'other';
 
 export type SaleStatus =
@@ -42,7 +73,26 @@ export type ProductCategory =
 
 export type FulfilmentMethod = 'collection' | 'delivery' | 'both';
 export type CustomerType = 'existing' | 'potential' | 'inactive';
-export type FollowUpStatus = 'overdue' | 'due_today' | 'upcoming' | 'interested' | 'contacted' | 'completed';
+export type FollowUpStatus =
+  | 'overdue'
+  | 'due_today'
+  | 'upcoming'
+  | 'interested'
+  | 'contacted'
+  | 'completed'
+  | 'no_further_action';
+
+export type FollowUpActionCode =
+  | 'call_customer'
+  | 'send_sms'
+  | 'send_whatsapp'
+  | 'schedule_follow_up'
+  | 'send_payment_reminder'
+  | 'send_product_info'
+  | 'invite_to_shop'
+  | 'escalate_to_owner'
+  | 'mark_completed'
+  | 'no_further_action';
 export type SavingsAccount = 'cash' | 'bank_transfer' | 'mobile_money' | 'other';
 export type SavingsActivityStatus = 'active' | 'matured' | 'completed' | 'overdue';
 
@@ -68,10 +118,77 @@ export const BUSINESS_CATEGORY_PRESETS: Record<BusinessType, string[]> = {
   pharmacy: [
     'Prescription Medicine',
     'OTC Medicine',
+    'Antibiotics',
+    'Chronic Care',
     'Supplements',
     'Test Kits',
+    'Medical Devices',
     'Personal Care',
     'Consumables',
+    'Other',
+  ],
+  dispensary: [
+    'Essential Medicines',
+    'Prescription Medicine',
+    'OTC Medicine',
+    'Lab Consumables',
+    'Dressings & First Aid',
+    'Consultation',
+    'Other',
+  ],
+  clinic: [
+    'Consultation',
+    'Prescription Medicine',
+    'Lab Reagents',
+    'Medical Consumables',
+    'Procedures',
+    'Vaccines',
+    'Other',
+  ],
+  dental_clinic: [
+    'Dental Procedures',
+    'Dental Materials',
+    'Anesthetics',
+    'Oral Care Products',
+    'Prescription Medicine',
+    'Dental X-Ray',
+    'Other',
+  ],
+  hospital: [
+    'Prescription Medicine',
+    'IV Fluids & Injectables',
+    'Surgical Supplies',
+    'Lab Reagents',
+    'Radiology Consumables',
+    'Ward Consumables',
+    'Medical Equipment',
+    'Other',
+  ],
+  pharmacy_clinic: [
+    'Prescription Medicine',
+    'OTC Medicine',
+    'Consultation',
+    'Lab Consumables',
+    'Supplements',
+    'Medical Devices',
+    'Other',
+  ],
+  pharmacy_dental_clinic: [
+    'Prescription Medicine',
+    'OTC Medicine',
+    'Dental Materials',
+    'Oral Care Products',
+    'Dental Procedures',
+    'Supplements',
+    'Other',
+  ],
+  hospital_pharmacy: [
+    'Prescription Medicine',
+    'IV Fluids & Injectables',
+    'Surgical Supplies',
+    'OTC Medicine',
+    'Lab Reagents',
+    'Ward Consumables',
     'Other',
   ],
   supplement_shop: [
@@ -167,19 +284,39 @@ export const FIELD_LIMITS = {
 } as const;
 
 export const BUSINESS_TYPE_LABELS: Record<BusinessType, string> = {
-  fertility_care: 'Fertility Care Clinic & Pharmacy',
-  pharmacy: 'Pharmacy & Dispensary',
-  supplement_shop: 'Supplement & Wellness Shop',
+  general_retail: 'General Business / Retail',
+  supplement_shop: 'Supplements & Wellness Shop',
+  fertility_care: 'Fertility Care & Supplements',
   agro_input: 'Fertilizer & Agro-Input Shop',
-  general_retail: 'General Retail Business',
+  pharmacy: 'Pharmacy',
+  dispensary: 'Dispensary',
+  clinic: 'Outpatient Clinic',
+  dental_clinic: 'Dental Clinic',
+  hospital: 'Hospital (Full Inpatient & OPD)',
+  pharmacy_clinic: 'Pharmacy + Clinic',
+  pharmacy_dental_clinic: 'Pharmacy + Dental Clinic',
+  hospital_pharmacy: 'Hospital + Pharmacy',
 };
 
 export const STAFF_ROLE_LABELS: Record<StaffRole, string> = {
-  manager: 'Shop Manager',
+  manager: 'Shop / Facility Manager',
+  hospital_admin: 'Hospital Administrator',
+  clinic_manager: 'Clinic Manager',
+  receptionist: 'Receptionist / Front Desk',
+  records_officer: 'Medical Records Officer',
+  nurse: 'Nurse / Triage Officer',
+  doctor: 'Medical Doctor',
+  specialist_doctor: 'Specialist Doctor',
+  dentist: 'Dentist',
+  lab_scientist: 'Laboratory Technician / Scientist',
+  radiology_staff: 'Radiology / Imaging Staff',
   pharmacist: 'Pharmacist',
-  cashier: 'Cashier / Sales Clerk',
-  inventory_clerk: 'Inventory Clerk',
+  pharmacy_assistant: 'Pharmacy Assistant',
+  cashier: 'Cashier / Billing Clerk',
+  inventory_clerk: 'Inventory / Store Clerk',
   accountant: 'Accountant',
+  insurance_officer: 'Insurance Claims Officer',
+  ward_manager: 'Ward Manager',
   custom: 'Custom Role',
 };
 
@@ -191,6 +328,7 @@ export interface UserProfile {
   phone: string;
   role: UserRole;
   tenantId: string;
+  authorizedTenantIds?: string[];
   createdAt: Timestamp | null;
   updatedAt: Timestamp | null;
 }
@@ -218,6 +356,10 @@ export interface Tenant {
   name: string;
   tagline?: string;
   businessType: BusinessType;
+  enabledModules?: string[];
+  departments?: string[];
+  branches?: string[];
+  registrationNumber?: string;
   ownerId: string;
   ownerName: string;
   phone: string;
@@ -262,19 +404,51 @@ export interface StaffPermissions {
   canManageTeam?: boolean;
   canViewAuditTrail?: boolean;
   canManageSettings?: boolean;
+  // Healthcare & Clinical Department Permissions
+  canManagePatients?: boolean;
+  canManageTriage?: boolean;
+  canManageConsultations?: boolean;
+  canManageLab?: boolean;
+  canManageDental?: boolean;
+  canManageRadiology?: boolean;
+  canManagePrescriptions?: boolean;
+  canManageInpatient?: boolean;
+  canManageInsurance?: boolean;
+  canManageMedicalCatalogue?: boolean;
 }
 
 export interface StaffInvite extends StaffPermissions {
   id: string;
   tenantId: string;
   tenantName: string;
+  branchName?: string;
   email: string;
   fullName: string;
   role: StaffRole;
   status: 'pending' | 'claimed' | 'revoked';
+  expiresAt?: Timestamp | null;
+  expiresAtIso?: string;
+  claimedByUid?: string;
+  claimedByEmail?: string;
+  claimedAtIso?: string;
+  replacedByInviteId?: string;
   createdBy: string;
   createdAt: Timestamp | null;
   updatedAt: Timestamp | null;
+}
+
+export interface StaffInvitePreview {
+  code: string;
+  tenantId: string;
+  tenantName: string;
+  branchName?: string;
+  role: StaffRole;
+  status: 'pending' | 'claimed' | 'revoked' | 'expired';
+  expiresAtIso?: string;
+  emailRestricted: boolean;
+  maskedEmail?: string;
+  valid: boolean;
+  reason?: string;
 }
 
 export interface Employee extends StaffPermissions {
@@ -285,6 +459,7 @@ export interface Employee extends StaffPermissions {
   email: string;
   fullName: string;
   role: StaffRole;
+  branchName?: string;
   isActive: boolean;
   createdAt: Timestamp | null;
   updatedAt: Timestamp | null;
@@ -309,6 +484,11 @@ export interface Product {
   stockQuantity: number;
   lowStockThreshold: number;
   expiryDate: string;
+  batchNumber?: string;
+  manufacturer?: string;
+  barcode?: string;
+  storageRequirements?: string;
+  supplierName?: string;
   unit: string;
   isPublic: boolean;
   requiresPrescription?: boolean;
@@ -412,11 +592,14 @@ export interface SalePaymentRecord {
   recordedBy: string;
 }
 
+export type VatMode = 'none' | 'exclusive' | 'inclusive';
+
 export interface Sale {
   id: string;
   tenantId: string;
   receiptNumber: string;
   orderId?: string;
+  invoiceId?: string;
   customerId: string;
   customerName: string;
   customerPhone?: string;
@@ -426,6 +609,10 @@ export interface Sale {
   itemsDescription?: string;
   subtotal: number;
   discount: number;
+  vatEnabled?: boolean;
+  vatMode?: VatMode;
+  vatRate?: number;
+  vatAmount?: number;
   directCost?: number;
   totalAmount: number;
   amountPaid: number;
@@ -442,6 +629,8 @@ export interface Sale {
   soldByName: string;
   notes: string;
   saleDate: string;
+  lastEditedBy?: string;
+  lastEditedReason?: string;
   sourceRecordId?: string;
   reviewFlags?: string[];
   createdAt: Timestamp | null;
@@ -499,10 +688,20 @@ export interface Debt {
   updatedAt: Timestamp | null;
 }
 
+export type PaymentPurpose =
+  | 'current_sale'
+  | 'previous_debt'
+  | 'advance_payment'
+  | 'partial_payment'
+  | 'adjustment'
+  | 'reversal';
+
 export interface DebtPayment {
   id: string;
   tenantId: string;
   debtId: string;
+  saleId?: string;
+  invoiceId?: string;
   customerId: string;
   customerName: string;
   amount: number;
@@ -510,10 +709,25 @@ export interface DebtPayment {
   reference: string;
   paidDate?: string;
   source?: 'debt_repayment' | 'sale_payment' | 'advance_payment' | 'imported';
+  purpose?: PaymentPurpose;
+  notes?: string;
+  status?: 'active' | 'reversed';
   sourceRecordId?: string;
   recordedByUid: string;
   recordedByName: string;
   createdAt: Timestamp | null;
+}
+
+export interface ExpenseCategory {
+  id: string;
+  tenantId: string;
+  name: string;
+  description: string;
+  isActive: boolean;
+  isSystem?: boolean;
+  createdBy: string;
+  createdAt: Timestamp | null;
+  updatedAt: Timestamp | null;
 }
 
 export interface Supplier {
@@ -648,19 +862,52 @@ export interface FollowUpItem {
   customerName: string;
   customerPhone: string;
   dueDate: string;
+  scheduledTime?: string;
   status: FollowUpStatus;
   reason: string;
   recommendedAction: string;
+  recommendedActionCode?: FollowUpActionCode;
+  legacyRecommendedAction?: string;
   lastVisitDate: string;
   previousPurchasesSummary: string;
   customerNotes: string;
   conversations: FollowUpConversation[];
   assignedToUid: string;
   assignedToName: string;
+  completedByUid?: string;
+  completedByName?: string;
+  completedAtIso?: string;
+  escalatedToOwnerAt?: string;
+  escalatedByName?: string;
+  escalationNotes?: string;
+  closedReason?: string;
   createdBy: string;
   createdAt: Timestamp | null;
   updatedAt: Timestamp | null;
 }
+
+export type MessageTemplateCategory =
+  | 'patient_follow_up'
+  | 'dosage_day_10'
+  | 'dosage_day_20'
+  | 'dosage_day_30'
+  | 'registered_non_purchaser'
+  | 'thank_you'
+  | 'payment_received'
+  | 'debt_reminder'
+  | 'outstanding_balance'
+  | 'proforma_invoice'
+  | 'invoice'
+  | 'sales_receipt'
+  | 'order_confirmation'
+  | 'order_status_update'
+  | 'subscription_expiry'
+  | 'subscription_confirmed'
+  | 'general'
+  | 'promotional'
+  | 'follow_up'
+  | 'check_in'
+  | 'broadcast';
 
 export interface CommunicationLog {
   id: string;
@@ -669,10 +916,15 @@ export interface CommunicationLog {
   customerName: string;
   customerPhone: string;
   channel: 'whatsapp' | 'sms';
-  category: 'follow_up' | 'debt_reminder' | 'check_in' | 'broadcast';
+  category: MessageTemplateCategory;
   message: string;
-  status: 'sent' | 'logged' | 'failed';
+  status: 'pending' | 'processing' | 'submitted' | 'delivered' | 'sent' | 'logged' | 'failed' | 'rejected';
+  senderId?: string;
+  providerMessageId?: string;
+  providerResponse?: string;
   sentByUid: string;
+  approvedByName?: string;
+  deliveryError?: string;
   createdAt: Timestamp | null;
 }
 
@@ -691,7 +943,7 @@ export interface SmsCampaign {
   estimatedCost: number;
   deliveredCount: number;
   failedCount: number;
-  status: 'draft' | 'scheduled' | 'sent' | 'partial' | 'failed';
+  status: 'draft' | 'scheduled' | 'submitted' | 'sent' | 'partial' | 'failed';
   scheduledFor: string;
   errorSummary: string;
   createdByUid: string;
@@ -718,8 +970,11 @@ export interface MessageTemplate {
   id: string;
   tenantId: string;
   name: string;
-  category: 'follow_up' | 'debt_reminder' | 'check_in' | 'broadcast';
+  category: MessageTemplateCategory;
   body: string;
+  bodySw?: string;
+  bodyEn?: string;
+  isActive?: boolean;
   createdBy: string;
   createdAt: Timestamp | null;
   updatedAt: Timestamp | null;
@@ -736,6 +991,7 @@ export interface TenantSettings {
   defaultTaxRate: number;
   followUpDays: number;
   showOutOfStock?: boolean;
+  hiddenExpenseCategories?: string[];
   updatedAt: Timestamp | null;
 }
 
@@ -972,3 +1228,710 @@ export interface ContactInquiry {
   adminNotes: string;
   createdAt: Timestamp | null;
 }
+
+// =========================================================
+// PATIENT DOSAGE FOLLOW-UPS, 72H NON-PURCHASERS, BILLING, ADS, SUPPORT & BACKUPS
+// =========================================================
+
+export type DosageMilestoneKey = 'day_10' | 'day_20' | 'day_30';
+export type DosageMilestoneStatus = 'pending' | 'approved_sent' | 'cancelled' | 'dismissed' | 'failed';
+export type FollowUpDeliveryStatus =
+  | 'sent'
+  | 'logged'
+  | 'manual_wa_link'
+  | 'provider_not_configured'
+  | 'failed'
+  | 'pending';
+
+export interface DosageMilestone {
+  day: 10 | 20 | 30;
+  dueDate: string;
+  status: DosageMilestoneStatus;
+  messageBody: string;
+  channel?: 'whatsapp' | 'sms' | 'call';
+  approvedByUid?: string;
+  approvedByName?: string;
+  approvedAt?: string;
+  sentAt?: string;
+  deliveryStatus?: FollowUpDeliveryStatus;
+  deliveryError?: string;
+}
+
+export interface DosageFollowUp {
+  id: string;
+  tenantId: string;
+  customerId: string;
+  patientName: string;
+  phone: string;
+  productId?: string;
+  productName: string;
+  dosageDate: string;
+  notes: string;
+  responsibleStaffUid: string;
+  responsibleStaffName: string;
+  consentGiven: boolean;
+  preferredChannel: 'whatsapp' | 'sms' | 'call';
+  milestones: Record<DosageMilestoneKey, DosageMilestone>;
+  createdBy: string;
+  createdAt: Timestamp | null;
+  updatedAt: Timestamp | null;
+}
+
+export interface NoPurchaseFollowUp {
+  id: string;
+  tenantId: string;
+  customerId: string;
+  customerName: string;
+  phone: string;
+  registeredAt: string;
+  dueAt: string;
+  status: 'pending' | 'approved_sent' | 'dismissed' | 'auto_closed_purchased';
+  messageBody: string;
+  channel: 'whatsapp' | 'sms';
+  approvedByUid?: string;
+  approvedByName?: string;
+  handledAt?: string;
+  deliveryStatus?: FollowUpDeliveryStatus;
+  createdAt: Timestamp | null;
+  updatedAt: Timestamp | null;
+}
+
+export type BillingDocType = 'proforma' | 'invoice' | 'receipt';
+export type BillingDocStatus = 'draft' | 'issued' | 'partially_paid' | 'paid' | 'overdue' | 'cancelled';
+
+export interface BillingDocumentPayment {
+  amount: number;
+  method: PaymentMethod;
+  reference: string;
+  paidDate: string;
+  recordedBy: string;
+  purpose?: PaymentPurpose;
+}
+
+export interface BillingDocument {
+  id: string;
+  tenantId: string;
+  docType: BillingDocType;
+  docNumber: string;
+  linkedProformaId?: string;
+  linkedInvoiceId?: string;
+  linkedSaleId?: string;
+  customerId: string;
+  customerName: string;
+  customerPhone: string;
+  customerAddress: string;
+  items: LineItem[];
+  subtotal: number;
+  discount: number;
+  vatEnabled: boolean;
+  vatMode: VatMode;
+  vatRate: number;
+  vatAmount: number;
+  totalAmount: number;
+  amountPaid: number;
+  balanceDue: number;
+  status: BillingDocStatus;
+  issueDate: string;
+  dueDate: string;
+  validUntil: string;
+  paymentInstructions: string;
+  payments: BillingDocumentPayment[];
+  notes: string;
+  isTraFiscal: false;
+  createdByUid: string;
+  createdByName: string;
+  createdAt: Timestamp | null;
+  updatedAt: Timestamp | null;
+}
+
+export type LoginAdMediaType = 'image' | 'video';
+export type LoginAdAnimation = 'fade' | 'slide' | 'zoom' | 'ken_burns' | 'slide_fade' | 'pulse_glow';
+
+export interface LoginAd {
+  id: string;
+  advertiserName: string;
+  campaignTitle: string;
+  tagline: string;
+  mediaType: LoginAdMediaType;
+  mediaUrl: string;
+  animationStyle: LoginAdAnimation;
+  ctaText: string;
+  ctaUrl: string;
+  paymentAmount: number;
+  currency: string;
+  paymentStatus: 'paid' | 'pending' | 'unpaid';
+  approvalStatus: 'approved' | 'pending' | 'rejected';
+  isActive: boolean;
+  priority: number;
+  startDate: string;
+  expiryDate: string;
+  createdBy: string;
+  createdAt: Timestamp | null;
+  updatedAt: Timestamp | null;
+}
+
+export interface SupportAccessLog {
+  id: string;
+  superAdminUid: string;
+  superAdminEmail: string;
+  tenantId: string;
+  tenantName: string;
+  reason: string;
+  restrictedInvestigation: boolean;
+  ownerNotified: boolean;
+  startedAt: Timestamp | null;
+  endedAt?: Timestamp | null;
+  actionsSummary: string;
+}
+
+export interface BackupManifestEntry {
+  id: string;
+  scope: 'full' | 'tenant';
+  tenantId: string;
+  tenantName: string;
+  createdAt: string;
+  trigger: 'manual' | 'scheduled';
+  fileName: string;
+  sizeBytes: number;
+  sha256: string;
+  encrypted: boolean;
+  collectionsCount: number;
+  documentsCount: number;
+  status: 'completed' | 'failed';
+}
+
+// =========================================================
+// HEALTHCARE, PHARMACY, CLINIC, LAB, DENTAL, RADIOLOGY, HOSPITAL & INSURANCE ERP TYPES
+// =========================================================
+
+export type GenderType = 'male' | 'female' | 'other';
+
+export interface PatientRecord {
+  id: string;
+  tenantId: string;
+  patientNumber: string; // e.g. PAT-2026-0001
+  fullName: string;
+  dateOfBirth: string;
+  sex: GenderType;
+  phone: string;
+  altPhone?: string;
+  email?: string;
+  address: string;
+  emergencyContactName: string;
+  emergencyContactPhone: string;
+  nextOfKinName?: string;
+  nextOfKinRelation?: string;
+  bloodGroup?: string;
+  allergies: string;
+  chronicConditions: string;
+  medicalHistory: string;
+  insurerId?: string;
+  insurerName?: string;
+  insuranceMembershipNo?: string;
+  insuranceMemberType?: 'principal' | 'dependant';
+  insuranceValidUntil?: string;
+  insuranceCoverageCategory?: string;
+  insuranceVerificationStatus?: 'unverified' | 'verified' | 'expired' | 'rejected';
+  linkedUserUid?: string; // Authenticated patient portal binding
+  registrationDate: string;
+  isDemo?: boolean;
+  createdBy: string;
+  createdAt: Timestamp | null;
+  updatedAt: Timestamp | null;
+}
+
+export type AppointmentStatus =
+  | 'scheduled'
+  | 'waiting'
+  | 'triaged'
+  | 'in_consultation'
+  | 'completed'
+  | 'missed'
+  | 'rescheduled'
+  | 'cancelled';
+
+export interface AppointmentQueueItem {
+  id: string;
+  tenantId: string;
+  patientId: string;
+  patientNumber: string;
+  patientName: string;
+  patientPhone: string;
+  department: string; // Consultation, Dental, Laboratory, Pharmacy, Antenatal, etc.
+  doctorUid?: string;
+  doctorName?: string;
+  visitType: 'appointment' | 'walk_in' | 'follow_up' | 'emergency';
+  queueNumber: string; // e.g. Q-001
+  appointmentDate: string;
+  appointmentTime: string;
+  reason: string;
+  status: AppointmentStatus;
+  priority: 'normal' | 'urgent' | 'emergency';
+  smsReminderSent?: boolean;
+  createdBy: string;
+  createdAt: Timestamp | null;
+  updatedAt: Timestamp | null;
+}
+
+export interface TriageVitalsRecord {
+  id: string;
+  tenantId: string;
+  patientId: string;
+  patientName: string;
+  appointmentId?: string;
+  weightKg: number;
+  heightCm: number;
+  bmi: number;
+  bpSystolic: number;
+  bpDiastolic: number;
+  temperatureC: number;
+  pulseBpm: number;
+  respiratoryRate: number;
+  spo2Percent: number;
+  bloodGlucoseMmol?: number;
+  chiefComplaints: string;
+  allergiesVerified: string;
+  criticalFlags: string[];
+  notes: string;
+  recordedByUid: string;
+  recordedByName: string;
+  recordedAtIso: string;
+  createdAt: Timestamp | null;
+}
+
+export interface ClinicalAmendment {
+  amendedAtIso: string;
+  amendedByUid: string;
+  amendedByName: string;
+  reason: string;
+  note: string;
+}
+
+export interface ClinicalConsultation {
+  id: string;
+  tenantId: string;
+  patientId: string;
+  patientNumber: string;
+  patientName: string;
+  appointmentId?: string;
+  triageId?: string;
+  department: string;
+  doctorUid: string;
+  doctorName: string;
+  chiefComplaint: string;
+  historyOfPresentIllness: string;
+  examinationFindings: string;
+  diagnosis: string;
+  icdCode?: string;
+  treatmentPlan: string;
+  followUpDate?: string;
+  referralNotes?: string;
+  referredTo?: string;
+  status: 'draft' | 'finalized';
+  finalizedAtIso?: string;
+  amendments: ClinicalAmendment[];
+  consultationFee: number;
+  createdAt: Timestamp | null;
+  updatedAt: Timestamp | null;
+}
+
+export interface PrescriptionItem {
+  productId: string;
+  medicineName: string;
+  dosage: string;
+  frequency: string;
+  duration: string;
+  instructions: string;
+  quantityPrescribed: number;
+  quantityDispensed: number;
+  unitPrice: number;
+  batchNumber?: string;
+  expiryDate?: string;
+}
+
+export interface PrescriptionModificationLog {
+  modifiedAtIso: string;
+  modifiedByUid: string;
+  modifiedByName: string;
+  reason: string;
+  summary: string;
+}
+
+export interface PrescriptionRecord {
+  id: string;
+  tenantId: string;
+  prescriptionNumber: string;
+  patientId: string;
+  patientNumber: string;
+  patientName: string;
+  patientPhone: string;
+  consultationId?: string;
+  prescribedByUid: string;
+  prescribedByName: string;
+  department: string;
+  items: PrescriptionItem[];
+  status: 'pending' | 'verified' | 'partially_dispensed' | 'dispensed' | 'cancelled';
+  dispensedByUid?: string;
+  dispensedByName?: string;
+  dispensedAtIso?: string;
+  linkedSaleId?: string;
+  totalAmount: number;
+  notes: string;
+  modifications: PrescriptionModificationLog[];
+  createdAt: Timestamp | null;
+  updatedAt: Timestamp | null;
+}
+
+export interface LabTestDefinition {
+  id: string;
+  tenantId: string;
+  code: string;
+  name: string;
+  category: string; // Hematology, Biochemistry, Microbiology, Parasitology, Serology, Urinalysis
+  sampleType: string; // Blood, Urine, Stool, Swab, Sputum
+  preparationInstructions: string;
+  referenceRange: string;
+  unit: string;
+  price: number;
+  turnaroundHours: number;
+  isActive: boolean;
+  createdBy: string;
+  createdAt: Timestamp | null;
+  updatedAt: Timestamp | null;
+}
+
+export type LabOrderStatus =
+  | 'requested'
+  | 'sample_collected'
+  | 'in_progress'
+  | 'results_entered'
+  | 'verified'
+  | 'rejected';
+
+export interface LabOrder {
+  id: string;
+  tenantId: string;
+  orderNumber: string;
+  patientId: string;
+  patientNumber: string;
+  patientName: string;
+  consultationId?: string;
+  testId: string;
+  testCode: string;
+  testName: string;
+  sampleType: string;
+  referenceRange: string;
+  unit: string;
+  price: number;
+  status: LabOrderStatus;
+  priority: 'routine' | 'urgent' | 'stat';
+  requestedByUid: string;
+  requestedByName: string;
+  sampleCollectedBy?: string;
+  sampleCollectedAtIso?: string;
+  rejectionReason?: string;
+  resultValue: string;
+  resultInterpretation: string;
+  isCriticalResult: boolean;
+  enteredByUid?: string;
+  enteredByName?: string;
+  enteredAtIso?: string;
+  verifiedByUid?: string;
+  verifiedByName?: string;
+  verifiedAtIso?: string;
+  billingStatus: 'unbilled' | 'billed' | 'paid' | 'insurance_claimed';
+  createdAt: Timestamp | null;
+  updatedAt: Timestamp | null;
+}
+
+export type DentalToothCondition =
+  | 'healthy'
+  | 'caries'
+  | 'filled'
+  | 'crown'
+  | 'root_canal'
+  | 'missing'
+  | 'extraction_needed'
+  | 'fracture'
+  | 'implant';
+
+export interface DentalToothEntry {
+  toothNumber: number; // FDI notation 11-18, 21-28, 31-38, 41-48
+  condition: DentalToothCondition;
+  notes: string;
+  procedureDone?: string;
+  updatedAtIso: string;
+}
+
+export interface DentalRecord {
+  id: string;
+  tenantId: string;
+  patientId: string;
+  patientNumber: string;
+  patientName: string;
+  dentistUid: string;
+  dentistName: string;
+  visitDate: string;
+  toothChart: DentalToothEntry[];
+  diagnosis: string;
+  procedureName: string;
+  procedurePrice: number;
+  treatmentPlan: string;
+  prescriptionSummary: string;
+  followUpDate?: string;
+  billingStatus: 'unbilled' | 'billed' | 'paid' | 'insurance_claimed';
+  notes: string;
+  createdAt: Timestamp | null;
+  updatedAt: Timestamp | null;
+}
+
+export type RadiologyStatus = 'requested' | 'scheduled' | 'in_progress' | 'reported' | 'verified' | 'cancelled';
+
+export interface RadiologyOrder {
+  id: string;
+  tenantId: string;
+  orderNumber: string;
+  patientId: string;
+  patientNumber: string;
+  patientName: string;
+  consultationId?: string;
+  modality: 'X-Ray' | 'Ultrasound' | 'CT Scan' | 'MRI' | 'ECG' | 'Dental X-Ray' | 'Other';
+  studyName: string;
+  clinicalIndication: string;
+  price: number;
+  status: RadiologyStatus;
+  scheduledFor?: string;
+  requestedByUid: string;
+  requestedByName: string;
+  findings: string;
+  impression: string;
+  attachmentUrl?: string;
+  reportedByUid?: string;
+  reportedByName?: string;
+  verifiedByUid?: string;
+  verifiedByName?: string;
+  verifiedAtIso?: string;
+  billingStatus: 'unbilled' | 'billed' | 'paid' | 'insurance_claimed';
+  createdAt: Timestamp | null;
+  updatedAt: Timestamp | null;
+}
+
+export interface HospitalWard {
+  id: string;
+  tenantId: string;
+  name: string;
+  wardType: 'general' | 'private' | 'maternity' | 'pediatric' | 'icu' | 'surgical' | 'emergency';
+  department: string;
+  dailyBedRate: number;
+  capacity: number;
+  isActive: boolean;
+  createdBy: string;
+  createdAt: Timestamp | null;
+  updatedAt: Timestamp | null;
+}
+
+export type BedStatus = 'available' | 'occupied' | 'reserved' | 'cleaning' | 'maintenance';
+
+export interface HospitalBed {
+  id: string;
+  tenantId: string;
+  wardId: string;
+  wardName: string;
+  bedNumber: string;
+  roomNumber: string;
+  dailyRate: number;
+  status: BedStatus;
+  currentAdmissionId: string;
+  currentPatientId: string;
+  currentPatientName: string;
+  updatedAt: Timestamp | null;
+}
+
+export interface InpatientChargeItem {
+  id: string;
+  date: string;
+  department: 'Bed & Ward' | 'Consultation' | 'Laboratory' | 'Radiology' | 'Pharmacy' | 'Procedure' | 'Nursing';
+  description: string;
+  qty: number;
+  unitPrice: number;
+  total: number;
+  recordedByName: string;
+}
+
+export interface InpatientAdmission {
+  id: string;
+  tenantId: string;
+  admissionNumber: string;
+  patientId: string;
+  patientNumber: string;
+  patientName: string;
+  admittingDoctorUid: string;
+  admittingDoctorName: string;
+  department: string;
+  wardId: string;
+  wardName: string;
+  bedId: string;
+  bedNumber: string;
+  admissionDate: string;
+  admissionReason: string;
+  initialDiagnosis: string;
+  status: 'admitted' | 'transferred' | 'clinically_discharged' | 'discharged';
+  charges: InpatientChargeItem[];
+  totalCharges: number;
+  amountPaid: number;
+  insuranceCovered: number;
+  balanceDue: number;
+  // Clinical discharge tracked strictly SEPARATELY from financial clearance!
+  clinicalDischargeAuthorized: boolean;
+  clinicalDischargeByName?: string;
+  clinicalDischargeAtIso?: string;
+  dischargeSummary?: string;
+  dischargeMedications?: string;
+  dischargeFollowUpDate?: string;
+  financialCleared: boolean;
+  financialClearedByName?: string;
+  financialClearedAtIso?: string;
+  createdAt: Timestamp | null;
+  updatedAt: Timestamp | null;
+}
+
+export interface NursingCareNote {
+  id: string;
+  tenantId: string;
+  admissionId: string;
+  patientId: string;
+  patientName: string;
+  noteType: 'vitals' | 'observation' | 'medication_admin' | 'fluid_io' | 'care_plan' | 'shift_handover';
+  shift: 'morning' | 'afternoon' | 'night';
+  summary: string;
+  medicationGiven?: string;
+  dosageGiven?: string;
+  fluidIntakeMl?: number;
+  fluidOutputMl?: number;
+  vitalsSnapshot?: string;
+  nurseUid: string;
+  nurseName: string;
+  recordedAtIso: string;
+  createdAt: Timestamp | null;
+}
+
+export interface InsuranceProvider {
+  id: string;
+  tenantId: string;
+  name: string; // e.g. NHIF, Jubilee, AAR, Strategis, Resolution, Corporate Scheme
+  schemeType: 'nhif' | 'private' | 'corporate' | 'community';
+  defaultCoveragePercent: number; // e.g. 80 or 100
+  defaultCopayPercent: number; // e.g. 20 or 0
+  annualLimit: number;
+  excludedCategories: string[];
+  requiresPreAuth: boolean;
+  contactPhone: string;
+  contactEmail: string;
+  notes: string;
+  isActive: boolean;
+  createdBy: string;
+  createdAt: Timestamp | null;
+  updatedAt: Timestamp | null;
+}
+
+export type InsuranceClaimStatus =
+  | 'draft'
+  | 'pending_review'
+  | 'submitted'
+  | 'approved'
+  | 'partially_approved'
+  | 'rejected'
+  | 'paid';
+
+export interface InsuranceClaim {
+  id: string;
+  tenantId: string;
+  claimNumber: string;
+  insurerId: string;
+  insurerName: string;
+  patientId: string;
+  patientNumber: string;
+  patientName: string;
+  membershipNumber: string;
+  memberType: 'principal' | 'dependant';
+  verificationStatus: 'unverified' | 'verified' | 'expired' | 'rejected';
+  serviceDate: string;
+  department: string;
+  servicesSummary: string;
+  totalServiceCost: number;
+  insurerCoveredAmount: number;
+  patientCopayment: number;
+  nonCoveredCharges: number;
+  amountPaidByPatient: number;
+  amountClaimedFromInsurer: number;
+  approvedAmount: number;
+  amountPaidByInsurer: number;
+  outstandingInsurerBalance: number;
+  status: InsuranceClaimStatus;
+  rejectionReason?: string;
+  submissionReference?: string;
+  notes: string;
+  createdByUid: string;
+  createdByName: string;
+  createdAt: Timestamp | null;
+  updatedAt: Timestamp | null;
+}
+
+export interface MedicalServiceItem {
+  id: string;
+  tenantId: string;
+  code: string;
+  name: string;
+  department: 'Consultation' | 'Laboratory' | 'Dental' | 'Radiology' | 'Inpatient' | 'Pharmacy' | 'Procedure' | 'Other';
+  cashPrice: number;
+  insuranceTariffPrice: number;
+  isInsuranceCovered: boolean;
+  description: string;
+  isActive: boolean;
+  createdBy: string;
+  createdAt: Timestamp | null;
+  updatedAt: Timestamp | null;
+}
+
+export interface PharmacyPurchaseOrder {
+  id: string;
+  tenantId: string;
+  poNumber: string;
+  supplierId: string;
+  supplierName: string;
+  orderDate: string;
+  expectedDate: string;
+  receivedDate?: string;
+  status: 'draft' | 'ordered' | 'partially_received' | 'received' | 'cancelled';
+  items: Array<{
+    productId: string;
+    productName: string;
+    batchNumber: string;
+    expiryDate: string;
+    qtyOrdered: number;
+    qtyReceived: number;
+    unitCost: number;
+    totalCost: number;
+  }>;
+  totalAmount: number;
+  notes: string;
+  createdByUid: string;
+  createdByName: string;
+  createdAt: Timestamp | null;
+  updatedAt: Timestamp | null;
+}
+
+export interface PatientAccessLog {
+  id: string;
+  tenantId: string;
+  patientId: string;
+  patientName: string;
+  actorUid: string;
+  actorEmail: string;
+  actorRole: string;
+  action: 'VIEW_EMR' | 'CREATE_PATIENT' | 'UPDATE_PATIENT' | 'CREATE_CONSULTATION' | 'AMEND_CONSULTATION' | 'VIEW_LAB' | 'DISPENSE_RX' | 'ADMIT_PATIENT' | 'DISCHARGE_PATIENT';
+  details: string;
+  createdAt: Timestamp | null;
+}
+
+

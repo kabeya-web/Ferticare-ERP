@@ -2,7 +2,9 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   AlertTriangle,
   BarChart3,
+  BedDouble,
   Bell,
+  BookOpen,
   Calculator,
   ChevronDown,
   ChevronLeft,
@@ -12,6 +14,8 @@ import {
   CreditCard,
   ExternalLink,
   FileSpreadsheet,
+  FileText,
+  FlaskConical,
   Globe,
   History,
   KeyRound,
@@ -25,12 +29,17 @@ import {
   Package,
   Phone,
   PiggyBank,
+  Pill,
   Receipt,
+  ScanLine,
   Search,
   Settings,
   Shield,
+  ShieldCheck,
   ShoppingCart,
+  Smile,
   Sparkles,
+  Stethoscope,
   Store,
   Sun,
   Truck,
@@ -41,23 +50,32 @@ import {
 } from 'lucide-react';
 import { AuthScreen } from './components/AuthScreen';
 import { BrandMark } from './components/BrandMark';
+import { CalculatorWidget } from './components/CalculatorWidget';
+import { DemoTrainingWorkspace } from './components/DemoTrainingWorkspace';
+import { FollowUpApprovalPopup, type ApprovalQueueItem } from './components/FollowUpApprovalPopup';
 import { ShopFooter } from './components/ShopFooter';
 import { useAuth } from './contexts/AuthContext';
+import { useLanguage } from './contexts/LanguageContext';
 import {
+  claimStaffInvite,
   fetchPlatformSettings,
   fetchSmsConfig,
   fetchTenantSettings,
+  previewStaffInvite,
   listAuditLogs,
+  listBillingDocuments,
   listCommunications,
   listCustomers,
   listDebtPayments,
   listDebts,
+  listDosageFollowUps,
   listEmployees,
   listExpenses,
   listFinanceEntries,
   listFollowUps,
   listMessageTemplates,
   listMySubscriptionPayments,
+  listNoPurchaseFollowUps,
   listPlatformNotifications,
   listProductCosts,
   listProducts,
@@ -75,6 +93,7 @@ import {
   listTenantOrders,
   DEFAULT_PLATFORM_SETTINGS,
 } from './lib/firestoreService';
+import { detectNonPurchasingCustomers72h, getDueDosageReminders } from './lib/followUpEngine';
 import { formatMoney, isSafeMediaUrl, todayIsoDate } from './lib/format';
 import {
   getTabasamuCatalogMissingCount,
@@ -94,6 +113,7 @@ import { ExpensesView } from './modules/ExpensesView';
 import { FinanceView } from './modules/FinanceView';
 import { FollowUpsView } from './modules/FollowUpsView';
 import { InventoryView } from './modules/InventoryView';
+import { InvoicesView } from './modules/InvoicesView';
 import { MigrationView } from './modules/MigrationView';
 import { OrdersView } from './modules/OrdersView';
 import { PublicHomepage } from './modules/PublicHomepage';
@@ -104,20 +124,49 @@ import { SmsSettingsView } from './modules/SmsSettingsView';
 import { SubscriptionView } from './modules/SubscriptionView';
 import { SuperAdminView } from './modules/SuperAdminView';
 import { SuppliersView } from './modules/SuppliersView';
+import { PharmacyDispensingView } from './modules/PharmacyDispensingView';
+import { PatientsClinicView } from './modules/PatientsClinicView';
+import { LabRadiologyView } from './modules/LabRadiologyView';
+import { DentalClinicView } from './modules/DentalClinicView';
+import { HospitalInpatientView } from './modules/HospitalInpatientView';
+import { InsuranceCatalogueView } from './modules/InsuranceCatalogueView';
+import {
+  listAdmissions,
+  listAppointments,
+  listBeds,
+  listConsultations,
+  listDentalRecords,
+  listInsuranceClaims,
+  listInsuranceProviders,
+  listLabOrders,
+  listLabTests,
+  listMedicalServices,
+  listNursingNotes,
+  listPatients,
+  listPharmacyPurchaseOrders,
+  listPrescriptions,
+  listRadiologyOrders,
+  listTriageRecords,
+  listWards,
+} from './lib/healthcareService';
+import { isHealthcareBusinessType, isHealthcareModuleEnabled } from './lib/industryModules';
 import {
   BUSINESS_TYPE_LABELS,
   STAFF_ROLE_LABELS,
   type AuditLog,
+  type BillingDocument,
   type CommunicationLog,
   type Customer,
   type CustomerOrder,
   type Debt,
   type DebtPayment,
+  type DosageFollowUp,
   type Employee,
   type Expense,
   type FinanceEntry,
   type FollowUpItem,
   type MessageTemplate,
+  type NoPurchaseFollowUp,
   type PlatformNotification,
   type PlatformSettings,
   type Product,
@@ -129,6 +178,7 @@ import {
   type SmsCampaign,
   type SmsConfig,
   type StaffInvite,
+  type StaffInvitePreview,
   type StockMovement,
   type SubscriptionPayment,
   type SubscriptionPlan,
@@ -136,6 +186,23 @@ import {
   type SupplierTransaction,
   type SupportTicket,
   type TenantSettings,
+  type AppointmentQueueItem,
+  type ClinicalConsultation,
+  type DentalRecord,
+  type HospitalBed,
+  type HospitalWard,
+  type InpatientAdmission,
+  type InsuranceClaim,
+  type InsuranceProvider,
+  type LabOrder,
+  type LabTestDefinition,
+  type MedicalServiceItem,
+  type NursingCareNote,
+  type PatientRecord,
+  type PharmacyPurchaseOrder,
+  type PrescriptionRecord,
+  type RadiologyOrder,
+  type TriageVitalsRecord,
 } from './types/erp';
 
 type WorkspaceMode = 'shop' | 'admin' | 'customer';
@@ -143,6 +210,7 @@ type WorkspaceMode = 'shop' | 'admin' | 'customer';
 export type ShopModuleId =
   | 'dashboard'
   | 'sales'
+  | 'invoices'
   | 'orders'
   | 'marketplace'
   | 'customers'
@@ -161,7 +229,15 @@ export type ShopModuleId =
   | 'subscription'
   | 'sms_settings'
   | 'settings'
-  | 'migration';
+  | 'migration'
+  | 'pharmacy_dispensing'
+  | 'patients_clinic'
+  | 'laboratory'
+  | 'dental_clinic'
+  | 'radiology'
+  | 'inpatient_hospital'
+  | 'insurance_claims'
+  | 'medical_catalogue';
 
 interface PrefillComm {
   id: string;
@@ -189,18 +265,31 @@ export default function App() {
     profile,
     tenant,
     employeeRecord,
+    authorizedShops,
+    switchShop,
     isSuperAdmin,
     isTenantOwner,
     canViewAdminFinancials,
     isSubscriptionExpired,
     permissions,
+    supportSession,
+    exitSupportAccess,
     authReady,
     loadingContext,
     refreshAccount,
     signOut,
   } = useAuth();
+  const { language, setLanguage, pick } = useLanguage();
 
   const [mode, setMode] = useState<WorkspaceMode>('shop');
+  const [demoMode, setDemoMode] = useState(false);
+  const [calcOpen, setCalcOpen] = useState(false);
+  const [approvalPopupOpen, setApprovalPopupOpen] = useState(false);
+  const [joinInviteOpen, setJoinInviteOpen] = useState(false);
+  const [joinInviteCode, setJoinInviteCode] = useState('');
+  const [joinInvitePreview, setJoinInvitePreview] = useState<StaffInvitePreview | null>(null);
+  const [joinInviteBusy, setJoinInviteBusy] = useState(false);
+  const [joinInviteMsg, setJoinInviteMsg] = useState<{ type: 'error' | 'success'; text: string } | null>(null);
   const [customerBrowseOnly, setCustomerBrowseOnly] = useState(false);
   const [showShopOnboarding, setShowShopOnboarding] = useState(false);
   const [activeTab, setActiveTab] = useState<ShopModuleId>('dashboard');
@@ -209,44 +298,119 @@ export default function App() {
   const [collapsedGroups, setCollapsedGroups] = useState<Record<string, boolean>>({});
   const [prefillRecipient, setPrefillRecipient] = useState<PrefillComm | null>(null);
 
-  // Public homepage & auth route state (/, /login, /register)
-  const [publicView, setPublicView] = useState<'home' | 'login' | 'register'>(() => {
-    const p = typeof window !== 'undefined' ? window.location.pathname.toLowerCase() : '/';
-    if (p === '/login' || p === '/signin') return 'login';
-    if (p === '/register' || p === '/signup') return 'register';
+  const handleCheckJoinInvite = async () => {
+    setJoinInviteMsg(null);
+    if (!joinInviteCode.trim()) return;
+    setJoinInviteBusy(true);
+    try {
+      const p = await previewStaffInvite(joinInviteCode.trim());
+      setJoinInvitePreview(p);
+      if (!p.valid) {
+        setJoinInviteMsg({ type: 'error', text: p.reason || 'This invitation code is no longer valid.' });
+      }
+    } catch (err) {
+      setJoinInvitePreview(null);
+      setJoinInviteMsg({ type: 'error', text: err instanceof Error ? err.message : 'Unable to check code.' });
+    } finally {
+      setJoinInviteBusy(false);
+    }
+  };
+
+  const handleAcceptJoinInvite = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setJoinInviteMsg(null);
+    if (!joinInviteCode.trim()) return;
+    setJoinInviteBusy(true);
+    try {
+      const joined = await claimStaffInvite(joinInviteCode.trim());
+      setJoinInviteMsg({
+        type: 'success',
+        text: `Joined ${joined.tenantName} as ${STAFF_ROLE_LABELS[joined.role] || joined.role}. Switching workspace...`,
+      });
+      setJoinInviteCode('');
+      setJoinInvitePreview(null);
+      setCustomerBrowseOnly(false);
+      setMode('shop');
+      await refreshAccount();
+      setTimeout(() => {
+        setJoinInviteOpen(false);
+        setJoinInviteMsg(null);
+      }, 900);
+    } catch (err) {
+      setJoinInviteMsg({ type: 'error', text: err instanceof Error ? err.message : 'Could not accept invitation.' });
+    } finally {
+      setJoinInviteBusy(false);
+    }
+  };
+
+  // Explicit 4-route state machine:
+  // '/'          -> Public website homepage (ALWAYS opens first, never auto-redirects)
+  // '/login'     -> System login (transitions to /dashboard upon successful sign-in)
+  // '/register'  -> New account registration (transitions to /dashboard upon verification)
+  // '/dashboard' -> Protected ERP workspace (redirects unauthenticated visitors to /login)
+  type AppRoute = 'home' | 'login' | 'register' | 'dashboard';
+
+  const parseAppRoute = (pathname: string): AppRoute => {
+    const clean = pathname.toLowerCase().replace(/\/+$/, '') || '/';
+    if (clean === '/login' || clean === '/signin') return 'login';
+    if (clean === '/register' || clean === '/signup') return 'register';
+    if (clean === '/dashboard' || clean.startsWith('/dashboard/') || clean === '/app') {
+      return 'dashboard';
+    }
     return 'home';
-  });
-  const [showPublicHomeWhenSignedIn, setShowPublicHomeWhenSignedIn] = useState(false);
+  };
+
+  const [appRoute, setAppRoute] = useState<AppRoute>(() =>
+    typeof window !== 'undefined' ? parseAppRoute(window.location.pathname) : 'home'
+  );
 
   useEffect(() => {
     const onPopState = () => {
-      const p = window.location.pathname.toLowerCase();
-      if (p === '/login' || p === '/signin') {
-        setPublicView('login');
-        setShowPublicHomeWhenSignedIn(false);
-      } else if (p === '/register' || p === '/signup') {
-        setPublicView('register');
-        setShowPublicHomeWhenSignedIn(false);
-      } else {
-        setPublicView('home');
-      }
+      setAppRoute(parseAppRoute(window.location.pathname));
     };
     window.addEventListener('popstate', onPopState);
     return () => window.removeEventListener('popstate', onPopState);
   }, []);
 
-  const navigatePublic = useCallback((target: 'home' | 'login' | 'register') => {
-    setPublicView(target);
-    const nextPath = target === 'home' ? '/' : target === 'login' ? '/login' : '/register';
+  const navigateRoute = useCallback((target: AppRoute, replace = false) => {
+    setAppRoute(target);
+    const nextPath =
+      target === 'home'
+        ? '/'
+        : target === 'login'
+          ? '/login'
+          : target === 'register'
+            ? '/register'
+            : '/dashboard';
     try {
       if (window.location.pathname !== nextPath) {
-        window.history.pushState({}, '', nextPath);
+        if (replace) {
+          window.history.replaceState({}, '', nextPath);
+        } else {
+          window.history.pushState({}, '', nextPath);
+        }
       }
     } catch {
       // ignore history errors in sandboxed iframes
     }
     window.scrollTo({ top: 0, behavior: 'smooth' });
   }, []);
+
+  // After successful authentication on /login or /register, transition seamlessly to /dashboard.
+  // NEVER auto-redirect visitors away from '/' (the public homepage).
+  useEffect(() => {
+    if (!authReady) return;
+    if (firebaseUser && firebaseUser.emailVerified && (appRoute === 'login' || appRoute === 'register')) {
+      navigateRoute('dashboard', true);
+    } else if ((!firebaseUser || !firebaseUser.emailVerified) && appRoute === 'dashboard') {
+      navigateRoute('login', true);
+    }
+  }, [authReady, firebaseUser, appRoute, navigateRoute]);
+
+  const handleSignOutToHome = useCallback(async () => {
+    await signOut();
+    navigateRoute('home', true);
+  }, [signOut, navigateRoute]);
 
   // Dark / Light mode
   const [darkMode, setDarkMode] = useState<boolean>(() => {
@@ -316,6 +480,9 @@ export default function App() {
   const [savingsActivities, setSavingsActivities] = useState<SavingsActivity[]>([]);
   const [savingsTransactions, setSavingsTransactions] = useState<SavingsTransaction[]>([]);
   const [followUps, setFollowUps] = useState<FollowUpItem[]>([]);
+  const [dosageFollowUps, setDosageFollowUps] = useState<DosageFollowUp[]>([]);
+  const [noPurchaseFollowUps, setNoPurchaseFollowUps] = useState<NoPurchaseFollowUp[]>([]);
+  const [billingDocuments, setBillingDocuments] = useState<BillingDocument[]>([]);
   const [smsCampaigns, setSmsCampaigns] = useState<SmsCampaign[]>([]);
   const [employees, setEmployees] = useState<Employee[]>([]);
   const [invites, setInvites] = useState<StaffInvite[]>([]);
@@ -328,6 +495,25 @@ export default function App() {
   const [supplierTransactions, setSupplierTransactions] = useState<SupplierTransaction[]>([]);
   const [tickets, setTickets] = useState<SupportTicket[]>([]);
   const [notifications, setNotifications] = useState<PlatformNotification[]>([]);
+
+  // Healthcare Multi-Industry Datasets (lazy-loaded ONLY for healthcare tenants)
+  const [patients, setPatients] = useState<PatientRecord[]>([]);
+  const [appointments, setAppointments] = useState<AppointmentQueueItem[]>([]);
+  const [triageRecords, setTriageRecords] = useState<TriageVitalsRecord[]>([]);
+  const [consultations, setConsultations] = useState<ClinicalConsultation[]>([]);
+  const [prescriptions, setPrescriptions] = useState<PrescriptionRecord[]>([]);
+  const [pharmacyPOs, setPharmacyPOs] = useState<PharmacyPurchaseOrder[]>([]);
+  const [labTests, setLabTests] = useState<LabTestDefinition[]>([]);
+  const [labOrders, setLabOrders] = useState<LabOrder[]>([]);
+  const [dentalRecords, setDentalRecords] = useState<DentalRecord[]>([]);
+  const [radiologyOrders, setRadiologyOrders] = useState<RadiologyOrder[]>([]);
+  const [wards, setWards] = useState<HospitalWard[]>([]);
+  const [beds, setBeds] = useState<HospitalBed[]>([]);
+  const [admissions, setAdmissions] = useState<InpatientAdmission[]>([]);
+  const [nursingNotes, setNursingNotes] = useState<NursingCareNote[]>([]);
+  const [insurers, setInsurers] = useState<InsuranceProvider[]>([]);
+  const [insuranceClaims, setInsuranceClaims] = useState<InsuranceClaim[]>([]);
+  const [medicalServices, setMedicalServices] = useState<MedicalServiceItem[]>([]);
 
   // Load platform settings once signed in
   useEffect(() => {
@@ -382,6 +568,9 @@ export default function App() {
         sups,
         supTxs,
         fUps,
+        dosageUps,
+        noPurchUps,
+        billDocs,
         smsCamps,
         emps,
         invs,
@@ -413,16 +602,19 @@ export default function App() {
         canReadSuppliers ? safe(listSuppliers(tenant.id), []) : Promise.resolve([]),
         canReadSuppliers ? safe(listSupplierTransactions(tenant.id), []) : Promise.resolve([]),
         safe(listFollowUps(tenant.id), []),
+        safe(listDosageFollowUps(tenant.id), []),
+        safe(listNoPurchaseFollowUps(tenant.id), []),
+        safe(listBillingDocuments(tenant.id), []),
         safe(listSmsCampaigns(tenant.id), []),
         canViewAdminFinancials ? safe(listEmployees(tenant.id), []) : Promise.resolve([]),
-        isTenantOwner ? safe(listStaffInvitesForOwner(firebaseUser.uid), []) : Promise.resolve([]),
+        isTenantOwner ? safe(listStaffInvitesForOwner(firebaseUser.uid, tenant.id), []) : Promise.resolve([]),
         safe(listCommunications(tenant.id), []),
         safe(listMessageTemplates(tenant.id), []),
         canReadAudit ? safe(listAuditLogs(tenant.id), []) : Promise.resolve([]),
         safe(listSubscriptionPlans(false), []),
         isTenantOwner ? safe(listMySubscriptionPayments(firebaseUser.uid), []) : Promise.resolve([]),
         safe(listSupportTickets(false, firebaseUser.uid), []),
-        safe(listPlatformNotifications(false), []),
+        safe(listPlatformNotifications(false, tenant.id), []),
         safe(fetchPlatformSettings(), platformSettings),
       ]);
 
@@ -480,6 +672,9 @@ export default function App() {
       setSuppliers(sups);
       setSupplierTransactions(supTxs);
       setFollowUps(fUps);
+      setDosageFollowUps(dosageUps);
+      setNoPurchaseFollowUps(noPurchUps);
+      setBillingDocuments(billDocs);
       setSmsCampaigns(smsCamps);
       setEmployees(emps);
       setInvites(invs);
@@ -491,6 +686,67 @@ export default function App() {
       setTickets(tkts);
       setNotifications(notifs);
       setPlatformSettings(pSettings);
+
+      // Lazy-load Healthcare collections ONLY when tenant is a healthcare facility or has healthcare modules enabled
+      const shouldLoadHealthcare =
+        isHealthcareBusinessType(tenant.businessType) ||
+        (Array.isArray(tenant.enabledModules) && tenant.enabledModules.length > 0);
+      if (shouldLoadHealthcare) {
+        const [
+          hcPatients,
+          hcApts,
+          hcTriage,
+          hcConsults,
+          hcRx,
+          hcPOs,
+          hcLabTests,
+          hcLabOrders,
+          hcDental,
+          hcRad,
+          hcWards,
+          hcBeds,
+          hcAdm,
+          hcNursing,
+          hcInsurers,
+          hcClaims,
+          hcServices,
+        ] = await Promise.all([
+          safe(listPatients(tenant.id), []),
+          safe(listAppointments(tenant.id), []),
+          safe(listTriageRecords(tenant.id), []),
+          safe(listConsultations(tenant.id), []),
+          safe(listPrescriptions(tenant.id), []),
+          safe(listPharmacyPurchaseOrders(tenant.id), []),
+          safe(listLabTests(tenant.id), []),
+          safe(listLabOrders(tenant.id), []),
+          safe(listDentalRecords(tenant.id), []),
+          safe(listRadiologyOrders(tenant.id), []),
+          safe(listWards(tenant.id), []),
+          safe(listBeds(tenant.id), []),
+          safe(listAdmissions(tenant.id), []),
+          safe(listNursingNotes(tenant.id), []),
+          safe(listInsuranceProviders(tenant.id), []),
+          safe(listInsuranceClaims(tenant.id), []),
+          safe(listMedicalServices(tenant.id), []),
+        ]);
+        setPatients(hcPatients);
+        setAppointments(hcApts);
+        setTriageRecords(hcTriage);
+        setConsultations(hcConsults);
+        setPrescriptions(hcRx);
+        setPharmacyPOs(hcPOs);
+        setLabTests(hcLabTests);
+        setLabOrders(hcLabOrders);
+        setDentalRecords(hcDental);
+        setRadiologyOrders(hcRad);
+        setWards(hcWards);
+        setBeds(hcBeds);
+        setAdmissions(hcAdm);
+        setNursingNotes(hcNursing);
+        setInsurers(hcInsurers);
+        setInsuranceClaims(hcClaims);
+        setMedicalServices(hcServices);
+      }
     } finally {
       setLoadingTenantData(false);
     }
@@ -516,10 +772,67 @@ export default function App() {
     [orders]
   );
 
+  const dueApprovalItems = useMemo<ApprovalQueueItem[]>(() => {
+    if (!tenant) return [];
+    const today = todayIsoDate();
+    const dosageDue = getDueDosageReminders(dosageFollowUps, today);
+    const noPurchDue = detectNonPurchasingCustomers72h(
+      customers,
+      sales,
+      noPurchaseFollowUps,
+      tenant.name || 'FertiCare',
+      language
+    );
+    const shopName = tenant.name || 'FertiCare';
+    const items: ApprovalQueueItem[] = [
+      ...dosageDue.map((d) => ({
+        kind: 'dosage' as const,
+        id: `dosage_${d.dosage.id}_${d.milestoneKey}`,
+        dosage: d.dosage,
+        milestoneKey: d.milestoneKey,
+        customerId: d.dosage.customerId || '',
+        recipientName: d.dosage.patientName,
+        phone: d.dosage.phone,
+        productName: d.dosage.productName,
+        dueDate: d.dueDate,
+        consentGiven: d.dosage.consentGiven !== false,
+        preferredChannel: d.dosage.preferredChannel || 'whatsapp',
+        defaultMessage:
+          d.milestone.messageBody ||
+          (d.milestoneKey === 'day_30'
+            ? pick(
+                `Habari ${d.dosage.patientName}, ni siku 30 tangu ulipochukua ${d.dosage.productName} kutoka ${shopName}. Kwa ushauri wa kitabibu, vipimo, au mwendelezo wa dozi, tafadhali wasiliana na mtaalamu wa afya aliyesajiliwa.`,
+                `Hello ${d.dosage.patientName}, it has been 30 days since you received ${d.dosage.productName} from ${shopName}. Please consult a qualified healthcare professional for medical evaluation or dosage continuation.`
+              )
+            : pick(
+                `Habari ${d.dosage.patientName}, ufuatiliaji kutoka ${shopName} kuhusu matumizi ya ${d.dosage.productName} (${d.milestoneKey === 'day_10' ? 'Siku 10' : 'Siku 20'}). Unaendeleaje?`,
+                `Hello ${d.dosage.patientName}, checking in from ${shopName} regarding your ${d.dosage.productName} (${d.milestoneKey === 'day_10' ? 'Day 10' : 'Day 20'}). How are you progressing?`
+              )),
+      })),
+      ...noPurchDue.map((np) => ({
+        kind: 'no_purchase_72h' as const,
+        id: `nopurch_${np.customer.id}`,
+        customerId: np.customer.id,
+        recipientName: np.customer.fullName,
+        phone: np.customer.phone,
+        registeredAt: np.registeredAtIso,
+        dueAt: np.dueAtIso,
+        hoursSinceRegistration: np.hoursSinceRegistration,
+        consentGiven: true,
+        defaultMessage: pick(
+          `Habari ${np.customer.fullName}, asante kwa kujisajili na ${shopName}. Bado hujafanya manunuzi yako ya kwanza — tunaweza kukusaidiaje leo?`,
+          `Hello ${np.customer.fullName}, thank you for registering with ${shopName}. We noticed you have not placed an order yet — how may we assist you today?`
+        ),
+      })),
+    ];
+    return items;
+  }, [tenant, dosageFollowUps, customers, sales, noPurchaseFollowUps, pick]);
+
   const overdueFollowUpsCount = useMemo(() => {
     const today = todayIsoDate();
-    return followUps.filter((f) => f.status !== 'completed' && f.dueDate <= today).length;
-  }, [followUps]);
+    const generalDue = followUps.filter((f) => f.status !== 'completed' && f.dueDate <= today).length;
+    return generalDue + dueApprovalItems.length;
+  }, [followUps, dueApprovalItems.length]);
 
   const lowStockCount = useMemo(
     () => products.filter((p) => p.stockQuantity <= p.lowStockThreshold).length,
@@ -533,30 +846,36 @@ export default function App() {
     const groups: NavGroupConfig[] = [
       {
         id: 'overview',
-        label: 'OVERVIEW',
+        label: pick('MUHTASARI', 'OVERVIEW'),
         items: [
           {
             id: 'dashboard',
-            label: 'Dashboard',
+            label: pick('Dashibodi', 'Dashboard'),
             icon: <LayoutGrid className="w-[18px] h-[18px] shrink-0" />,
             visible: canViewAdminFinancials || Boolean(permissions.canViewDashboard ?? true),
           },
           {
             id: 'sales',
-            label: 'Sales',
+            label: pick('Mauzo', 'Sales'),
             icon: <ShoppingCart className="w-[18px] h-[18px] shrink-0" />,
             visible: canViewAdminFinancials || permissions.canManageSales,
           },
           {
+            id: 'invoices',
+            label: pick('Ankara & Proforma', 'Proforma & Invoices'),
+            icon: <FileText className="w-[18px] h-[18px] shrink-0" />,
+            visible: canViewAdminFinancials || permissions.canManageSales,
+          },
+          {
             id: 'orders',
-            label: 'Orders',
+            label: pick('Oda', 'Orders'),
             icon: <ClipboardList className="w-[18px] h-[18px] shrink-0" />,
             visible: canViewAdminFinancials || Boolean(permissions.canManageOrders) || permissions.canManageSales,
             badge: pendingOrdersCount || undefined,
           },
           {
             id: 'marketplace',
-            label: 'Marketplace',
+            label: pick('Soko la Mtandaoni', 'Marketplace'),
             icon: <Store className="w-[18px] h-[18px] shrink-0" />,
             visible: true,
           },
@@ -590,6 +909,94 @@ export default function App() {
             label: 'Assistant',
             icon: <Sparkles className="w-[18px] h-[18px] shrink-0" />,
             visible: true,
+          },
+        ],
+      },
+      {
+        id: 'healthcare_clinical',
+        label: 'CLINICAL & HEALTHCARE',
+        items: [
+          {
+            id: 'pharmacy_dispensing',
+            label: 'Pharmacy & Rx',
+            icon: <Pill className="w-[18px] h-[18px] shrink-0" />,
+            visible:
+              isHealthcareModuleEnabled(tenant, 'pharmacy_dispensing') &&
+              (canViewAdminFinancials ||
+                Boolean(permissions.canManagePrescriptions) ||
+                permissions.canManageInventory),
+            badge: prescriptions.filter((rx) => rx.status === 'pending' || rx.status === 'verified').length || undefined,
+          },
+          {
+            id: 'patients_clinic',
+            label: 'Patients, Queue & EMR',
+            icon: <Stethoscope className="w-[18px] h-[18px] shrink-0" />,
+            visible:
+              isHealthcareModuleEnabled(tenant, 'patients_clinic') &&
+              (canViewAdminFinancials ||
+                Boolean(permissions.canManagePatients) ||
+                Boolean(permissions.canManageTriage) ||
+                Boolean(permissions.canManageConsultations)),
+            badge: appointments.filter((a) => a.status === 'waiting' || a.status === 'triaged').length || undefined,
+          },
+          {
+            id: 'laboratory',
+            label: 'Laboratory',
+            icon: <FlaskConical className="w-[18px] h-[18px] shrink-0" />,
+            visible:
+              isHealthcareModuleEnabled(tenant, 'laboratory') &&
+              (canViewAdminFinancials ||
+                Boolean(permissions.canManageLab) ||
+                Boolean(permissions.canManageConsultations)),
+            badge: labOrders.filter((l) => l.status !== 'verified' && l.status !== 'rejected').length || undefined,
+          },
+          {
+            id: 'dental_clinic',
+            label: 'Dental Odontogram',
+            icon: <Smile className="w-[18px] h-[18px] shrink-0" />,
+            visible:
+              isHealthcareModuleEnabled(tenant, 'dental_clinic') &&
+              (canViewAdminFinancials ||
+                Boolean(permissions.canManageDental) ||
+                Boolean(permissions.canManageConsultations)),
+          },
+          {
+            id: 'radiology',
+            label: 'Radiology & Imaging',
+            icon: <ScanLine className="w-[18px] h-[18px] shrink-0" />,
+            visible:
+              isHealthcareModuleEnabled(tenant, 'radiology') &&
+              (canViewAdminFinancials ||
+                Boolean(permissions.canManageRadiology) ||
+                Boolean(permissions.canManageConsultations)),
+          },
+          {
+            id: 'inpatient_hospital',
+            label: 'Hospital Inpatient',
+            icon: <BedDouble className="w-[18px] h-[18px] shrink-0" />,
+            visible:
+              isHealthcareModuleEnabled(tenant, 'inpatient_hospital') &&
+              (canViewAdminFinancials ||
+                Boolean(permissions.canManageInpatient) ||
+                Boolean(permissions.canManageTriage) ||
+                Boolean(permissions.canManageConsultations)),
+            badge: admissions.filter((a) => a.status !== 'discharged').length || undefined,
+          },
+          {
+            id: 'insurance_claims',
+            label: 'Insurance & NHIF',
+            icon: <ShieldCheck className="w-[18px] h-[18px] shrink-0" />,
+            visible:
+              isHealthcareModuleEnabled(tenant, 'insurance_claims') &&
+              (canViewAdminFinancials || Boolean(permissions.canManageInsurance)),
+          },
+          {
+            id: 'medical_catalogue',
+            label: 'Medical Tariffs',
+            icon: <BookOpen className="w-[18px] h-[18px] shrink-0" />,
+            visible:
+              isHealthcareModuleEnabled(tenant, 'medical_catalogue') &&
+              (canViewAdminFinancials || Boolean(permissions.canManageMedicalCatalogue)),
           },
         ],
       },
@@ -687,7 +1094,18 @@ export default function App() {
     return groups
       .map((g) => ({ ...g, items: g.items.filter((i) => i.visible) }))
       .filter((g) => g.items.length > 0);
-  }, [canViewAdminFinancials, permissions, pendingOrdersCount, overdueFollowUpsCount]);
+  }, [
+    tenant,
+    canViewAdminFinancials,
+    permissions,
+    pendingOrdersCount,
+    overdueFollowUpsCount,
+    prescriptions,
+    appointments,
+    labOrders,
+    admissions,
+    pick,
+  ]);
 
   // Global live search across customers, receipts, products, and expenses
   const searchResults = useMemo(() => {
@@ -740,31 +1158,40 @@ export default function App() {
     firebaseUser?.displayName ||
     (firebaseUser?.email ? firebaseUser.email.split('@')[0] : 'User');
 
-  // Signed-in user explicitly browsing the official public homepage
-  if (firebaseUser && firebaseUser.emailVerified && showPublicHomeWhenSignedIn) {
+  const isSignedInVerified = Boolean(firebaseUser && firebaseUser.emailVerified);
+
+  // ISOLATED DEMO TRAINING ACCOUNT (100% local in-memory sandbox — ZERO Firestore writes)
+  if (demoMode) {
     return (
-      <PublicHomepage
-        isAuthenticated
-        onOpenLogin={() => setShowPublicHomeWhenSignedIn(false)}
-        onOpenRegister={() => setShowPublicHomeWhenSignedIn(false)}
-        onOpenDashboard={() => setShowPublicHomeWhenSignedIn(false)}
+      <DemoTrainingWorkspace
+        onExitDemo={() => {
+          setDemoMode(false);
+          navigateRoute('home', true);
+        }}
+        onRegisterReal={() => {
+          setDemoMode(false);
+          navigateRoute('register');
+        }}
       />
     );
   }
 
-  // Show official public homepage immediately on '/' while auth initializes or when signed out
-  if (!firebaseUser && publicView === 'home') {
+  // ROUTE '/': ALWAYS render the official public FertiCare ERP website homepage first.
+  // Never auto-redirect visitors (whether signed out or signed in) into the system.
+  if (appRoute === 'home') {
     return (
       <PublicHomepage
-        isAuthenticated={false}
-        onOpenLogin={() => navigatePublic('login')}
-        onOpenRegister={() => navigatePublic('register')}
+        isAuthenticated={isSignedInVerified}
+        onOpenLogin={() => navigateRoute(isSignedInVerified ? 'dashboard' : 'login')}
+        onOpenRegister={() => navigateRoute(isSignedInVerified ? 'dashboard' : 'register')}
+        onOpenDashboard={() => navigateRoute('dashboard')}
+        onEnterDemo={() => setDemoMode(true)}
       />
     );
   }
 
-  // Auth loading state (only when entering login/register or loading an authenticated workspace)
-  if (!authReady || loadingContext) {
+  // Auth loading state (only on /login, /register, or /dashboard)
+  if (!authReady || (isSignedInVerified && loadingContext)) {
     return (
       <div className="min-h-screen bg-[#F4F7FB] dark:bg-slate-950 flex items-center justify-center p-6">
         <div className="flex flex-col items-center gap-4">
@@ -775,22 +1202,24 @@ export default function App() {
     );
   }
 
-  // Signed out on /login or /register, or signed in with unverified email -> AuthScreen
+  // ROUTE '/login' or '/register' (or unauthenticated access to '/dashboard') -> AuthScreen
   if (!firebaseUser || !firebaseUser.emailVerified) {
     return (
       <AuthScreen
-        initialMode={publicView === 'register' ? 'register' : 'signin'}
-        onBackToHome={() => navigatePublic('home')}
+        initialMode={appRoute === 'register' ? 'register' : 'signin'}
+        onBackToHome={() => navigateRoute('home')}
+        onEnterDemo={() => setDemoMode(true)}
       />
     );
   }
 
-  // Authenticated, verified, no shop, not super admin -> Onboarding
+  // Authenticated, verified, no shop, not super admin -> Onboarding on /dashboard
   const isPureCustomer = profile?.role === 'customer' || customerBrowseOnly;
   if ((!tenant && !isSuperAdmin && !isPureCustomer) || (showShopOnboarding && !tenant)) {
     return (
       <AuthScreen
-        onBackToHome={() => setShowPublicHomeWhenSignedIn(true)}
+        onBackToHome={() => navigateRoute('home')}
+        onEnterDemo={() => setDemoMode(true)}
         onChooseCustomerMode={() => {
           setShowShopOnboarding(false);
           setCustomerBrowseOnly(true);
@@ -828,7 +1257,27 @@ export default function App() {
             </span>
             <button
               type="button"
-              onClick={signOut}
+              onClick={() => {
+                setJoinInviteMsg(null);
+                setJoinInvitePreview(null);
+                setJoinInviteOpen(true);
+              }}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-white bg-[#132B67] hover:bg-[#0F2557] rounded-lg"
+            >
+              <KeyRound className="w-3.5 h-3.5" />
+              Staff Invite Code
+            </button>
+            <button
+              type="button"
+              onClick={() => navigateRoute('home')}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-[#0F265C] dark:text-sky-300 bg-sky-50 dark:bg-slate-800 hover:bg-sky-100 dark:hover:bg-slate-700 rounded-lg"
+            >
+              <Globe className="w-3.5 h-3.5" />
+              Website
+            </button>
+            <button
+              type="button"
+              onClick={handleSignOutToHome}
               className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-200 bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 rounded-lg"
             >
               <LogOut className="w-3.5 h-3.5" />
@@ -847,6 +1296,79 @@ export default function App() {
             }
           />
         </main>
+        {joinInviteOpen && (
+          <div className="fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-4">
+            <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-2xl w-full max-w-md shadow-2xl p-6 space-y-4">
+              <div className="flex items-center justify-between">
+                <h3 className="text-base font-bold text-slate-900 dark:text-white inline-flex items-center gap-2">
+                  <KeyRound className="w-4 h-4 text-[#132B67] dark:text-sky-400" />
+                  Join a Shop with Invitation Code
+                </h3>
+                <button type="button" onClick={() => setJoinInviteOpen(false)} className="text-slate-400 hover:text-slate-700">
+                  <X className="w-5 h-5" />
+                </button>
+              </div>
+              <p className="text-xs text-slate-500">
+                Accept a staff invitation using your existing account ({firebaseUser.email}) without creating a second account.
+              </p>
+              {joinInviteMsg && (
+                <div
+                  className={`p-3 rounded-xl text-xs border ${
+                    joinInviteMsg.type === 'success'
+                      ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
+                      : 'bg-rose-50 border-rose-200 text-rose-700'
+                  }`}
+                >
+                  {joinInviteMsg.text}
+                </div>
+              )}
+              <form onSubmit={handleAcceptJoinInvite} className="space-y-3">
+                <div className="flex gap-2">
+                  <input
+                    type="text"
+                    required
+                    value={joinInviteCode}
+                    onChange={(e) => {
+                      setJoinInviteCode(e.target.value);
+                      setJoinInvitePreview(null);
+                    }}
+                    placeholder="INV_XXXX_YYYY"
+                    className="flex-1 px-3 py-2 text-sm font-mono-num uppercase bg-slate-50 dark:bg-slate-800 border border-slate-300 dark:border-slate-700 rounded-xl"
+                  />
+                  <button
+                    type="button"
+                    disabled={joinInviteBusy || !joinInviteCode.trim()}
+                    onClick={handleCheckJoinInvite}
+                    className="px-3 py-2 text-xs font-semibold text-[#132B67] bg-sky-50 border border-sky-200 rounded-xl"
+                  >
+                    Check
+                  </button>
+                </div>
+                {joinInvitePreview?.valid && (
+                  <div className="p-3 rounded-xl bg-emerald-50 border border-emerald-200 text-xs text-emerald-900 space-y-0.5">
+                    <div className="font-bold">{joinInvitePreview.tenantName}</div>
+                    <div>
+                      Role: {STAFF_ROLE_LABELS[joinInvitePreview.role] || joinInvitePreview.role}
+                      {joinInvitePreview.branchName ? ` · ${joinInvitePreview.branchName}` : ''}
+                    </div>
+                  </div>
+                )}
+                <div className="flex justify-end gap-2 pt-2">
+                  <button type="button" onClick={() => setJoinInviteOpen(false)} className="px-4 py-2 text-xs font-semibold text-slate-600 rounded-xl">
+                    Cancel
+                  </button>
+                  <button
+                    type="submit"
+                    disabled={joinInviteBusy}
+                    className="px-4 py-2 text-xs font-semibold text-white bg-[#132B67] hover:bg-[#0F2557] rounded-xl"
+                  >
+                    {joinInviteBusy ? 'Joining...' : 'Accept & Open Shop'}
+                  </button>
+                </div>
+              </form>
+            </div>
+          </div>
+        )}
       </div>
     );
   }
@@ -864,6 +1386,34 @@ export default function App() {
 
   return (
     <div className="min-h-screen bg-[#F4F7FB] dark:bg-[#0B1120] text-slate-900 dark:text-slate-100 flex flex-col">
+      {/* 0. ACTIVE SUPER ADMIN SUPPORT ACCESS BANNER (Mandatory transparent audit indicator) */}
+      {supportSession && (
+        <div className="bg-rose-700 text-white px-4 py-2 text-xs flex flex-wrap items-center justify-between gap-2 sticky top-0 z-50 shadow-md no-print">
+          <div className="flex items-center gap-2 min-w-0">
+            <Shield className="w-4 h-4 shrink-0 text-amber-200" />
+            <span className="font-bold uppercase tracking-wider">
+              {pick('MSAADA WA SUPER ADMIN:', 'SUPER ADMIN SUPPORT SESSION:')}
+            </span>
+            <span className="font-semibold truncate">{supportSession.tenant.name}</span>
+            <span className="hidden md:inline text-rose-100 truncate">
+              · {pick('Sababu:', 'Reason:')} {supportSession.reason}
+              {supportSession.restrictedInvestigation ? ' [Restricted Investigation]' : ''}
+            </span>
+          </div>
+          <button
+            type="button"
+            onClick={async () => {
+              await exitSupportAccess();
+              setMode('admin');
+            }}
+            className="inline-flex items-center gap-1.5 px-3 py-1 rounded-lg bg-white text-rose-700 hover:bg-rose-50 font-bold text-[11px] shrink-0"
+          >
+            <LogOut className="w-3.5 h-3.5" />
+            {pick('Ondoka kwenye Duka', 'Exit Support Session')}
+          </button>
+        </div>
+      )}
+
       {/* 1. TOP NAVY UTILITY BAR (Matches Reference Screenshot) */}
       <div className="bg-[#0F265C] text-slate-200 text-[12px] px-3 sm:px-5 min-h-[36px] py-1.5 flex flex-wrap items-center justify-between gap-x-5 gap-y-1 no-print">
         <div className="flex flex-wrap items-center gap-x-5 gap-y-1 min-w-0">
@@ -927,7 +1477,7 @@ export default function App() {
 
           <button
             type="button"
-            onClick={() => setShowPublicHomeWhenSignedIn(true)}
+            onClick={() => navigateRoute('home')}
             className="inline-flex items-center gap-1.5 font-semibold text-sky-200 hover:text-white whitespace-nowrap"
           >
             <Globe className="w-3.5 h-3.5" />
@@ -1130,18 +1680,52 @@ export default function App() {
             </div>
           )}
 
-          {/* Right Utility Controls (Matches Reference Screenshot: Calculator, Bell, Profile) */}
-          <div className="flex items-center gap-2 sm:gap-2.5 shrink-0">
-            {mode === 'shop' && tenant && (
+          {/* Right Utility Controls: EN/SW Language Switcher, Functional Calculator, Bell, Profile */}
+          <div className="flex items-center gap-1.5 sm:gap-2.5 shrink-0">
+            {/* Global English / Kiswahili Switcher */}
+            <div
+              role="group"
+              aria-label={pick('Chagua Lugha', 'Select Language')}
+              className="inline-flex items-center p-0.5 rounded-lg bg-slate-100 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-[11px] font-bold"
+            >
               <button
                 type="button"
-                onClick={() => setActiveTab('sales')}
-                title="Quick POS / New Sale"
-                className="p-2 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 rounded-lg transition-colors"
+                onClick={() => setLanguage('sw')}
+                className={`px-2 py-1 rounded-md transition-colors ${
+                  language === 'sw'
+                    ? 'bg-[#0F265C] text-white'
+                    : 'text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white'
+                }`}
               >
-                <Calculator className="w-[18px] h-[18px]" />
+                SW
               </button>
-            )}
+              <button
+                type="button"
+                onClick={() => setLanguage('en')}
+                className={`px-2 py-1 rounded-md transition-colors ${
+                  language === 'en'
+                    ? 'bg-[#0F265C] text-white'
+                    : 'text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white'
+                }`}
+              >
+                EN
+              </button>
+            </div>
+
+            {/* Functional Floating Calculator Toggle */}
+            <button
+              type="button"
+              onClick={() => setCalcOpen((prev) => !prev)}
+              title={pick('Kikokotoo (Calculator)', 'Calculator')}
+              aria-label="Toggle Calculator"
+              className={`p-2 rounded-lg transition-colors ${
+                calcOpen
+                  ? 'bg-[#162C6B] text-white'
+                  : 'text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
+              }`}
+            >
+              <Calculator className="w-[18px] h-[18px]" />
+            </button>
 
             {/* Notifications Bell */}
             {mode === 'shop' && tenant && (
@@ -1163,10 +1747,10 @@ export default function App() {
                   )}
                 </button>
                 {notifOpen && (
-                  <div className="absolute right-0 top-full mt-2 w-72 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-xl shadow-lg p-3 z-50 space-y-2">
+                  <div className="absolute right-0 top-full mt-2 w-80 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-xl shadow-lg p-3 z-50 space-y-2">
                     <div className="flex items-center justify-between">
                       <span className="text-xs font-bold text-slate-900 dark:text-white">
-                        Workspace Alerts
+                        {pick('Tahadhari za Kazi', 'Workspace Alerts')}
                       </span>
                       <button
                         type="button"
@@ -1177,6 +1761,28 @@ export default function App() {
                       </button>
                     </div>
                     <div className="space-y-1.5 text-xs">
+                      {dueApprovalItems.length > 0 && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setApprovalPopupOpen(true);
+                            setNotifOpen(false);
+                          }}
+                          className="w-full text-left p-2.5 rounded-lg bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800 hover:bg-amber-100 flex items-center justify-between gap-2"
+                        >
+                          <div>
+                            <div className="font-bold text-amber-900 dark:text-amber-200">
+                              {pick('Vikumbusho vya Dozi & Saa 72', 'Due Dosage & 72h Reminders')}
+                            </div>
+                            <div className="text-[10px] text-amber-700 dark:text-amber-300">
+                              {pick('Bonyeza kukagua na kuidhinisha kabla ya kutuma', 'Click to review & approve before sending')}
+                            </div>
+                          </div>
+                          <span className="font-mono-num font-extrabold text-amber-800 dark:text-amber-200 bg-white/80 dark:bg-slate-900 px-2 py-0.5 rounded-md">
+                            {dueApprovalItems.length}
+                          </span>
+                        </button>
+                      )}
                       <button
                         type="button"
                         onClick={() => {
@@ -1185,7 +1791,7 @@ export default function App() {
                         }}
                         className="w-full text-left p-2 rounded-lg hover:bg-slate-50 dark:hover:bg-slate-800 flex items-center justify-between"
                       >
-                        <span>Pending orders</span>
+                        <span>{pick('Oda zinazosubiri', 'Pending orders')}</span>
                         <span className="font-mono-num font-bold text-[#162C6B] dark:text-sky-400">
                           {pendingOrdersCount}
                         </span>
@@ -1198,7 +1804,7 @@ export default function App() {
                         }}
                         className="w-full text-left p-2 rounded-lg hover:bg-slate-50 dark:hover:bg-slate-800 flex items-center justify-between"
                       >
-                        <span>Due / overdue follow-ups</span>
+                        <span>{pick('Ufuatiliaji unaotakiwa', 'Due / overdue follow-ups')}</span>
                         <span className="font-mono-num font-bold text-amber-600">
                           {overdueFollowUpsCount}
                         </span>
@@ -1211,7 +1817,7 @@ export default function App() {
                         }}
                         className="w-full text-left p-2 rounded-lg hover:bg-slate-50 dark:hover:bg-slate-800 flex items-center justify-between"
                       >
-                        <span>Low-stock items</span>
+                        <span>{pick('Bidhaa zinazokaribia kuisha', 'Low-stock items')}</span>
                         <span className="font-mono-num font-bold text-rose-600">{lowStockCount}</span>
                       </button>
                     </div>
@@ -1290,6 +1896,52 @@ export default function App() {
                       Subscription
                     </button>
                   )}
+                  {authorizedShops.length > 1 && (
+                    <div className="border-t border-slate-100 dark:border-slate-800 pt-1.5 mt-1 space-y-1">
+                      <div className="px-2.5 text-[10px] font-bold uppercase tracking-wider text-slate-400">
+                        Switch Shop ({authorizedShops.length})
+                      </div>
+                      {authorizedShops.map((shop) => {
+                        const isCurrent = tenant?.id === shop.tenantId;
+                        return (
+                          <button
+                            key={shop.tenantId}
+                            type="button"
+                            disabled={isCurrent}
+                            onClick={async () => {
+                              setProfileOpen(false);
+                              await switchShop(shop.tenantId);
+                              setMode('shop');
+                              setActiveTab('dashboard');
+                            }}
+                            className={`w-full text-left px-2.5 py-1.5 rounded-lg flex items-center justify-between gap-2 text-xs ${
+                              isCurrent
+                                ? 'bg-sky-50 dark:bg-sky-950/50 text-[#132B67] dark:text-sky-300 font-bold'
+                                : 'hover:bg-slate-50 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-200'
+                            }`}
+                          >
+                            <span className="truncate">{shop.tenantName}</span>
+                            <span className="text-[10px] uppercase text-slate-400 shrink-0">
+                              {shop.accessRole === 'shop_owner' ? 'Owner' : shop.staffRole || 'Staff'}
+                            </span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setProfileOpen(false);
+                      setJoinInviteMsg(null);
+                      setJoinInvitePreview(null);
+                      setJoinInviteOpen(true);
+                    }}
+                    className="w-full text-left px-2.5 py-2 rounded-lg hover:bg-slate-50 dark:hover:bg-slate-800 flex items-center gap-2 text-[#162C6B] dark:text-sky-300 font-medium"
+                  >
+                    <KeyRound className="w-3.5 h-3.5" />
+                    Join Shop with Invite Code
+                  </button>
                   {isSuperAdmin && (
                     <button
                       type="button"
@@ -1305,7 +1957,7 @@ export default function App() {
                   )}
                   <button
                     type="button"
-                    onClick={signOut}
+                    onClick={handleSignOutToHome}
                     className="w-full text-left px-2.5 py-2 rounded-lg hover:bg-rose-50 dark:hover:bg-rose-950/30 text-rose-600 dark:text-rose-400 flex items-center gap-2 font-medium"
                   >
                     <LogOut className="w-3.5 h-3.5" />
@@ -1467,7 +2119,7 @@ export default function App() {
           <div className="p-3 border-t border-slate-200/80 dark:border-slate-800 space-y-1">
             <button
               type="button"
-              onClick={signOut}
+              onClick={handleSignOutToHome}
               title="Sign out"
               className={`w-full flex items-center gap-3 px-3 py-2.5 text-[13.5px] font-medium text-[#1E293B] dark:text-slate-300 hover:bg-slate-100/80 dark:hover:bg-slate-800 rounded-xl transition-colors ${
                 sidebarCollapsed ? 'justify-center px-2' : ''
@@ -1498,13 +2150,15 @@ export default function App() {
 
         {/* Main Content Canvas */}
         <div className="flex-1 min-w-0 flex flex-col">
-          {/* Expired Subscription Hard Notice on non-dashboard tabs */}
+          {/* Expired Subscription Hard Notice on non-dashboard tabs (with Emergency Clinical Read-Only Continuity) */}
           {mode === 'shop' && tenant && isSubscriptionExpired && activeTab !== 'dashboard' && (
             <div className="bg-amber-50 dark:bg-amber-950/40 border-b border-amber-200 dark:border-amber-800 px-4 sm:px-6 py-2.5 flex flex-wrap items-center justify-between gap-2 no-print">
               <div className="flex items-center gap-2 text-xs text-amber-900 dark:text-amber-200">
                 <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0" />
                 <span>
-                  Subscription expired — workspace is in read-only mode until renewed.
+                  {isHealthcareBusinessType(tenant.businessType)
+                    ? 'Subscription expired — Emergency Clinical Read-Only Continuity is active so clinicians retain read access to patient medical records while renewal is processed.'
+                    : 'Subscription expired — workspace is in read-only mode until renewed.'}
                 </span>
               </div>
               <button
@@ -1518,7 +2172,14 @@ export default function App() {
           )}
 
           <main className="flex-1 p-4 sm:p-6 max-w-[1600px] w-full mx-auto">
-            {mode === 'admin' && isSuperAdmin && <SuperAdminView />}
+            {mode === 'admin' && isSuperAdmin && (
+              <SuperAdminView
+                onEnteredSupportShop={() => {
+                  setMode('shop');
+                  setActiveTab('dashboard');
+                }}
+              />
+            )}
 
             {mode === 'customer' && <CustomerPortalView />}
 
@@ -1558,6 +2219,20 @@ export default function App() {
                     expenses={expenses}
                     debtPayments={debtPayments}
                     employees={employees}
+                    canWrite={!isSubscriptionExpired && (canViewAdminFinancials || permissions.canManageSales)}
+                    isOwner={canViewAdminFinancials}
+                    readOnlyReason={readOnlyReason}
+                    onRefresh={loadTenantData}
+                  />
+                )}
+
+                {activeTab === 'invoices' && (
+                  <InvoicesView
+                    tenant={tenant}
+                    settings={settings}
+                    customers={customers}
+                    products={products}
+                    billingDocuments={billingDocuments}
                     canWrite={!isSubscriptionExpired && (canViewAdminFinancials || permissions.canManageSales)}
                     isOwner={canViewAdminFinancials}
                     readOnlyReason={readOnlyReason}
@@ -1651,6 +2326,7 @@ export default function App() {
                   <DebtsView
                     tenant={tenant}
                     customers={customers}
+                    sales={sales}
                     debts={debts}
                     debtPayments={debtPayments}
                     canWrite={!isSubscriptionExpired && (canViewAdminFinancials || permissions.canManageDebts)}
@@ -1749,11 +2425,17 @@ export default function App() {
                     tenant={tenant}
                     customers={customers}
                     sales={sales}
+                    debts={debts}
+                    products={products}
+                    smsConfig={smsConfig}
                     followUps={followUps}
+                    dosageFollowUps={dosageFollowUps}
+                    noPurchaseFollowUps={noPurchaseFollowUps}
                     canWrite={
                       !isSubscriptionExpired &&
                       (canViewAdminFinancials || Boolean(permissions.canManageFollowUps) || permissions.canManageCustomers)
                     }
+                    isOwner={canViewAdminFinancials}
                     readOnlyReason={readOnlyReason}
                     onRefresh={loadTenantData}
                   />
@@ -1787,7 +2469,7 @@ export default function App() {
                     roleLabel={roleLabel}
                     canWrite={!isSubscriptionExpired && canViewAdminFinancials}
                     onOpenAuditTrail={() => setActiveTab('audit')}
-                    onSignOut={signOut}
+                    onSignOut={handleSignOutToHome}
                     onRefresh={handleRefreshAll}
                   />
                 )}
@@ -1811,6 +2493,136 @@ export default function App() {
                     userDisplayName={displayName}
                     userEmail={firebaseUser.email || ''}
                     canWrite={!isSubscriptionExpired && canViewAdminFinancials}
+                    readOnlyReason={readOnlyReason}
+                    onRefresh={loadTenantData}
+                  />
+                )}
+
+                {activeTab === 'pharmacy_dispensing' && (
+                  <PharmacyDispensingView
+                    tenant={tenant}
+                    products={products}
+                    patients={patients}
+                    prescriptions={prescriptions}
+                    purchaseOrders={pharmacyPOs}
+                    suppliers={suppliers}
+                    canDispense={
+                      !isSubscriptionExpired &&
+                      (canViewAdminFinancials || Boolean(permissions.canManagePrescriptions))
+                    }
+                    canManagePO={
+                      !isSubscriptionExpired &&
+                      (canViewAdminFinancials ||
+                        Boolean(permissions.canManageInventory) ||
+                        Boolean(permissions.canManagePrescriptions))
+                    }
+                    readOnlyReason={readOnlyReason}
+                    onRefresh={loadTenantData}
+                  />
+                )}
+
+                {activeTab === 'patients_clinic' && (
+                  <PatientsClinicView
+                    tenant={tenant}
+                    patients={patients}
+                    appointments={appointments}
+                    triageRecords={triageRecords}
+                    consultations={consultations}
+                    prescriptions={prescriptions}
+                    labTests={labTests}
+                    labOrders={labOrders}
+                    dentalRecords={dentalRecords}
+                    radiologyOrders={radiologyOrders}
+                    admissions={admissions}
+                    insurers={insurers}
+                    products={products}
+                    canManagePatients={canViewAdminFinancials || Boolean(permissions.canManagePatients)}
+                    canRecordTriage={canViewAdminFinancials || Boolean(permissions.canManageTriage)}
+                    canConsult={canViewAdminFinancials || Boolean(permissions.canManageConsultations)}
+                    canPrescribe={
+                      canViewAdminFinancials ||
+                      Boolean(permissions.canManagePrescriptions) ||
+                      Boolean(permissions.canManageConsultations)
+                    }
+                    canWrite={!isSubscriptionExpired}
+                    readOnlyReason={readOnlyReason}
+                    onRefresh={loadTenantData}
+                  />
+                )}
+
+                {(activeTab === 'laboratory' || activeTab === 'radiology') && (
+                  <LabRadiologyView
+                    key={activeTab}
+                    tenant={tenant}
+                    patients={patients}
+                    labTests={labTests}
+                    labOrders={labOrders}
+                    radiologyOrders={radiologyOrders}
+                    initialMode={activeTab === 'radiology' ? 'radiology' : 'laboratory'}
+                    canManageLab={canViewAdminFinancials || Boolean(permissions.canManageLab)}
+                    canManageRadiology={canViewAdminFinancials || Boolean(permissions.canManageRadiology)}
+                    canWrite={!isSubscriptionExpired}
+                    readOnlyReason={readOnlyReason}
+                    onRefresh={loadTenantData}
+                  />
+                )}
+
+                {activeTab === 'dental_clinic' && (
+                  <DentalClinicView
+                    tenant={tenant}
+                    patients={patients}
+                    dentalRecords={dentalRecords}
+                    canManageDental={
+                      canViewAdminFinancials ||
+                      Boolean(permissions.canManageDental) ||
+                      Boolean(permissions.canManageConsultations)
+                    }
+                    canWrite={!isSubscriptionExpired}
+                    readOnlyReason={readOnlyReason}
+                    onRefresh={loadTenantData}
+                  />
+                )}
+
+                {activeTab === 'inpatient_hospital' && (
+                  <HospitalInpatientView
+                    tenant={tenant}
+                    patients={patients}
+                    wards={wards}
+                    beds={beds}
+                    admissions={admissions}
+                    nursingNotes={nursingNotes}
+                    canManageInpatient={canViewAdminFinancials || Boolean(permissions.canManageInpatient)}
+                    canRecordNursing={
+                      canViewAdminFinancials ||
+                      Boolean(permissions.canManageTriage) ||
+                      Boolean(permissions.canManageInpatient)
+                    }
+                    canAuthorizeClinicalDischarge={
+                      canViewAdminFinancials || Boolean(permissions.canManageConsultations)
+                    }
+                    canClearFinancialDischarge={
+                      canViewAdminFinancials ||
+                      Boolean(permissions.canManageInsurance) ||
+                      permissions.canManageSales
+                    }
+                    canWrite={!isSubscriptionExpired}
+                    readOnlyReason={readOnlyReason}
+                    onRefresh={loadTenantData}
+                  />
+                )}
+
+                {(activeTab === 'insurance_claims' || activeTab === 'medical_catalogue') && (
+                  <InsuranceCatalogueView
+                    key={activeTab}
+                    tenant={tenant}
+                    patients={patients}
+                    insurers={insurers}
+                    claims={insuranceClaims}
+                    medicalServices={medicalServices}
+                    initialTab={activeTab === 'medical_catalogue' ? 'catalogue' : 'claims'}
+                    canManageInsurance={canViewAdminFinancials || Boolean(permissions.canManageInsurance)}
+                    canManageCatalogue={canViewAdminFinancials || Boolean(permissions.canManageMedicalCatalogue)}
+                    canWrite={!isSubscriptionExpired}
                     readOnlyReason={readOnlyReason}
                     onRefresh={loadTenantData}
                   />
@@ -1841,6 +2653,95 @@ export default function App() {
           </main>
         </div>
       </div>
+
+      {/* Floating Non-Blocking Calculator Widget */}
+      <CalculatorWidget open={calcOpen} onClose={() => setCalcOpen(false)} />
+
+      {/* Human-Approval Follow-Up Reminder Popup (Never auto-sends without review) */}
+      {approvalPopupOpen && tenant && (
+        <FollowUpApprovalPopup
+          tenant={tenant}
+          smsConfig={smsConfig}
+          items={dueApprovalItems}
+          onClose={() => setApprovalPopupOpen(false)}
+          onProcessed={loadTenantData}
+        />
+      )}
+
+      {/* Join Shop with Staff Invitation Code Modal (Existing Signed-In Users) */}
+      {joinInviteOpen && (
+        <div className="fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-4">
+          <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-2xl w-full max-w-md shadow-2xl p-6 space-y-4">
+            <div className="flex items-center justify-between">
+              <h3 className="text-base font-bold text-slate-900 dark:text-white inline-flex items-center gap-2">
+                <KeyRound className="w-4 h-4 text-[#132B67] dark:text-sky-400" />
+                Join Another Shop with Invite Code
+              </h3>
+              <button type="button" onClick={() => setJoinInviteOpen(false)} className="text-slate-400 hover:text-slate-700">
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+            <p className="text-xs text-slate-500">
+              Accept a staff invitation using your existing account ({firebaseUser.email}). You can switch between your authorized shops anytime from the top profile menu.
+            </p>
+            {joinInviteMsg && (
+              <div
+                className={`p-3 rounded-xl text-xs border ${
+                  joinInviteMsg.type === 'success'
+                    ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
+                    : 'bg-rose-50 border-rose-200 text-rose-700'
+                }`}
+              >
+                {joinInviteMsg.text}
+              </div>
+            )}
+            <form onSubmit={handleAcceptJoinInvite} className="space-y-3">
+              <div className="flex gap-2">
+                <input
+                  type="text"
+                  required
+                  value={joinInviteCode}
+                  onChange={(e) => {
+                    setJoinInviteCode(e.target.value);
+                    setJoinInvitePreview(null);
+                  }}
+                  placeholder="INV_XXXX_YYYY"
+                  className="flex-1 px-3 py-2 text-sm font-mono-num uppercase bg-slate-50 dark:bg-slate-800 border border-slate-300 dark:border-slate-700 rounded-xl"
+                />
+                <button
+                  type="button"
+                  disabled={joinInviteBusy || !joinInviteCode.trim()}
+                  onClick={handleCheckJoinInvite}
+                  className="px-3 py-2 text-xs font-semibold text-[#132B67] bg-sky-50 border border-sky-200 rounded-xl"
+                >
+                  Check
+                </button>
+              </div>
+              {joinInvitePreview?.valid && (
+                <div className="p-3 rounded-xl bg-emerald-50 border border-emerald-200 text-xs text-emerald-900 space-y-0.5">
+                  <div className="font-bold">{joinInvitePreview.tenantName}</div>
+                  <div>
+                    Role: {STAFF_ROLE_LABELS[joinInvitePreview.role] || joinInvitePreview.role}
+                    {joinInvitePreview.branchName ? ` · ${joinInvitePreview.branchName}` : ''}
+                  </div>
+                </div>
+              )}
+              <div className="flex justify-end gap-2 pt-2">
+                <button type="button" onClick={() => setJoinInviteOpen(false)} className="px-4 py-2 text-xs font-semibold text-slate-600 rounded-xl">
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={joinInviteBusy}
+                  className="px-4 py-2 text-xs font-semibold text-white bg-[#132B67] hover:bg-[#0F2557] rounded-xl"
+                >
+                  {joinInviteBusy ? 'Joining...' : 'Accept & Switch to Shop'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

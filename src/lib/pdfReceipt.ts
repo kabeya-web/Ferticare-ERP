@@ -1,8 +1,22 @@
 import { formatMoney } from './format';
-import { SALE_STATUS_LABELS, type Sale, type Tenant, type TenantSettings } from '../types/erp';
+import { NON_TRA_RECEIPT_DISCLAIMER_EN } from './vatEngine';
+import type { CustomerDebtLedgerEntry } from './debtEngine';
+import {
+  SALE_STATUS_LABELS,
+  type BillingDocument,
+  type Sale,
+  type Tenant,
+  type TenantSettings,
+} from '../types/erp';
+
+interface PdfLine {
+  text: string;
+  bold?: boolean;
+  size?: number;
+  indent?: number;
+}
 
 function escapePdfText(text: string): string {
-  // Clean non-ASCII to printable ASCII and escape PDF string delimiters
   const ascii = text
     .replace(/[\u2013\u2014]/g, '-')
     .replace(/[\u2018\u2019]/g, "'")
@@ -31,9 +45,93 @@ function wrapLine(text: string, maxChars: number): string[] {
   return lines;
 }
 
+function renderLinesToPdfBlob(lines: PdfLine[]): Blob {
+  // Multi-page capable A4 (595 x 842 pt) PDF 1.4 generator
+  const pages: string[][] = [];
+  let currentOps: string[] = [];
+  let y = 795;
+
+  for (const row of lines) {
+    const size = row.size || 10;
+    const step = size + 5;
+    if (y - step < 48) {
+      pages.push(currentOps);
+      currentOps = [];
+      y = 795;
+    }
+    const font = row.bold ? '/F2' : '/F1';
+    const x = 48 + (row.indent || 0);
+    currentOps.push(`BT ${font} ${size} Tf ${x} ${y} Td (${escapePdfText(row.text)}) Tj ET`);
+    y -= step;
+  }
+  if (currentOps.length > 0 || pages.length === 0) {
+    pages.push(currentOps);
+  }
+
+  // Object layout:
+  // 1: Catalog
+  // 2: Pages
+  // 3: Font /F1 (Courier)
+  // 4: Font /F2 (Courier-Bold)
+  // 5..: pairs of (Page obj, Content stream obj)
+  const objects: string[] = [];
+  const pageObjIds: number[] = [];
+
+  const pagePairs: Array<{ pageId: number; contentId: number; stream: string }> = [];
+  let nextId = 5;
+  for (const ops of pages) {
+    const pageId = nextId++;
+    const contentId = nextId++;
+    pageObjIds.push(pageId);
+    pagePairs.push({ pageId, contentId, stream: ops.join('\n') });
+  }
+
+  objects.push('1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj');
+  objects.push(
+    `2 0 obj << /Type /Pages /Kids [${pageObjIds.map((id) => `${id} 0 R`).join(' ')}] /Count ${pageObjIds.length} >> endobj`
+  );
+  objects.push('3 0 obj << /Type /Font /Subtype /Type1 /BaseFont /Courier >> endobj');
+  objects.push('4 0 obj << /Type /Font /Subtype /Type1 /BaseFont /Courier-Bold >> endobj');
+
+  for (const p of pagePairs) {
+    objects.push(
+      `${p.pageId} 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Resources << /Font << /F1 3 0 R /F2 4 0 R >> >> /Contents ${p.contentId} 0 R >> endobj`
+    );
+    objects.push(
+      `${p.contentId} 0 obj << /Length ${p.stream.length} >> stream\n${p.stream}\nendstream endobj`
+    );
+  }
+
+  let pdf = '%PDF-1.4\n';
+  const offsets: number[] = [0];
+  for (const obj of objects) {
+    offsets.push(pdf.length);
+    pdf += obj + '\n';
+  }
+  const xrefStart = pdf.length;
+  pdf += `xref\n0 ${objects.length + 1}\n0000000000 65535 f \n`;
+  for (let i = 1; i <= objects.length; i++) {
+    pdf += `${String(offsets[i]).padStart(10, '0')} 00000 n \n`;
+  }
+  pdf += `trailer << /Size ${objects.length + 1} /Root 1 0 R >>\nstartxref\n${xrefStart}\n%%EOF`;
+
+  return new Blob([pdf], { type: 'application/pdf' });
+}
+
+function triggerPdfDownload(blob: Blob, filename: string): void {
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  document.body.removeChild(a);
+  URL.revokeObjectURL(url);
+}
+
 /**
- * Generates a clean, valid single-page PDF 1.4 Customer Receipt without external dependencies
- * or popups. Strictly customer-safe: NEVER includes buying prices, cost of goods, or profit.
+ * Generates a clean, valid PDF 1.4 Customer Receipt without external dependencies or popups.
+ * Strictly customer-safe: NEVER includes buying prices, cost of goods, or profit.
  */
 export function buildSaleReceiptPdfBlob(
   sale: Sale,
@@ -42,14 +140,14 @@ export function buildSaleReceiptPdfBlob(
   customerPhone?: string
 ): Blob {
   const cur = tenant.currency || 'TZS';
-  const lines: Array<{ text: string; bold?: boolean; size?: number; indent?: number }> = [];
+  const lines: PdfLine[] = [];
 
   lines.push({ text: tenant.name.toUpperCase(), bold: true, size: 15 });
   if (tenant.tagline) lines.push({ text: tenant.tagline, size: 9 });
   const contactLine = [tenant.phone, tenant.address].filter(Boolean).join(' | ');
   if (contactLine) lines.push({ text: contactLine, size: 9 });
   lines.push({ text: '--------------------------------------------------------------------------', size: 9 });
-  lines.push({ text: 'OFFICIAL SALES RECEIPT', bold: true, size: 12 });
+  lines.push({ text: 'SALES RECEIPT', bold: true, size: 12 });
   lines.push({ text: `Receipt No : ${sale.receiptNumber}`, bold: true, size: 10 });
   lines.push({ text: `Date       : ${sale.saleDate}`, size: 10 });
   lines.push({ text: `Customer   : ${sale.customerName}${customerPhone ? ` (${customerPhone})` : ''}`, size: 10 });
@@ -82,6 +180,13 @@ export function buildSaleReceiptPdfBlob(
   if (sale.discount > 0) {
     lines.push({ text: `Discount       : -${formatMoney(sale.discount, cur)}`, size: 10 });
   }
+  if (sale.vatEnabled && (sale.vatAmount || 0) > 0) {
+    const modeLabel = sale.vatMode === 'inclusive' ? 'incl.' : 'excl.';
+    lines.push({
+      text: `VAT (${sale.vatRate || 18}% ${modeLabel}): ${formatMoney(sale.vatAmount || 0, cur)}`,
+      size: 10,
+    });
+  }
   lines.push({ text: `TOTAL          : ${formatMoney(sale.totalAmount, cur)}`, bold: true, size: 11 });
   lines.push({ text: `Amount Paid    : ${formatMoney(sale.amountPaid, cur)}`, size: 10 });
   lines.push({
@@ -111,43 +216,11 @@ export function buildSaleReceiptPdfBlob(
 
   lines.push({ text: '--------------------------------------------------------------------------', size: 9 });
   lines.push({ text: settings?.receiptFooter || 'Thank you for choosing us.', size: 9 });
-
-  // Build PDF content stream (A4: 595 x 842 pt)
-  let y = 795;
-  const streamOps: string[] = [];
-  for (const row of lines) {
-    if (y < 48) break;
-    const font = row.bold ? '/F2' : '/F1';
-    const size = row.size || 10;
-    const x = 48 + (row.indent || 0);
-    streamOps.push(`BT ${font} ${size} Tf ${x} ${y} Td (${escapePdfText(row.text)}) Tj ET`);
-    y -= size + 5;
+  for (const wrapped of wrapLine(`NOTICE: ${NON_TRA_RECEIPT_DISCLAIMER_EN}`, 76)) {
+    lines.push({ text: wrapped, size: 8 });
   }
-  const streamBody = streamOps.join('\n');
 
-  const objects: string[] = [
-    '1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj',
-    '2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj',
-    '3 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Resources << /Font << /F1 4 0 R /F2 5 0 R >> >> /Contents 6 0 R >> endobj',
-    '4 0 obj << /Type /Font /Subtype /Type1 /BaseFont /Courier >> endobj',
-    '5 0 obj << /Type /Font /Subtype /Type1 /BaseFont /Courier-Bold >> endobj',
-    `6 0 obj << /Length ${streamBody.length} >> stream\n${streamBody}\nendstream endobj`,
-  ];
-
-  let pdf = '%PDF-1.4\n';
-  const offsets: number[] = [0];
-  for (const obj of objects) {
-    offsets.push(pdf.length);
-    pdf += obj + '\n';
-  }
-  const xrefStart = pdf.length;
-  pdf += `xref\n0 ${objects.length + 1}\n0000000000 65535 f \n`;
-  for (let i = 1; i <= objects.length; i++) {
-    pdf += `${String(offsets[i]).padStart(10, '0')} 00000 n \n`;
-  }
-  pdf += `trailer << /Size ${objects.length + 1} /Root 1 0 R >>\nstartxref\n${xrefStart}\n%%EOF`;
-
-  return new Blob([pdf], { type: 'application/pdf' });
+  return renderLinesToPdfBlob(lines);
 }
 
 export function downloadSaleReceiptPdf(
@@ -157,13 +230,224 @@ export function downloadSaleReceiptPdf(
   customerPhone?: string
 ): void {
   const blob = buildSaleReceiptPdfBlob(sale, tenant, settings, customerPhone);
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement('a');
-  a.href = url;
   const safeRcp = sale.receiptNumber.replace(/[^A-Za-z0-9_-]/g, '_');
-  a.download = `Receipt_${safeRcp}.pdf`;
-  document.body.appendChild(a);
-  a.click();
-  document.body.removeChild(a);
-  URL.revokeObjectURL(url);
+  triggerPdfDownload(blob, `Receipt_${safeRcp}.pdf`);
+}
+
+/**
+ * Generates a PDF 1.4 Proforma Invoice, Official Invoice, or Final Receipt.
+ * Always shows optional 18% VAT breakdown when enabled and explicit non-TRA disclaimer.
+ */
+export function buildBillingDocumentPdfBlob(
+  docItem: BillingDocument,
+  tenant: Tenant,
+  settings: TenantSettings | null
+): Blob {
+  const cur = tenant.currency || 'TZS';
+  const lines: PdfLine[] = [];
+
+  const titleLabel =
+    docItem.docType === 'proforma'
+      ? 'PROFORMA INVOICE (NON-SALE QUOTATION)'
+      : docItem.docType === 'invoice'
+        ? 'OFFICIAL INVOICE'
+        : 'FINAL PAYMENT RECEIPT';
+
+  lines.push({ text: tenant.name.toUpperCase(), bold: true, size: 15 });
+  if (tenant.tagline) lines.push({ text: tenant.tagline, size: 9 });
+  const contactLine = [tenant.phone, tenant.email, tenant.address].filter(Boolean).join(' | ');
+  if (contactLine) {
+    for (const wrapped of wrapLine(contactLine, 76)) {
+      lines.push({ text: wrapped, size: 9 });
+    }
+  }
+  lines.push({ text: '--------------------------------------------------------------------------', size: 9 });
+  lines.push({ text: titleLabel, bold: true, size: 12 });
+  lines.push({ text: `Document No : ${docItem.docNumber}`, bold: true, size: 10 });
+  lines.push({ text: `Status      : ${docItem.status.replace('_', ' ').toUpperCase()}`, size: 10 });
+  lines.push({ text: `Issue Date  : ${docItem.issueDate}`, size: 10 });
+  if (docItem.docType === 'proforma' && docItem.validUntil) {
+    lines.push({ text: `Valid Until : ${docItem.validUntil}`, size: 10 });
+  }
+  if (docItem.docType === 'invoice' && docItem.dueDate) {
+    lines.push({ text: `Due Date    : ${docItem.dueDate}`, size: 10 });
+  }
+  lines.push({ text: `Customer    : ${docItem.customerName}`, size: 10 });
+  if (docItem.customerPhone) lines.push({ text: `Phone       : ${docItem.customerPhone}`, size: 10 });
+  if (docItem.customerAddress) lines.push({ text: `Address     : ${docItem.customerAddress}`, size: 10 });
+
+  lines.push({ text: '--------------------------------------------------------------------------', size: 9 });
+  lines.push({ text: 'ITEMIZED DETAILS', bold: true, size: 10 });
+  for (const item of docItem.items) {
+    const rowText = `${item.name}  x${item.qty}  @ ${formatMoney(item.unitPrice, cur)}  =  ${formatMoney(item.total, cur)}`;
+    for (const wrapped of wrapLine(rowText, 74)) {
+      lines.push({ text: wrapped, size: 9, indent: 6 });
+    }
+  }
+
+  lines.push({ text: '--------------------------------------------------------------------------', size: 9 });
+  lines.push({ text: `Subtotal       : ${formatMoney(docItem.subtotal, cur)}`, size: 10 });
+  if (docItem.discount > 0) {
+    lines.push({ text: `Discount       : -${formatMoney(docItem.discount, cur)}`, size: 10 });
+  }
+  if (docItem.vatEnabled && docItem.vatAmount > 0) {
+    const modeLabel = docItem.vatMode === 'inclusive' ? 'inclusive' : 'exclusive';
+    lines.push({
+      text: `VAT (${docItem.vatRate}% ${modeLabel}): ${formatMoney(docItem.vatAmount, cur)}`,
+      size: 10,
+    });
+  } else {
+    lines.push({ text: 'VAT            : Not Applied (0%)', size: 9 });
+  }
+  lines.push({ text: `GRAND TOTAL    : ${formatMoney(docItem.totalAmount, cur)}`, bold: true, size: 11 });
+
+  if (docItem.docType !== 'proforma') {
+    lines.push({ text: `Amount Paid    : ${formatMoney(docItem.amountPaid, cur)}`, size: 10 });
+    lines.push({
+      text: `Balance Due    : ${docItem.balanceDue > 0 ? formatMoney(docItem.balanceDue, cur) : 'PAID IN FULL'}`,
+      bold: docItem.balanceDue > 0,
+      size: 10,
+    });
+  } else {
+    lines.push({
+      text: 'Note: This Proforma Invoice is a quotation and does NOT represent a completed sale or payment.',
+      size: 9,
+    });
+  }
+
+  if (docItem.paymentInstructions) {
+    lines.push({ text: '--------------------------------------------------------------------------', size: 9 });
+    lines.push({ text: 'PAYMENT INSTRUCTIONS', bold: true, size: 10 });
+    for (const wrapped of wrapLine(docItem.paymentInstructions, 74)) {
+      lines.push({ text: wrapped, size: 9, indent: 4 });
+    }
+  }
+
+  if (Array.isArray(docItem.payments) && docItem.payments.length > 0) {
+    lines.push({ text: '--------------------------------------------------------------------------', size: 9 });
+    lines.push({ text: 'RECORDED PAYMENTS', bold: true, size: 10 });
+    for (const p of docItem.payments) {
+      lines.push({
+        text: `${p.paidDate} | ${p.method.replace('_', ' ').toUpperCase()} | ${formatMoney(p.amount, cur)} | Ref: ${p.reference}`,
+        size: 9,
+        indent: 4,
+      });
+    }
+  }
+
+  if (docItem.notes) {
+    lines.push({ text: '--------------------------------------------------------------------------', size: 9 });
+    for (const wrapped of wrapLine(`Notes: ${docItem.notes}`, 74)) {
+      lines.push({ text: wrapped, size: 9 });
+    }
+  }
+
+  lines.push({ text: '--------------------------------------------------------------------------', size: 9 });
+  lines.push({ text: settings?.receiptFooter || 'Thank you for doing business with us.', size: 9 });
+  for (const wrapped of wrapLine(`DISCLAIMER: ${NON_TRA_RECEIPT_DISCLAIMER_EN}`, 76)) {
+    lines.push({ text: wrapped, size: 8 });
+  }
+
+  return renderLinesToPdfBlob(lines);
+}
+
+export function downloadBillingDocumentPdf(
+  docItem: BillingDocument,
+  tenant: Tenant,
+  settings: TenantSettings | null
+): void {
+  const blob = buildBillingDocumentPdfBlob(docItem, tenant, settings);
+  const safeNum = docItem.docNumber.replace(/[^A-Za-z0-9_-]/g, '_');
+  const prefix = docItem.docType === 'proforma' ? 'Proforma' : docItem.docType === 'invoice' ? 'Invoice' : 'Receipt';
+  triggerPdfDownload(blob, `${prefix}_${safeNum}.pdf`);
+}
+
+/**
+ * Generates a reconciled Customer Debt Statement PDF detailing sales, allocated repayments,
+ * advance credits, adjustments, and outstanding balance.
+ */
+export function buildCustomerDebtStatementPdfBlob(
+  ledger: CustomerDebtLedgerEntry,
+  tenant: Tenant
+): Blob {
+  const cur = tenant.currency || 'TZS';
+  const lines: PdfLine[] = [];
+
+  lines.push({ text: tenant.name.toUpperCase(), bold: true, size: 15 });
+  const contactLine = [tenant.phone, tenant.address].filter(Boolean).join(' | ');
+  if (contactLine) lines.push({ text: contactLine, size: 9 });
+  lines.push({ text: '--------------------------------------------------------------------------', size: 9 });
+  lines.push({ text: 'CUSTOMER ACCOUNT & DEBT STATEMENT', bold: true, size: 12 });
+  lines.push({ text: `Customer         : ${ledger.customerName}`, bold: true, size: 10 });
+  if (ledger.customerPhone) lines.push({ text: `Phone            : ${ledger.customerPhone}`, size: 10 });
+  lines.push({ text: `Statement Date   : ${new Date().toISOString().slice(0, 10)}`, size: 10 });
+  lines.push({ text: '--------------------------------------------------------------------------', size: 9 });
+  lines.push({ text: 'ACCOUNT SUMMARY', bold: true, size: 10 });
+  lines.push({ text: `Total Sales (${ledger.totalSalesCount})    : ${formatMoney(ledger.totalSalesAmount, cur)}`, size: 10 });
+  lines.push({ text: `Paid at Sale       : ${formatMoney(ledger.paidAtSale, cur)}`, size: 10 });
+  lines.push({ text: `Debt Repayments    : ${formatMoney(ledger.debtRepayments, cur)}`, size: 10 });
+  if (ledger.advanceCreditBalance > 0) {
+    lines.push({ text: `Advance Credit     : ${formatMoney(ledger.advanceCreditBalance, cur)}`, size: 10 });
+  }
+  if (ledger.approvedAdjustments > 0) {
+    lines.push({ text: `Approved Adjust.   : ${formatMoney(ledger.approvedAdjustments, cur)}`, size: 10 });
+  }
+  lines.push({
+    text: `OUTSTANDING DEBT   : ${formatMoney(ledger.outstandingBalance, cur)}`,
+    bold: true,
+    size: 11,
+  });
+
+  if (ledger.debts.length > 0) {
+    lines.push({ text: '--------------------------------------------------------------------------', size: 9 });
+    lines.push({ text: 'DEBT ACCOUNTS & CREDIT INVOICES', bold: true, size: 10 });
+    for (const d of ledger.debts) {
+      const row = `Due ${d.dueDate || 'N/A'} | Orig ${formatMoney(d.originalAmount, cur)} | Paid ${formatMoney(d.amountPaid, cur)} | Bal ${formatMoney(d.balance, cur)} | ${d.status.toUpperCase()}`;
+      for (const wrapped of wrapLine(row, 74)) {
+        lines.push({ text: wrapped, size: 9, indent: 4 });
+      }
+      if (d.notes) {
+        for (const wrapped of wrapLine(`  Ref: ${d.notes}`, 72)) {
+          lines.push({ text: wrapped, size: 8, indent: 6 });
+        }
+      }
+    }
+  }
+
+  if (ledger.payments.length > 0) {
+    lines.push({ text: '--------------------------------------------------------------------------', size: 9 });
+    lines.push({ text: 'ALLOCATED PAYMENT HISTORY', bold: true, size: 10 });
+    for (const p of ledger.payments) {
+      const purpose = (p.purpose || p.source || 'previous_debt').replace(/_/g, ' ');
+      const dateStr = p.paidDate || p.createdAt?.toDate?.()?.toISOString?.()?.slice(0, 10) || 'N/A';
+      const row = `${dateStr} | ${purpose.toUpperCase()} | ${formatMoney(p.amount, cur)} | ${p.paymentMethod.replace('_', ' ')} | ${p.reference || '-'}`;
+      for (const wrapped of wrapLine(row, 74)) {
+        lines.push({ text: wrapped, size: 9, indent: 4 });
+      }
+    }
+  }
+
+  if (ledger.flags.length > 0) {
+    lines.push({ text: '--------------------------------------------------------------------------', size: 9 });
+    lines.push({ text: 'RECONCILIATION NOTES FOR REVIEW', bold: true, size: 10 });
+    for (const flag of ledger.flags) {
+      for (const wrapped of wrapLine(`- ${flag}`, 74)) {
+        lines.push({ text: wrapped, size: 8, indent: 4 });
+      }
+    }
+  }
+
+  lines.push({ text: '--------------------------------------------------------------------------', size: 9 });
+  lines.push({ text: `Generated by FertiCare ERP for ${tenant.name}.`, size: 8 });
+
+  return renderLinesToPdfBlob(lines);
+}
+
+export function downloadCustomerDebtStatementPdf(
+  ledger: CustomerDebtLedgerEntry,
+  tenant: Tenant
+): void {
+  const blob = buildCustomerDebtStatementPdfBlob(ledger, tenant);
+  const safeName = ledger.customerName.replace(/[^A-Za-z0-9_-]/g, '_').slice(0, 40);
+  triggerPdfDownload(blob, `Debt_Statement_${safeName}_${new Date().toISOString().slice(0, 10)}.pdf`);
 }

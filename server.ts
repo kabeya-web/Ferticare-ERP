@@ -1,6 +1,6 @@
 import 'dotenv/config';
 import crypto from 'node:crypto';
-import express, { type Request, type Response } from 'express';
+import express, { type NextFunction, type Request, type Response } from 'express';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -34,7 +34,57 @@ const ai = new GoogleGenAI({
 });
 
 const VALID_ID_REGEX = /^[a-zA-Z0-9_-]{1,128}$/;
-const NEXTSMS_BASE_URL = 'https://messaging-service.co.tz/api/sms/v2';
+// Verified live NextSMS Tanzania API endpoints (https://messaging-service.co.tz):
+// - v2 Bearer Token Balance: GET /api/v2/balance (NOT /api/sms/v2/balance which returns HTTP 404!)
+// - v2 Bearer Token Single SMS: POST /api/sms/v2/text/single
+// - v1 Basic Auth fallback: GET /api/sms/v1/balance & POST /api/sms/v1/text/single
+const NEXTSMS_ORIGIN = 'https://messaging-service.co.tz';
+const NEXTSMS_V2_BALANCE_URL = `${NEXTSMS_ORIGIN}/api/v2/balance`;
+const NEXTSMS_V2_SINGLE_URL = `${NEXTSMS_ORIGIN}/api/sms/v2/text/single`;
+const NEXTSMS_V1_BALANCE_URL = `${NEXTSMS_ORIGIN}/api/sms/v1/balance`;
+const NEXTSMS_V1_SINGLE_URL = `${NEXTSMS_ORIGIN}/api/sms/v1/text/single`;
+
+function buildNextSmsAuth(rawCredential: string): {
+  headerValue: string;
+  mode: 'v2_bearer' | 'v1_basic';
+  balanceUrl: string;
+  singleUrl: string;
+} {
+  const trimmed = rawCredential.trim();
+  if (/^Basic\s+/i.test(trimmed)) {
+    return {
+      headerValue: `Basic ${trimmed.replace(/^Basic\s+/i, '').trim()}`,
+      mode: 'v1_basic',
+      balanceUrl: NEXTSMS_V1_BALANCE_URL,
+      singleUrl: NEXTSMS_V1_SINGLE_URL,
+    };
+  }
+  if (/^Bearer\s+/i.test(trimmed)) {
+    return {
+      headerValue: `Bearer ${trimmed.replace(/^Bearer\s+/i, '').trim()}`,
+      mode: 'v2_bearer',
+      balanceUrl: NEXTSMS_V2_BALANCE_URL,
+      singleUrl: NEXTSMS_V2_SINGLE_URL,
+    };
+  }
+  // If user pasted "username:password" (with colon, no spaces), treat as NextSMS v1 Basic Auth
+  if (trimmed.includes(':') && !/\s/.test(trimmed)) {
+    const encoded = Buffer.from(trimmed, 'utf8').toString('base64');
+    return {
+      headerValue: `Basic ${encoded}`,
+      mode: 'v1_basic',
+      balanceUrl: NEXTSMS_V1_BALANCE_URL,
+      singleUrl: NEXTSMS_V1_SINGLE_URL,
+    };
+  }
+  // Default: NextSMS API v2 Bearer Token
+  return {
+    headerValue: `Bearer ${trimmed}`,
+    mode: 'v2_bearer',
+    balanceUrl: NEXTSMS_V2_BALANCE_URL,
+    singleUrl: NEXTSMS_V2_SINGLE_URL,
+  };
+}
 
 // Derive 32-byte AES-256-GCM encryption key from server environment
 const FALLBACK_EPHEMERAL_SECRET = crypto.randomBytes(32).toString('hex');
@@ -72,16 +122,90 @@ function decryptSecret(secretDoc: Record<string, unknown>): string {
   return dec.toString('utf8');
 }
 
-function normalizeTzPhone(phone: string): string | null {
-  const digits = phone.replace(/[^0-9]/g, '');
+/**
+ * Normalizes Tanzanian and international E.164 phone numbers for NextSMS without corrupting valid international numbers.
+ * - TZ local: 0712345678 / 0612345678 / 712345678 -> 255712345678
+ * - TZ international: +255712345678 / 255712345678 -> 255712345678
+ * - Non-TZ international (with leading + or explicit country code 10-15 digits): preserves digits without forcing 255
+ * - Rejects invalid/incomplete numbers (letters, <9 digits, invalid TZ length/prefix)
+ */
+function normalizeTzPhone(rawPhone: string): string | null {
+  if (typeof rawPhone !== 'string') return null;
+  const trimmed = rawPhone.trim();
+  if (!trimmed) return null;
+  // Reject strings containing alphabetical characters
+  if (/[a-zA-Z]/.test(trimmed)) return null;
+
+  const hasPlus = trimmed.startsWith('+');
+  const digits = trimmed.replace(/[^0-9]/g, '');
   if (!digits) return null;
-  if (digits.startsWith('255') && digits.length === 12) return digits;
-  if (digits.startsWith('0') && digits.length === 10) return `255${digits.slice(1)}`;
-  if (digits.length === 9 && (digits.startsWith('6') || digits.startsWith('7'))) {
+
+  // Explicit Tanzanian formats
+  if (digits.startsWith('255')) {
+    if (digits.length === 12 && (digits[3] === '6' || digits[3] === '7' || digits[3] === '2')) {
+      return digits;
+    }
+    return null;
+  }
+  if (digits.startsWith('0')) {
+    // 00255... international dialing prefix
+    if (digits.startsWith('00255')) {
+      const stripped = digits.slice(2);
+      if (stripped.length === 12 && (stripped[3] === '6' || stripped[3] === '7' || stripped[3] === '2')) {
+        return stripped;
+      }
+      return null;
+    }
+    // Standard Tanzanian 10-digit local format: 07XXXXXXXX or 06XXXXXXXX (or 02X landline)
+    if (digits.length === 10 && (digits[1] === '6' || digits[1] === '7' || digits[1] === '2')) {
+      return `255${digits.slice(1)}`;
+    }
+    return null;
+  }
+  if (!hasPlus && digits.length === 9 && (digits.startsWith('6') || digits.startsWith('7'))) {
     return `255${digits}`;
   }
-  if (digits.length >= 10 && digits.length <= 15) return digits;
+  // Valid international E.164 numbers (e.g. +254712345678, +447700900123) preserved without corruption
+  if (hasPlus && digits.length >= 10 && digits.length <= 15) {
+    return digits;
+  }
+  if (!hasPlus && digits.length >= 11 && digits.length <= 15 && !digits.startsWith('0')) {
+    return digits;
+  }
   return null;
+}
+
+// Short-lived idempotency cache to prevent accidental double-clicks or duplicate retries
+interface CachedSmsResponse {
+  expiresAt: number;
+  httpStatus: number;
+  body: Record<string, unknown>;
+}
+const smsIdempotencyCache = new Map<string, CachedSmsResponse>();
+
+function getIdempotentSmsResponse(key: string): CachedSmsResponse | null {
+  const now = Date.now();
+  const entry = smsIdempotencyCache.get(key);
+  if (!entry) return null;
+  if (entry.expiresAt <= now) {
+    smsIdempotencyCache.delete(key);
+    return null;
+  }
+  return entry;
+}
+
+function setIdempotentSmsResponse(key: string, httpStatus: number, body: Record<string, unknown>): void {
+  const now = Date.now();
+  if (smsIdempotencyCache.size > 500) {
+    for (const [k, v] of smsIdempotencyCache.entries()) {
+      if (v.expiresAt <= now) smsIdempotencyCache.delete(k);
+    }
+  }
+  smsIdempotencyCache.set(key, {
+    expiresAt: now + 120_000, // 2 minutes deduplication window
+    httpStatus,
+    body,
+  });
 }
 
 interface VerifiedCaller {
@@ -255,38 +379,82 @@ async function commitFirestoreDocAsUser(
   }
 }
 
-async function callNextSmsBalance(apiToken: string): Promise<{ ok: boolean; status: number; balanceText: string; raw?: unknown; error?: string }> {
+interface NextSmsBalanceResult {
+  ok: boolean;
+  status: number;
+  balanceText: string;
+  endpointUsed: string;
+  authMode: 'v2_bearer' | 'v1_basic';
+  raw?: unknown;
+  errorCode?: string;
+  error?: string;
+}
+
+async function callNextSmsBalance(apiToken: string): Promise<NextSmsBalanceResult> {
+  const authCfg = buildNextSmsAuth(apiToken);
   try {
-    const resp = await fetch(`${NEXTSMS_BASE_URL}/balance`, {
+    const resp = await fetch(authCfg.balanceUrl, {
       method: 'GET',
       headers: {
-        Authorization: `Bearer ${apiToken}`,
+        Authorization: authCfg.headerValue,
         Accept: 'application/json',
       },
+      signal: AbortSignal.timeout(15_000),
     });
     const text = await resp.text();
+    const trimmed = text.trim();
+    const looksLikeHtml =
+      trimmed.startsWith('<!doctype') ||
+      trimmed.startsWith('<!DOCTYPE') ||
+      trimmed.startsWith('<html') ||
+      trimmed.startsWith('<HTML');
+
     let parsed: unknown = null;
-    try {
-      parsed = JSON.parse(text);
-    } catch {
-      parsed = text;
+    if (trimmed && !looksLikeHtml) {
+      try {
+        parsed = JSON.parse(trimmed);
+      } catch {
+        parsed = trimmed;
+      }
+    } else {
+      parsed = trimmed;
+    }
+
+    if (looksLikeHtml) {
+      return {
+        ok: false,
+        status: resp.status || 502,
+        balanceText: '',
+        endpointUsed: authCfg.balanceUrl,
+        authMode: authCfg.mode,
+        raw: trimmed.slice(0, 220),
+        errorCode: 'PROVIDER_HTML_RESPONSE',
+        error: `NextSMS API (${authCfg.balanceUrl}) returned an HTML page instead of JSON (HTTP ${resp.status}). Verify the endpoint URL and API credentials.`,
+      };
     }
 
     if (!resp.ok) {
       const errDetail =
         typeof parsed === 'object' && parsed !== null
           ? JSON.stringify(parsed).slice(0, 220)
-          : text.slice(0, 220);
+          : trimmed.slice(0, 220);
+      const authHint =
+        resp.status === 401 || resp.status === 403
+          ? ' — Verify your NextSMS API v2 Bearer Token (or username:password for v1 Basic Auth) in your NextSMS dashboard.'
+          : '';
       return {
         ok: false,
         status: resp.status,
         balanceText: '',
+        endpointUsed: authCfg.balanceUrl,
+        authMode: authCfg.mode,
         raw: parsed,
-        error: `NextSMS API responded with HTTP ${resp.status}${errDetail ? `: ${errDetail}` : ''}`,
+        errorCode: resp.status === 401 || resp.status === 403 ? 'PROVIDER_AUTH_FAILED' : `PROVIDER_HTTP_${resp.status}`,
+        error: `NextSMS API (${authCfg.balanceUrl}) responded with HTTP ${resp.status}${errDetail ? `: ${errDetail}` : ''}${authHint}`,
       };
     }
 
-    // Extract balance value cleanly from NextSMS v2 JSON shapes
+    // Extract balance value cleanly from NextSMS v2/v1 JSON shapes
     let balanceVal = '';
     if (typeof parsed === 'object' && parsed !== null) {
       const obj = parsed as Record<string, unknown>;
@@ -299,31 +467,59 @@ async function callNextSmsBalance(apiToken: string): Promise<{ ok: boolean; stat
       }
     }
     if (!balanceVal) {
-      balanceVal = typeof parsed === 'string' ? parsed.slice(0, 60) : 'Connected (check account)';
+      balanceVal = typeof parsed === 'string' && parsed ? parsed.slice(0, 60) : 'Connected (check account)';
     }
 
-    return { ok: true, status: resp.status, balanceText: balanceVal, raw: parsed };
+    return {
+      ok: true,
+      status: resp.status,
+      balanceText: balanceVal,
+      endpointUsed: authCfg.balanceUrl,
+      authMode: authCfg.mode,
+      raw: parsed,
+    };
   } catch (err) {
+    const isTimeout = err instanceof Error && (err.name === 'TimeoutError' || err.name === 'AbortError');
     return {
       ok: false,
-      status: 502,
+      status: isTimeout ? 504 : 502,
       balanceText: '',
-      error: `Unable to reach NextSMS API v2: ${err instanceof Error ? err.message : 'Network error'}`,
+      endpointUsed: authCfg.balanceUrl,
+      authMode: authCfg.mode,
+      errorCode: isTimeout ? 'PROVIDER_TIMEOUT' : 'PROVIDER_NETWORK_ERROR',
+      error: isTimeout
+        ? `NextSMS API (${authCfg.balanceUrl}) timed out after 15 seconds. Please retry.`
+        : `Unable to reach NextSMS API (${authCfg.balanceUrl}): ${err instanceof Error ? err.message : 'Network error'}`,
     };
   }
+}
+
+interface NextSmsSendResult {
+  ok: boolean;
+  status: number;
+  deliveryStatus: 'submitted' | 'delivered' | 'rejected' | 'failed';
+  messageId: string;
+  endpointUsed: string;
+  authMode: 'v2_bearer' | 'v1_basic';
+  errorCode?: string;
+  error?: string;
+  raw?: unknown;
 }
 
 async function callNextSmsSendSingle(
   apiToken: string,
   from: string,
   to: string,
-  text: string
-): Promise<{ ok: boolean; status: number; error?: string; raw?: unknown }> {
+  text: string,
+  customReference?: string
+): Promise<NextSmsSendResult> {
+  const authCfg = buildNextSmsAuth(apiToken);
+  const reference = (customReference || `fc_${Date.now().toString(36)}_${crypto.randomBytes(2).toString('hex')}`).slice(0, 64);
   try {
-    const resp = await fetch(`${NEXTSMS_BASE_URL}/text/single`, {
+    const resp = await fetch(authCfg.singleUrl, {
       method: 'POST',
       headers: {
-        Authorization: `Bearer ${apiToken}`,
+        Authorization: authCfg.headerValue,
         'Content-Type': 'application/json',
         Accept: 'application/json',
       },
@@ -331,49 +527,145 @@ async function callNextSmsSendSingle(
         from,
         to,
         text,
+        reference,
       }),
+      signal: AbortSignal.timeout(15_000),
     });
     const rawText = await resp.text();
+    const trimmed = rawText.trim();
+    const looksLikeHtml =
+      trimmed.startsWith('<!doctype') ||
+      trimmed.startsWith('<!DOCTYPE') ||
+      trimmed.startsWith('<html') ||
+      trimmed.startsWith('<HTML');
+
     let parsed: unknown = null;
-    try {
-      parsed = JSON.parse(rawText);
-    } catch {
-      parsed = rawText;
+    if (trimmed && !looksLikeHtml) {
+      try {
+        parsed = JSON.parse(trimmed);
+      } catch {
+        parsed = trimmed;
+      }
+    } else {
+      parsed = trimmed;
     }
 
-    if (!resp.ok) {
+    if (looksLikeHtml) {
       return {
         ok: false,
-        status: resp.status,
-        raw: parsed,
-        error: `HTTP ${resp.status}: ${typeof parsed === 'object' ? JSON.stringify(parsed).slice(0, 180) : rawText.slice(0, 180)}`,
+        status: resp.status || 502,
+        deliveryStatus: 'failed',
+        messageId: '',
+        endpointUsed: authCfg.singleUrl,
+        authMode: authCfg.mode,
+        raw: trimmed.slice(0, 220),
+        errorCode: 'PROVIDER_HTML_RESPONSE',
+        error: `NextSMS (${authCfg.singleUrl}) returned an unexpected HTML page (HTTP ${resp.status}). Verify endpoint and credentials.`,
       };
     }
 
-    // Check NextSMS per-message status if returned in messages[]
+    if (!resp.ok) {
+      const detail =
+        typeof parsed === 'object' && parsed !== null
+          ? JSON.stringify(parsed).slice(0, 220)
+          : trimmed.slice(0, 220);
+      return {
+        ok: false,
+        status: resp.status,
+        deliveryStatus: resp.status === 400 || resp.status === 422 ? 'rejected' : 'failed',
+        messageId: '',
+        endpointUsed: authCfg.singleUrl,
+        authMode: authCfg.mode,
+        raw: parsed,
+        errorCode: resp.status === 401 || resp.status === 403 ? 'PROVIDER_AUTH_FAILED' : `PROVIDER_HTTP_${resp.status}`,
+        error: `NextSMS (${authCfg.singleUrl}) HTTP ${resp.status}: ${detail || 'Request failed'}`,
+      };
+    }
+
+    let messageId = '';
+    let deliveryStatus: 'submitted' | 'delivered' | 'rejected' | 'failed' = 'submitted';
+
     if (typeof parsed === 'object' && parsed !== null) {
       const obj = parsed as Record<string, unknown>;
+      if (typeof obj.messageId === 'string' || typeof obj.messageId === 'number') {
+        messageId = String(obj.messageId);
+      } else if (typeof obj.data === 'object' && obj.data !== null) {
+        const d = obj.data as Record<string, unknown>;
+        if (typeof d.messageId === 'string' || typeof d.messageId === 'number') {
+          messageId = String(d.messageId);
+        }
+      }
+
+      // Inspect NextSMS messages[] array for real provider messageId and status group
       if (Array.isArray(obj.messages) && obj.messages.length > 0) {
         const first = obj.messages[0] as Record<string, unknown>;
+        if (typeof first.messageId === 'string' || typeof first.messageId === 'number') {
+          messageId = String(first.messageId);
+        }
         const st = first.status as Record<string, unknown> | undefined;
         const groupName = typeof st?.groupName === 'string' ? st.groupName.toUpperCase() : '';
-        if (groupName === 'REJECTED' || groupName === 'UNDELIVERABLE') {
+        const statusName = typeof st?.name === 'string' ? st.name.toUpperCase() : '';
+        if (
+          groupName === 'REJECTED' ||
+          groupName === 'UNDELIVERABLE' ||
+          groupName === 'EXPIRED' ||
+          statusName.includes('REJECTED')
+        ) {
           return {
             ok: false,
             status: 422,
+            deliveryStatus: 'rejected',
+            messageId,
+            endpointUsed: authCfg.singleUrl,
+            authMode: authCfg.mode,
             raw: parsed,
-            error: `NextSMS ${groupName}: ${String(st?.description || st?.name || 'Rejected')}`,
+            errorCode: `NEXTSMS_${groupName || 'REJECTED'}`,
+            error: `NextSMS ${groupName || 'REJECTED'}: ${String(st?.description || st?.name || 'Message rejected by gateway')}`,
           };
         }
+        if (groupName === 'DELIVERED' || statusName === 'DELIVERED_TO_HANDSET') {
+          deliveryStatus = 'delivered';
+        } else {
+          // PENDING / ACCEPTED / SENT = submitted to provider, awaiting handset DLR
+          deliveryStatus = 'submitted';
+        }
+      } else if (obj.success === false || obj.error) {
+        return {
+          ok: false,
+          status: 422,
+          deliveryStatus: 'rejected',
+          messageId,
+          endpointUsed: authCfg.singleUrl,
+          authMode: authCfg.mode,
+          raw: parsed,
+          errorCode: 'NEXTSMS_ERROR_BODY',
+          error: `NextSMS rejected the message: ${String(obj.error || obj.message || JSON.stringify(obj).slice(0, 180))}`,
+        };
       }
     }
 
-    return { ok: true, status: resp.status, raw: parsed };
+    return {
+      ok: true,
+      status: resp.status,
+      deliveryStatus,
+      messageId,
+      endpointUsed: authCfg.singleUrl,
+      authMode: authCfg.mode,
+      raw: parsed,
+    };
   } catch (err) {
+    const isTimeout = err instanceof Error && (err.name === 'TimeoutError' || err.name === 'AbortError');
     return {
       ok: false,
-      status: 502,
-      error: `Network error calling NextSMS: ${err instanceof Error ? err.message : 'Unknown'}`,
+      status: isTimeout ? 504 : 502,
+      deliveryStatus: 'failed',
+      messageId: '',
+      endpointUsed: authCfg.singleUrl,
+      authMode: authCfg.mode,
+      errorCode: isTimeout ? 'PROVIDER_TIMEOUT' : 'PROVIDER_NETWORK_ERROR',
+      error: isTimeout
+        ? `NextSMS (${authCfg.singleUrl}) timed out after 15 seconds. Please retry.`
+        : `Network error calling NextSMS (${authCfg.singleUrl}): ${err instanceof Error ? err.message : 'Unknown'}`,
     };
   }
 }
@@ -447,9 +739,23 @@ async function startServer() {
   app.set('trust proxy', 1);
   app.use(express.json({ limit: '512kb' }));
 
+  // Handle malformed JSON request bodies with structured JSON (NEVER Express default HTML error page!)
+  app.use((err: unknown, req: Request, res: Response, next: NextFunction) => {
+    if (err instanceof SyntaxError && 'body' in err) {
+      res.status(400).json({
+        success: false,
+        status: 'failed',
+        errorCode: 'INVALID_JSON_BODY',
+        error: 'Malformed JSON in request payload. Please ensure valid JSON is sent.',
+      });
+      return;
+    }
+    next(err);
+  });
+
   // Health check
   app.get('/api/health', (_req: Request, res: Response) => {
-    res.json({ status: 'ok', platform: 'FertiCare ERP' });
+    res.json({ success: true, status: 'ok', platform: 'FertiCare ERP' });
   });
 
   // =========================================================
@@ -592,30 +898,47 @@ async function startServer() {
 
       if (!result.ok) {
         res.status(502).json({
+          success: false,
           connected: false,
+          status: 'failed',
+          errorCode: result.errorCode || 'PROVIDER_CONNECTION_FAILED',
           error: result.error || 'NextSMS connection failed.',
+          endpointUsed: result.endpointUsed,
+          authMode: result.authMode,
+          providerResponse: result.raw ?? null,
           checkedAt,
         });
         return;
       }
 
       res.json({
+        success: true,
         connected: true,
+        status: 'connected',
+        message: `Connected to NextSMS (${result.balanceText})`,
         balance: result.balanceText,
+        endpointUsed: result.endpointUsed,
+        authMode: result.authMode,
+        providerResponse: result.raw ?? null,
         checkedAt,
         mode: creds.mode,
       });
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Unexpected error';
       if (msg === 'UNAUTHENTICATED') {
-        res.status(401).json({ error: 'Authentication required.' });
+        res.status(401).json({ success: false, connected: false, errorCode: 'UNAUTHENTICATED', error: 'Authentication required.' });
         return;
       }
       if (msg === 'FORBIDDEN') {
-        res.status(403).json({ error: 'Only the shop owner or platform administrator can test SMS credentials.' });
+        res.status(403).json({
+          success: false,
+          connected: false,
+          errorCode: 'FORBIDDEN',
+          error: 'Only the shop owner or platform administrator can test SMS credentials.',
+        });
         return;
       }
-      res.status(400).json({ connected: false, error: msg });
+      res.status(400).json({ success: false, connected: false, errorCode: 'SMS_CONFIG_ERROR', error: msg });
     }
   });
 
@@ -623,35 +946,60 @@ async function startServer() {
     try {
       const caller = await verifyFirebaseBearer(req);
       if (!caller.emailVerified) {
-        res.status(403).json({ error: 'Verified account required.' });
+        res.status(403).json({ success: false, sent: false, errorCode: 'EMAIL_NOT_VERIFIED', error: 'Verified account required.' });
         return;
       }
-      const { tenantId, toPhone, message } = req.body as {
+      const { tenantId, toPhone, to, message, requestId } = req.body as {
         tenantId?: unknown;
         toPhone?: unknown;
+        to?: unknown;
         message?: unknown;
+        requestId?: unknown;
       };
       if (typeof tenantId !== 'string' || !VALID_ID_REGEX.test(tenantId)) {
-        res.status(400).json({ error: 'Invalid tenant identifier.' });
+        res.status(400).json({ success: false, sent: false, errorCode: 'INVALID_TENANT', error: 'Invalid tenant identifier.' });
         return;
       }
-      if (typeof toPhone !== 'string') {
-        res.status(400).json({ error: 'Phone number is required.' });
+      const rawRecipient = typeof toPhone === 'string' ? toPhone : typeof to === 'string' ? to : '';
+      if (!rawRecipient.trim()) {
+        res.status(400).json({ success: false, sent: false, errorCode: 'MISSING_PHONE', error: 'Phone number is required.' });
         return;
       }
-      const normalized = normalizeTzPhone(toPhone);
+      const normalized = normalizeTzPhone(rawRecipient);
       if (!normalized) {
-        res.status(400).json({ error: 'Invalid phone number. Use Tanzanian format e.g. 0712345678 or 255712345678.' });
+        res.status(400).json({
+          success: false,
+          sent: false,
+          errorCode: 'INVALID_PHONE',
+          error: 'Invalid phone number. Use Tanzanian format e.g. 0712345678, +255712345678, or 255712345678.',
+        });
         return;
       }
-      const text = typeof message === 'string' && message.trim()
-        ? message.trim().slice(0, 500)
-        : 'Test SMS from FertiCare ERP via NextSMS API v2.';
+
+      const idemKey =
+        typeof requestId === 'string' && requestId.trim()
+          ? `test:${caller.uid}:${tenantId}:${requestId.trim()}`
+          : '';
+      if (idemKey) {
+        const cached = getIdempotentSmsResponse(idemKey);
+        if (cached) {
+          res.status(cached.httpStatus).json({ ...cached.body, duplicatePrevented: true });
+          return;
+        }
+      }
+
+      const text =
+        typeof message === 'string' && message.trim()
+          ? message.trim().slice(0, 500)
+          : 'Test SMS from FertiCare ERP via NextSMS.';
 
       const tenant = await fetchFirestoreDocAsUser(`tenants/${tenantId}`, caller.token);
       if (!isTenantSubscriptionActive(tenant, caller.email)) {
         res.status(402).json({
+          success: false,
           sent: false,
+          status: 'rejected',
+          errorCode: 'SUBSCRIPTION_EXPIRED',
           error: 'Shop subscription is expired or suspended. Please renew your subscription to send SMS.',
         });
         return;
@@ -659,58 +1007,299 @@ async function startServer() {
 
       const creds = await resolveShopSmsCredentials(tenantId, caller.token);
       if (!creds.config.sendingEnabled) {
-        res.status(400).json({ error: 'SMS sending is currently toggled off in My SMS API Settings.' });
-        return;
-      }
-
-      const sendRes = await callNextSmsSendSingle(creds.token, creds.senderId, normalized, text);
-      if (!sendRes.ok) {
-        res.status(502).json({
+        res.status(400).json({
+          success: false,
           sent: false,
-          error: sendRes.error || 'NextSMS rejected the test SMS.',
+          status: 'rejected',
+          errorCode: 'SMS_DISABLED',
+          error: 'SMS sending is currently toggled off in My SMS API Settings.',
         });
         return;
       }
 
-      res.json({ sent: true, to: normalized, senderId: creds.senderId });
+      const sendRes = await callNextSmsSendSingle(creds.token, creds.senderId, normalized, text, idemKey || undefined);
+      if (!sendRes.ok) {
+        const failBody = {
+          success: false,
+          sent: false,
+          status: sendRes.deliveryStatus,
+          to: normalized,
+          senderId: creds.senderId,
+          messageId: sendRes.messageId || null,
+          endpointUsed: sendRes.endpointUsed,
+          authMode: sendRes.authMode,
+          providerResponse: sendRes.raw ?? null,
+          errorCode: sendRes.errorCode || 'PROVIDER_REJECTED',
+          error: sendRes.error || 'NextSMS rejected the test SMS.',
+        };
+        if (idemKey) setIdempotentSmsResponse(idemKey, 502, failBody);
+        res.status(502).json(failBody);
+        return;
+      }
+
+      const okBody = {
+        success: true,
+        sent: true,
+        status: sendRes.deliveryStatus,
+        message:
+          sendRes.deliveryStatus === 'delivered'
+            ? `Test SMS delivered to ${normalized}`
+            : `Test SMS submitted to NextSMS for ${normalized} (awaiting handset delivery)`,
+        to: normalized,
+        senderId: creds.senderId,
+        messageId: sendRes.messageId || null,
+        endpointUsed: sendRes.endpointUsed,
+        authMode: sendRes.authMode,
+        providerResponse: sendRes.raw ?? null,
+      };
+      if (idemKey) setIdempotentSmsResponse(idemKey, 200, okBody);
+      res.json(okBody);
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Unexpected error';
       if (msg === 'UNAUTHENTICATED') {
-        res.status(401).json({ error: 'Authentication required.' });
+        res.status(401).json({ success: false, sent: false, errorCode: 'UNAUTHENTICATED', error: 'Authentication required.' });
         return;
       }
       if (msg === 'FORBIDDEN') {
-        res.status(403).json({ error: 'Only the shop owner or platform administrator can send a test SMS.' });
+        res.status(403).json({
+          success: false,
+          sent: false,
+          errorCode: 'FORBIDDEN',
+          error: 'Only the shop owner or platform administrator can send a test SMS.',
+        });
         return;
       }
-      res.status(400).json({ sent: false, error: msg });
+      res.status(400).json({ success: false, sent: false, errorCode: 'SMS_SEND_ERROR', error: msg });
     }
   });
 
-  app.post('/api/sms/send-campaign', async (req: Request, res: Response) => {
+  // Single-recipient Tenant SMS Dispatch (used by Clinic Appointments, Follow-Ups, and Quick SMS)
+  // Exposes BOTH /api/sms/send-single and legacy /api/sms/send-tenant alias so no caller ever hits HTML 404!
+  const handleSendSingleTenantSms = async (req: Request, res: Response) => {
     try {
       const caller = await verifyFirebaseBearer(req);
       if (!caller.emailVerified) {
-        res.status(403).json({ error: 'Verified account required.' });
+        res.status(403).json({ success: false, sent: false, errorCode: 'EMAIL_NOT_VERIFIED', error: 'Verified account required.' });
+        return;
+      }
+      const {
+        tenantId,
+        to,
+        toPhone,
+        message,
+        recipientName,
+        customerId,
+        category,
+        requestId,
+      } = req.body as {
+        tenantId?: unknown;
+        to?: unknown;
+        toPhone?: unknown;
+        message?: unknown;
+        recipientName?: unknown;
+        customerId?: unknown;
+        category?: unknown;
+        requestId?: unknown;
+      };
+
+      if (typeof tenantId !== 'string' || !VALID_ID_REGEX.test(tenantId)) {
+        res.status(400).json({ success: false, sent: false, errorCode: 'INVALID_TENANT', error: 'Invalid tenant identifier.' });
+        return;
+      }
+      const rawRecipient = typeof toPhone === 'string' ? toPhone : typeof to === 'string' ? to : '';
+      const normalized = normalizeTzPhone(rawRecipient);
+      if (!normalized) {
+        res.status(400).json({
+          success: false,
+          sent: false,
+          errorCode: 'INVALID_PHONE',
+          error: 'Invalid phone number. Use Tanzanian format e.g. 0712345678, +255712345678, or 255712345678.',
+        });
+        return;
+      }
+      const cleanMessage = typeof message === 'string' ? message.trim().slice(0, 1200) : '';
+      if (!cleanMessage) {
+        res.status(400).json({ success: false, sent: false, errorCode: 'EMPTY_MESSAGE', error: 'SMS message body is required.' });
         return;
       }
 
-      const { tenantId, recipients } = req.body as {
-        tenantId?: unknown;
-        recipients?: unknown;
-      };
-      if (typeof tenantId !== 'string' || !VALID_ID_REGEX.test(tenantId)) {
-        res.status(400).json({ error: 'Invalid tenant identifier.' });
-        return;
-      }
-      if (!Array.isArray(recipients) || recipients.length === 0 || recipients.length > 100) {
-        res.status(400).json({ error: 'Provide between 1 and 100 recipients per campaign dispatch.' });
-        return;
+      const idemKey =
+        typeof requestId === 'string' && requestId.trim()
+          ? `single:${caller.uid}:${tenantId}:${requestId.trim()}`
+          : '';
+      if (idemKey) {
+        const cached = getIdempotentSmsResponse(idemKey);
+        if (cached) {
+          res.status(cached.httpStatus).json({ ...cached.body, duplicatePrevented: true });
+          return;
+        }
       }
 
       const tenant = await fetchFirestoreDocAsUser(`tenants/${tenantId}`, caller.token);
       if (!isTenantSubscriptionActive(tenant, caller.email)) {
         res.status(402).json({
+          success: false,
+          sent: false,
+          status: 'rejected',
+          errorCode: 'SUBSCRIPTION_EXPIRED',
+          error: 'Shop subscription is expired or suspended. Renew your plan to send SMS.',
+        });
+        return;
+      }
+
+      const creds = await resolveShopSmsCredentials(tenantId, caller.token);
+      if (!creds.config.sendingEnabled) {
+        res.status(400).json({
+          success: false,
+          sent: false,
+          status: 'rejected',
+          errorCode: 'SMS_DISABLED',
+          error: 'SMS sending is disabled in My SMS API Settings. Enable sending first.',
+        });
+        return;
+      }
+
+      const sendRes = await callNextSmsSendSingle(creds.token, creds.senderId, normalized, cleanMessage, idemKey || undefined);
+
+      // Record every SMS attempt (submitted, delivered, failed, or rejected) in tenant communications log
+      const commId = `comm_sms_${Date.now()}_${crypto.randomBytes(2).toString('hex')}`;
+      const allowedCategories = new Set([
+        'patient_follow_up', 'dosage_day_10', 'dosage_day_20', 'dosage_day_30',
+        'registered_non_purchaser', 'thank_you', 'payment_received', 'debt_reminder',
+        'outstanding_balance', 'proforma_invoice', 'invoice', 'sales_receipt',
+        'order_confirmation', 'order_status_update', 'subscription_expiry',
+        'subscription_confirmed', 'general', 'promotional', 'follow_up', 'check_in', 'broadcast',
+      ]);
+      const safeCat = typeof category === 'string' && allowedCategories.has(category) ? category : 'general';
+      const safeCustomerId = typeof customerId === 'string' && VALID_ID_REGEX.test(customerId) ? customerId : '';
+      const safeRecipientName =
+        typeof recipientName === 'string' && recipientName.trim() ? recipientName.trim().slice(0, 120) : normalized;
+
+      await commitFirestoreDocAsUser(
+        `tenants/${tenantId}/communications/${commId}`,
+        {
+          tenantId,
+          customerId: safeCustomerId,
+          customerName: safeRecipientName,
+          customerPhone: normalized,
+          channel: 'sms',
+          category: safeCat,
+          message: cleanMessage,
+          status: sendRes.ok ? sendRes.deliveryStatus : sendRes.deliveryStatus,
+          senderId: creds.senderId.slice(0, 40),
+          providerMessageId: (sendRes.messageId || '').slice(0, 160),
+          providerResponse: (
+            typeof sendRes.raw === 'string' ? sendRes.raw : JSON.stringify(sendRes.raw ?? '')
+          ).slice(0, 580),
+          sentByUid: caller.uid,
+          approvedByName: caller.email.slice(0, 120),
+          deliveryError: sendRes.ok ? '' : String(sendRes.error || 'SMS failed').slice(0, 290),
+        },
+        ['createdAt'],
+        caller.token
+      ).catch(() => {});
+
+      if (!sendRes.ok) {
+        const failBody = {
+          success: false,
+          sent: false,
+          status: sendRes.deliveryStatus,
+          to: normalized,
+          senderId: creds.senderId,
+          messageId: sendRes.messageId || null,
+          endpointUsed: sendRes.endpointUsed,
+          authMode: sendRes.authMode,
+          providerResponse: sendRes.raw ?? null,
+          errorCode: sendRes.errorCode || 'PROVIDER_REJECTED',
+          error: sendRes.error || 'NextSMS rejected the SMS.',
+        };
+        if (idemKey) setIdempotentSmsResponse(idemKey, 502, failBody);
+        res.status(502).json(failBody);
+        return;
+      }
+
+      const okBody = {
+        success: true,
+        sent: true,
+        status: sendRes.deliveryStatus,
+        message:
+          sendRes.deliveryStatus === 'delivered'
+            ? `SMS delivered to ${normalized}`
+            : `SMS submitted to NextSMS for ${normalized}`,
+        to: normalized,
+        senderId: creds.senderId,
+        messageId: sendRes.messageId || null,
+        endpointUsed: sendRes.endpointUsed,
+        authMode: sendRes.authMode,
+        providerResponse: sendRes.raw ?? null,
+      };
+      if (idemKey) setIdempotentSmsResponse(idemKey, 200, okBody);
+      res.json(okBody);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Unexpected error';
+      if (msg === 'UNAUTHENTICATED') {
+        res.status(401).json({ success: false, sent: false, errorCode: 'UNAUTHENTICATED', error: 'Authentication required.' });
+        return;
+      }
+      if (msg === 'FORBIDDEN') {
+        res.status(403).json({
+          success: false,
+          sent: false,
+          errorCode: 'FORBIDDEN',
+          error: 'Not authorized to dispatch SMS for this shop.',
+        });
+        return;
+      }
+      res.status(400).json({ success: false, sent: false, errorCode: 'SMS_SEND_ERROR', error: msg });
+    }
+  };
+
+  app.post('/api/sms/send-single', handleSendSingleTenantSms);
+  app.post('/api/sms/send-tenant', handleSendSingleTenantSms);
+
+  app.post('/api/sms/send-campaign', async (req: Request, res: Response) => {
+    try {
+      const caller = await verifyFirebaseBearer(req);
+      if (!caller.emailVerified) {
+        res.status(403).json({ success: false, errorCode: 'EMAIL_NOT_VERIFIED', error: 'Verified account required.' });
+        return;
+      }
+
+      const { tenantId, recipients, requestId } = req.body as {
+        tenantId?: unknown;
+        recipients?: unknown;
+        requestId?: unknown;
+      };
+      if (typeof tenantId !== 'string' || !VALID_ID_REGEX.test(tenantId)) {
+        res.status(400).json({ success: false, errorCode: 'INVALID_TENANT', error: 'Invalid tenant identifier.' });
+        return;
+      }
+      if (!Array.isArray(recipients) || recipients.length === 0 || recipients.length > 100) {
+        res.status(400).json({
+          success: false,
+          errorCode: 'INVALID_RECIPIENTS',
+          error: 'Provide between 1 and 100 recipients per campaign dispatch.',
+        });
+        return;
+      }
+
+      const idemKey =
+        typeof requestId === 'string' && requestId.trim()
+          ? `campaign:${caller.uid}:${tenantId}:${requestId.trim()}`
+          : '';
+      if (idemKey) {
+        const cached = getIdempotentSmsResponse(idemKey);
+        if (cached) {
+          res.status(cached.httpStatus).json({ ...cached.body, duplicatePrevented: true });
+          return;
+        }
+      }
+
+      const tenant = await fetchFirestoreDocAsUser(`tenants/${tenantId}`, caller.token);
+      if (!isTenantSubscriptionActive(tenant, caller.email)) {
+        res.status(402).json({
+          success: false,
+          errorCode: 'SUBSCRIPTION_EXPIRED',
           error: 'Shop subscription is expired or suspended. Renew your plan to dispatch SMS campaigns.',
         });
         return;
@@ -718,26 +1307,37 @@ async function startServer() {
 
       const creds = await resolveShopSmsCredentials(tenantId, caller.token);
       if (!creds.config.sendingEnabled) {
-        res.status(400).json({ error: 'SMS sending is disabled in My SMS API Settings. Enable sending first.' });
+        res.status(400).json({
+          success: false,
+          errorCode: 'SMS_DISABLED',
+          error: 'SMS sending is disabled in My SMS API Settings. Enable sending first.',
+        });
         return;
       }
 
-      let deliveredCount = 0;
+      let submittedCount = 0;
       let failedCount = 0;
       const errors: string[] = [];
+      const messageIds: string[] = [];
+      let lastEndpoint = '';
 
-      for (const raw of recipients) {
-        const rec = raw as { phone?: unknown; text?: unknown };
+      for (let i = 0; i < recipients.length; i += 1) {
+        const rec = recipients[i] as { phone?: unknown; text?: unknown };
         const norm = typeof rec.phone === 'string' ? normalizeTzPhone(rec.phone) : null;
         const text = typeof rec.text === 'string' ? rec.text.trim().slice(0, 1200) : '';
         if (!norm || !text) {
           failedCount += 1;
-          errors.push(`Invalid phone or empty text (${String(rec.phone || '')})`);
+          if (errors.length < 5) {
+            errors.push(`Invalid phone or empty text (${String(rec.phone || '')})`);
+          }
           continue;
         }
-        const resSingle = await callNextSmsSendSingle(creds.token, creds.senderId, norm, text);
+        const ref = idemKey ? `${idemKey}_${i}` : undefined;
+        const resSingle = await callNextSmsSendSingle(creds.token, creds.senderId, norm, text, ref);
+        lastEndpoint = resSingle.endpointUsed;
         if (resSingle.ok) {
-          deliveredCount += 1;
+          submittedCount += 1;
+          if (resSingle.messageId) messageIds.push(resSingle.messageId);
         } else {
           failedCount += 1;
           if (errors.length < 5) {
@@ -747,29 +1347,41 @@ async function startServer() {
       }
 
       const status =
-        deliveredCount > 0 && failedCount === 0
-          ? 'sent'
-          : deliveredCount > 0 && failedCount > 0
+        submittedCount > 0 && failedCount === 0
+          ? 'submitted'
+          : submittedCount > 0 && failedCount > 0
             ? 'partial'
             : 'failed';
 
-      res.json({
+      const responseBody = {
+        success: submittedCount > 0,
         status,
-        deliveredCount,
+        submittedCount,
+        deliveredCount: submittedCount,
         failedCount,
+        messageIds: messageIds.slice(0, 50),
+        endpointUsed: lastEndpoint,
+        senderId: creds.senderId,
         errorSummary: errors.join('; ').slice(0, 380),
-      });
+        error: submittedCount === 0 ? errors.join('; ').slice(0, 380) || 'All messages failed.' : null,
+      };
+      if (idemKey) setIdempotentSmsResponse(idemKey, 200, responseBody);
+      res.json(responseBody);
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Unexpected error';
       if (msg === 'UNAUTHENTICATED') {
-        res.status(401).json({ error: 'Authentication required.' });
+        res.status(401).json({ success: false, errorCode: 'UNAUTHENTICATED', error: 'Authentication required.' });
         return;
       }
       if (msg === 'FORBIDDEN') {
-        res.status(403).json({ error: 'Not authorized to dispatch SMS for this shop. Shop owner credentials are required.' });
+        res.status(403).json({
+          success: false,
+          errorCode: 'FORBIDDEN',
+          error: 'Not authorized to dispatch SMS for this shop. Shop owner credentials are required.',
+        });
         return;
       }
-      res.status(400).json({ error: msg });
+      res.status(400).json({ success: false, errorCode: 'SMS_CAMPAIGN_ERROR', error: msg });
     }
   });
 
@@ -895,21 +1507,180 @@ async function startServer() {
       );
 
       if (!result.ok) {
-        res.status(502).json({ connected: false, error: result.error, checkedAt });
+        res.status(502).json({
+          success: false,
+          connected: false,
+          status: 'failed',
+          errorCode: result.errorCode || 'PROVIDER_CONNECTION_FAILED',
+          error: result.error,
+          endpointUsed: result.endpointUsed,
+          authMode: result.authMode,
+          providerResponse: result.raw ?? null,
+          checkedAt,
+        });
         return;
       }
-      res.json({ connected: true, balance: result.balanceText, checkedAt });
+      res.json({
+        success: true,
+        connected: true,
+        status: 'connected',
+        message: `NextSMS connected (${result.balanceText})`,
+        balance: result.balanceText,
+        endpointUsed: result.endpointUsed,
+        authMode: result.authMode,
+        providerResponse: result.raw ?? null,
+        checkedAt,
+      });
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Unexpected error';
       if (msg === 'UNAUTHENTICATED') {
-        res.status(401).json({ error: 'Authentication required.' });
+        res.status(401).json({ success: false, connected: false, errorCode: 'UNAUTHENTICATED', error: 'Authentication required.' });
         return;
       }
       if (msg === 'FORBIDDEN') {
-        res.status(403).json({ error: 'Platform Administrator access required.' });
+        res.status(403).json({ success: false, connected: false, errorCode: 'FORBIDDEN', error: 'Platform Administrator access required.' });
         return;
       }
-      res.status(500).json({ connected: false, error: msg });
+      res.status(500).json({ success: false, connected: false, errorCode: 'ADMIN_SMS_TEST_ERROR', error: msg });
+    }
+  });
+
+  app.post('/api/admin/sms/send-test', async (req: Request, res: Response) => {
+    try {
+      const caller = await verifyFirebaseBearer(req);
+      if (!caller.emailVerified) {
+        res.status(403).json({ success: false, sent: false, errorCode: 'EMAIL_NOT_VERIFIED', error: 'Verified account required.' });
+        return;
+      }
+      // Accept BOTH `toPhone` and `to` so all callers work seamlessly
+      const { toPhone, to, message, senderId, requestId } = req.body as {
+        toPhone?: unknown;
+        to?: unknown;
+        message?: unknown;
+        senderId?: unknown;
+        requestId?: unknown;
+      };
+      const rawRecipient = typeof toPhone === 'string' ? toPhone : typeof to === 'string' ? to : '';
+      if (!rawRecipient.trim()) {
+        res.status(400).json({ success: false, sent: false, errorCode: 'MISSING_PHONE', error: 'Recipient phone number is required.' });
+        return;
+      }
+      const normalized = normalizeTzPhone(rawRecipient);
+      if (!normalized) {
+        res.status(400).json({
+          success: false,
+          sent: false,
+          errorCode: 'INVALID_PHONE',
+          error: 'Invalid phone number (use Tanzanian format e.g. 0712345678, +255712345678, or 255712345678).',
+        });
+        return;
+      }
+
+      const idemKey =
+        typeof requestId === 'string' && requestId.trim()
+          ? `admtest:${caller.uid}:${requestId.trim()}`
+          : '';
+      if (idemKey) {
+        const cached = getIdempotentSmsResponse(idemKey);
+        if (cached) {
+          res.status(cached.httpStatus).json({ ...cached.body, duplicatePrevented: true });
+          return;
+        }
+      }
+
+      const secretDoc = await fetchFirestoreDocAsUser('platformSecrets/nextsms', caller.token);
+      if (!secretDoc) {
+        res.status(400).json({
+          success: false,
+          sent: false,
+          errorCode: 'NO_PLATFORM_TOKEN',
+          error: 'No platform NextSMS API token configured yet.',
+        });
+        return;
+      }
+      const existing = (await fetchFirestoreDocAsUser('platformSettings/default', caller.token)) || {};
+      const resolvedSender =
+        (typeof senderId === 'string' && senderId.trim()) ||
+        String(existing.platformSmsSenderId || '').trim();
+      if (!resolvedSender) {
+        res.status(400).json({
+          success: false,
+          sent: false,
+          errorCode: 'NO_SENDER_ID',
+          error: 'Default Platform Sender ID must be configured first.',
+        });
+        return;
+      }
+      const token = decryptSecret(secretDoc);
+      const text =
+        typeof message === 'string' && message.trim()
+          ? message.trim().slice(0, 500)
+          : 'Test SMS from FertiCare ERP Platform Gateway via NextSMS.';
+      const sendRes = await callNextSmsSendSingle(token, resolvedSender, normalized, text, idemKey || undefined);
+      if (!sendRes.ok) {
+        const failBody = {
+          success: false,
+          sent: false,
+          status: sendRes.deliveryStatus,
+          to: normalized,
+          senderId: resolvedSender,
+          messageId: sendRes.messageId || null,
+          endpointUsed: sendRes.endpointUsed,
+          authMode: sendRes.authMode,
+          providerResponse: sendRes.raw ?? null,
+          errorCode: sendRes.errorCode || 'PROVIDER_REJECTED',
+          error: sendRes.error || 'NextSMS rejected the platform test SMS.',
+        };
+        if (idemKey) setIdempotentSmsResponse(idemKey, 502, failBody);
+        res.status(502).json(failBody);
+        return;
+      }
+      const okBody = {
+        success: true,
+        sent: true,
+        status: sendRes.deliveryStatus,
+        message:
+          sendRes.deliveryStatus === 'delivered'
+            ? `Platform test SMS delivered to ${normalized}`
+            : `Platform test SMS submitted to NextSMS for ${normalized}`,
+        to: normalized,
+        senderId: resolvedSender,
+        messageId: sendRes.messageId || null,
+        endpointUsed: sendRes.endpointUsed,
+        authMode: sendRes.authMode,
+        providerResponse: sendRes.raw ?? null,
+      };
+      if (idemKey) setIdempotentSmsResponse(idemKey, 200, okBody);
+      res.json(okBody);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Unexpected error';
+      if (msg === 'UNAUTHENTICATED') {
+        res.status(401).json({ success: false, sent: false, errorCode: 'UNAUTHENTICATED', error: 'Authentication required.' });
+        return;
+      }
+      if (msg === 'FORBIDDEN') {
+        res.status(403).json({ success: false, sent: false, errorCode: 'FORBIDDEN', error: 'Platform Administrator access required.' });
+        return;
+      }
+      res.status(500).json({ success: false, sent: false, errorCode: 'ADMIN_SMS_SEND_ERROR', error: msg });
+    }
+  });
+
+  app.get('/api/sms/diagnostics', async (req: Request, res: Response) => {
+    try {
+      await verifyFirebaseBearer(req);
+      res.json({
+        provider: 'NextSMS Tanzania',
+        endpoints: {
+          v2Balance: NEXTSMS_V2_BALANCE_URL,
+          v2SendSingle: NEXTSMS_V2_SINGLE_URL,
+          v1BalanceFallback: NEXTSMS_V1_BALANCE_URL,
+          v1SendSingleFallback: NEXTSMS_V1_SINGLE_URL,
+        },
+        authModesSupported: ['Bearer <v2_api_token>', 'Basic <base64_user_pass>', 'username:password (auto-encoded v1)'],
+      });
+    } catch {
+      res.status(401).json({ error: 'Authentication required.' });
     }
   });
 
@@ -1234,9 +2005,24 @@ ${JSON.stringify(businessSnapshot)}`;
         };
       });
 
+      const allowedActionPairs: Array<{ code: string; label: string }> = [
+        { code: 'call_customer', label: 'Call Customer' },
+        { code: 'send_sms', label: 'Send SMS' },
+        { code: 'send_whatsapp', label: 'Send WhatsApp Message' },
+        { code: 'schedule_follow_up', label: 'Schedule Follow-Up' },
+        { code: 'send_payment_reminder', label: 'Send Payment Reminder' },
+        { code: 'send_product_info', label: 'Send Product Information' },
+        { code: 'invite_to_shop', label: 'Invite Customer to Visit Shop' },
+        { code: 'escalate_to_owner', label: 'Escalate to Shop Owner' },
+        { code: 'mark_completed', label: 'Mark as Completed' },
+        { code: 'no_further_action', label: 'No Further Action' },
+      ];
+      const allowedActionLabels = allowedActionPairs.map((p) => p.label);
+
       const prompt = `Today is ${todayIso}. Shop: "${String(tenant.name)}".
 Analyze these real pharmacy/shop customer records and return STRICT JSON (no markdown fences) with shape:
-{"summary":"1-2 sentence overview","suggestions":[{"customerId":"...","customerName":"...","customerPhone":"...","dueDate":"YYYY-MM-DD","reason":"short reason based strictly on their records","recommendedAction":"concrete next step for staff"}]}
+{"summary":"1-2 sentence overview","suggestions":[{"customerId":"...","customerName":"...","customerPhone":"...","dueDate":"YYYY-MM-DD","reason":"short reason based strictly on their records","recommendedAction":"ONE OF THE EXACT PREDEFINED OPTIONS BELOW"}]}
+CRITICAL: recommendedAction MUST be EXACTLY one of these 10 strings: ${JSON.stringify(allowedActionLabels)}.
 Pick up to 6 highest-priority customers who need follow-up (e.g. refill check-in, fertility/medication care check-in, overdue balance follow-up, or potential customer conversion). Only reference real customerIds from the input.
 
 CUSTOMERS JSON:
@@ -1255,9 +2041,32 @@ ${JSON.stringify(compactCustomers)}`;
           summary?: string;
           suggestions?: Array<Record<string, unknown>>;
         };
+        const sanitizedSuggestions = (Array.isArray(parsed.suggestions) ? parsed.suggestions.slice(0, 8) : []).map((s) => {
+          const rawAct = String(s.recommendedAction || '').trim().toLowerCase();
+          const matched =
+            allowedActionPairs.find((p) => p.label.toLowerCase() === rawAct || p.code === rawAct) ||
+            (rawAct.includes('payment') || rawAct.includes('debt')
+              ? allowedActionPairs[4]
+              : rawAct.includes('whatsapp')
+                ? allowedActionPairs[2]
+                : rawAct.includes('sms')
+                  ? allowedActionPairs[1]
+                  : rawAct.includes('product')
+                    ? allowedActionPairs[5]
+                    : rawAct.includes('visit') || rawAct.includes('invite')
+                      ? allowedActionPairs[6]
+                      : rawAct.includes('escalate')
+                        ? allowedActionPairs[7]
+                        : allowedActionPairs[0]);
+          return {
+            ...s,
+            recommendedAction: matched.label,
+            recommendedActionCode: matched.code,
+          };
+        });
         res.json({
           summary: String(parsed.summary || 'Msaidizi analyzed your customer care records.'),
-          suggestions: Array.isArray(parsed.suggestions) ? parsed.suggestions.slice(0, 8) : [],
+          suggestions: sanitizedSuggestions,
         });
       } catch {
         res.json({
@@ -1572,6 +2381,706 @@ ${JSON.stringify(compactCustomers)}`;
       console.error('Public contact route error:', err);
       res.status(500).json({ error: 'Unexpected server error while submitting contact message.' });
     }
+  });
+
+  // =========================================================
+  // 7. CENTRAL ENCRYPTED BACKUP & DATA RECOVERY CENTER (SUPER ADMIN)
+  // =========================================================
+
+  const SUPER_ADMIN_EMAIL = 'mzakiruramadhan95@gmail.com';
+  const BACKUP_ROOT = path.resolve(
+    process.env.BACKUP_STORAGE_DIR?.trim() || path.resolve(__dirname, '.backups')
+  );
+  const BACKUP_MANIFEST_PATH = path.join(BACKUP_ROOT, 'manifest.json');
+  const BACKUP_CONFIG_PATH = path.join(BACKUP_ROOT, 'config.json');
+
+  const TENANT_BACKUP_MODULES = [
+    'products',
+    'productCosts',
+    'publicProducts',
+    'customers',
+    'sales',
+    'saleFinancials',
+    'expenses',
+    'expenseCategories',
+    'debts',
+    'debtPayments',
+    'suppliers',
+    'supplierTransactions',
+    'savingsActivities',
+    'savingsTransactions',
+    'followUps',
+    'dosageFollowUps',
+    'noPurchaseFollowUps',
+    'billingDocuments',
+    'messageTemplates',
+    'communications',
+    'smsCampaigns',
+    'smsConfig',
+    'orders',
+    'employees',
+    'settings',
+    'auditLogs',
+    'importBatches',
+    'stockMovements',
+    'financeEntries',
+  ] as const;
+
+  interface BackupManifestItem {
+    id: string;
+    scope: 'full_platform' | 'single_shop';
+    tenantId: string;
+    tenantName: string;
+    createdAt: string;
+    createdByEmail: string;
+    fileName: string;
+    sizeBytes: number;
+    checksumSha256: string;
+    encrypted: boolean;
+    cipher: string;
+    tenantCount: number;
+    totalRecords: number;
+    moduleCounts: Record<string, number>;
+    status: 'verified' | 'corrupted';
+  }
+
+  interface BackupScheduleConfig {
+    intervalMinutes: number;
+    retentionCount: number;
+    autoScheduleEnabled: boolean;
+    lastScheduledAttemptAt: string;
+    lastScheduledNote: string;
+  }
+
+  function ensureBackupDir(): void {
+    if (!fs.existsSync(BACKUP_ROOT)) {
+      fs.mkdirSync(BACKUP_ROOT, { recursive: true, mode: 0o700 });
+    }
+  }
+
+  function safeResolveBackupFile(fileName: string): string {
+    const clean = path.basename(fileName);
+    if (!/^[a-zA-Z0-9._-]{4,140}\.fcbak$/.test(clean)) {
+      throw new Error('INVALID_BACKUP_FILENAME');
+    }
+    const resolved = path.resolve(BACKUP_ROOT, clean);
+    if (!resolved.startsWith(BACKUP_ROOT + path.sep)) {
+      throw new Error('PATH_TRAVERSAL_BLOCKED');
+    }
+    return resolved;
+  }
+
+  function getBackupKey(): Buffer {
+    const raw =
+      process.env.BACKUP_ENCRYPTION_KEY ||
+      process.env.SMS_ENCRYPTION_KEY ||
+      process.env.GEMINI_API_KEY ||
+      FALLBACK_EPHEMERAL_SECRET;
+    return crypto.createHash('sha256').update(`ferticare_backup_v1:${raw}`).digest();
+  }
+
+  function readBackupManifest(): BackupManifestItem[] {
+    ensureBackupDir();
+    if (!fs.existsSync(BACKUP_MANIFEST_PATH)) return [];
+    try {
+      const parsed = JSON.parse(fs.readFileSync(BACKUP_MANIFEST_PATH, 'utf-8'));
+      return Array.isArray(parsed) ? (parsed as BackupManifestItem[]) : [];
+    } catch {
+      return [];
+    }
+  }
+
+  function writeBackupManifest(items: BackupManifestItem[]): void {
+    ensureBackupDir();
+    fs.writeFileSync(BACKUP_MANIFEST_PATH, JSON.stringify(items, null, 2), { mode: 0o600 });
+  }
+
+  function readBackupConfig(): BackupScheduleConfig {
+    ensureBackupDir();
+    const defaults: BackupScheduleConfig = {
+      intervalMinutes: 5,
+      retentionCount: 30,
+      autoScheduleEnabled: true,
+      lastScheduledAttemptAt: '',
+      lastScheduledNote:
+        'Firestore Starter Tier uses authenticated Super Admin bearer tokens; automated 5-minute background snapshots run when a Super Admin session triggers scheduled polling or via manual on-demand backup. Download .fcbak archives regularly for off-server retention.',
+    };
+    if (!fs.existsSync(BACKUP_CONFIG_PATH)) return defaults;
+    try {
+      return { ...defaults, ...JSON.parse(fs.readFileSync(BACKUP_CONFIG_PATH, 'utf-8')) };
+    } catch {
+      return defaults;
+    }
+  }
+
+  function writeBackupConfig(cfg: BackupScheduleConfig): void {
+    ensureBackupDir();
+    fs.writeFileSync(BACKUP_CONFIG_PATH, JSON.stringify(cfg, null, 2), { mode: 0o600 });
+  }
+
+  async function requireSuperAdmin(req: Request): Promise<VerifiedCaller> {
+    const caller = await verifyFirebaseBearer(req);
+    if (!caller.emailVerified) throw new Error('FORBIDDEN');
+    if (caller.email.toLowerCase() === SUPER_ADMIN_EMAIL) return caller;
+    const adminDoc = await fetchFirestoreDocAsUser(`admins/${caller.uid}`, caller.token);
+    if (!adminDoc) throw new Error('FORBIDDEN');
+    return caller;
+  }
+
+  async function fetchAllFirestoreCollectionAsUser(
+    collectionPath: string,
+    idToken: string
+  ): Promise<Record<string, unknown>[]> {
+    const all: Record<string, unknown>[] = [];
+    let pageToken = '';
+    for (let page = 0; page < 40; page++) {
+      const qs = new URLSearchParams({ pageSize: '300' });
+      if (pageToken) qs.set('pageToken', pageToken);
+      const url = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(PROJECT_ID)}/databases/${encodeURIComponent(DATABASE_ID)}/documents/${collectionPath}?${qs.toString()}`;
+      const resp = await fetch(url, {
+        headers: { Authorization: `Bearer ${idToken}` },
+      });
+      if (resp.status === 404) break;
+      if (resp.status === 403 || resp.status === 401) throw new Error('FORBIDDEN');
+      if (!resp.ok) break;
+      const json = (await resp.json()) as {
+        documents?: Array<{ name?: string; fields?: Record<string, Record<string, unknown>> }>;
+        nextPageToken?: string;
+      };
+      for (const docItem of json.documents ?? []) {
+        all.push(parseFirestoreDoc(docItem));
+      }
+      if (!json.nextPageToken) break;
+      pageToken = json.nextPageToken;
+    }
+    return all;
+  }
+
+  function encryptBackupArchive(payloadObj: unknown): {
+    archiveBuffer: Buffer;
+    checksumSha256: string;
+  } {
+    const plaintext = Buffer.from(JSON.stringify(payloadObj), 'utf-8');
+    const checksumSha256 = crypto.createHash('sha256').update(plaintext).digest('hex');
+    const iv = crypto.randomBytes(12);
+    const cipher = crypto.createCipheriv('aes-256-gcm', getBackupKey(), iv);
+    const encrypted = Buffer.concat([cipher.update(plaintext), cipher.final()]);
+    const authTag = cipher.getAuthTag();
+    const envelope = {
+      format: 'ferticare_backup_v1',
+      cipher: 'aes-256-gcm',
+      checksumSha256,
+      iv: iv.toString('base64'),
+      tag: authTag.toString('base64'),
+      ciphertext: encrypted.toString('base64'),
+    };
+    return {
+      archiveBuffer: Buffer.from(JSON.stringify(envelope), 'utf-8'),
+      checksumSha256,
+    };
+  }
+
+  function decryptAndVerifyBackupArchive(filePath: string): {
+    verified: boolean;
+    checksumSha256: string;
+    payload: Record<string, unknown>;
+  } {
+    const raw = fs.readFileSync(filePath, 'utf-8');
+    const envelope = JSON.parse(raw) as {
+      format?: string;
+      checksumSha256?: string;
+      iv?: string;
+      tag?: string;
+      ciphertext?: string;
+    };
+    if (
+      envelope.format !== 'ferticare_backup_v1' ||
+      !envelope.iv ||
+      !envelope.tag ||
+      !envelope.ciphertext ||
+      !envelope.checksumSha256
+    ) {
+      throw new Error('CORRUPTED_ARCHIVE_ENVELOPE');
+    }
+    const decipher = crypto.createDecipheriv(
+      'aes-256-gcm',
+      getBackupKey(),
+      Buffer.from(envelope.iv, 'base64')
+    );
+    decipher.setAuthTag(Buffer.from(envelope.tag, 'base64'));
+    const decrypted = Buffer.concat([
+      decipher.update(Buffer.from(envelope.ciphertext, 'base64')),
+      decipher.final(),
+    ]);
+    const actualHash = crypto.createHash('sha256').update(decrypted).digest('hex');
+    const verified = actualHash === envelope.checksumSha256;
+    if (!verified) {
+      throw new Error('CHECKSUM_MISMATCH');
+    }
+    const payload = JSON.parse(decrypted.toString('utf-8')) as Record<string, unknown>;
+    return { verified, checksumSha256: actualHash, payload };
+  }
+
+  function extractComparableTimeMs(record: Record<string, unknown> | null): number {
+    if (!record) return 0;
+    const raw = record.updatedAt ?? record.createdAt;
+    if (typeof raw === 'string') {
+      const ms = Date.parse(raw);
+      return Number.isNaN(ms) ? 0 : ms;
+    }
+    return 0;
+  }
+
+  app.get('/api/admin/backups/status', async (req: Request, res: Response) => {
+    try {
+      await requireSuperAdmin(req);
+      const manifest = readBackupManifest();
+      const config = readBackupConfig();
+      res.json({
+        ok: true,
+        storageDir: BACKUP_ROOT,
+        encryption: 'AES-256-GCM + SHA-256',
+        usingCustomEncryptionKey: Boolean(process.env.BACKUP_ENCRYPTION_KEY),
+        config,
+        backupCount: manifest.length,
+        latestBackup: manifest[0] || null,
+        ephemeralDiskWarning: !process.env.BACKUP_STORAGE_DIR,
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Error';
+      if (msg === 'UNAUTHENTICATED') {
+        res.status(401).json({ error: 'Authentication required.' });
+        return;
+      }
+      if (msg === 'FORBIDDEN') {
+        res.status(403).json({ error: 'Super Admin access required.' });
+        return;
+      }
+      res.status(500).json({ error: msg });
+    }
+  });
+
+  app.get('/api/admin/backups/list', async (req: Request, res: Response) => {
+    try {
+      await requireSuperAdmin(req);
+      const manifest = readBackupManifest().filter((m) => {
+        try {
+          return fs.existsSync(safeResolveBackupFile(m.fileName));
+        } catch {
+          return false;
+        }
+      });
+      res.json({ ok: true, backups: manifest });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Error';
+      if (msg === 'UNAUTHENTICATED') {
+        res.status(401).json({ error: 'Authentication required.' });
+        return;
+      }
+      if (msg === 'FORBIDDEN') {
+        res.status(403).json({ error: 'Super Admin access required.' });
+        return;
+      }
+      res.status(500).json({ error: msg });
+    }
+  });
+
+  app.put('/api/admin/backups/config', async (req: Request, res: Response) => {
+    try {
+      await requireSuperAdmin(req);
+      const { intervalMinutes, retentionCount, autoScheduleEnabled } = req.body as {
+        intervalMinutes?: unknown;
+        retentionCount?: unknown;
+        autoScheduleEnabled?: unknown;
+      };
+      const current = readBackupConfig();
+      const updated: BackupScheduleConfig = {
+        ...current,
+        intervalMinutes: Math.max(5, Math.min(1440, Math.round(Number(intervalMinutes) || current.intervalMinutes))),
+        retentionCount: Math.max(5, Math.min(200, Math.round(Number(retentionCount) || current.retentionCount))),
+        autoScheduleEnabled:
+          typeof autoScheduleEnabled === 'boolean' ? autoScheduleEnabled : current.autoScheduleEnabled,
+      };
+      writeBackupConfig(updated);
+      res.json({ ok: true, config: updated });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Error';
+      if (msg === 'UNAUTHENTICATED') {
+        res.status(401).json({ error: 'Authentication required.' });
+        return;
+      }
+      if (msg === 'FORBIDDEN') {
+        res.status(403).json({ error: 'Super Admin access required.' });
+        return;
+      }
+      res.status(500).json({ error: msg });
+    }
+  });
+
+  app.post('/api/admin/backups/run', async (req: Request, res: Response) => {
+    try {
+      const caller = await requireSuperAdmin(req);
+      const { tenantId } = (req.body || {}) as { tenantId?: unknown };
+      const targetTenantId =
+        typeof tenantId === 'string' && tenantId.trim() && VALID_ID_REGEX.test(tenantId.trim())
+          ? tenantId.trim()
+          : '';
+
+      ensureBackupDir();
+      const createdAt = new Date().toISOString();
+      const backupId = `bak_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`;
+      const fileName = `${backupId}.fcbak`;
+      const targetPath = safeResolveBackupFile(fileName);
+
+      const tenantsToBackup: Record<string, unknown>[] = [];
+      if (targetTenantId) {
+        const docItem = await fetchFirestoreDocAsUser(`tenants/${targetTenantId}`, caller.token);
+        if (!docItem) {
+          res.status(404).json({ error: 'Target shop not found.' });
+          return;
+        }
+        tenantsToBackup.push(docItem);
+      } else {
+        const allTenants = await fetchAllFirestoreCollectionAsUser('tenants', caller.token);
+        tenantsToBackup.push(...allTenants);
+      }
+
+      const tenantData: Record<
+        string,
+        { tenant: Record<string, unknown>; collections: Record<string, Record<string, unknown>[]> }
+      > = {};
+      const moduleCounts: Record<string, number> = {};
+      let totalRecords = 0;
+
+      for (const t of tenantsToBackup) {
+        const tid = String(t.id || '');
+        if (!tid || !VALID_ID_REGEX.test(tid)) continue;
+        const collections: Record<string, Record<string, unknown>[]> = {};
+        for (const mod of TENANT_BACKUP_MODULES) {
+          const rows = await fetchAllFirestoreCollectionAsUser(`tenants/${tid}/${mod}`, caller.token).catch(
+            () => []
+          );
+          collections[mod] = rows;
+          moduleCounts[mod] = (moduleCounts[mod] || 0) + rows.length;
+          totalRecords += rows.length;
+        }
+        tenantData[tid] = { tenant: t, collections };
+      }
+
+      const platformCollections: Record<string, Record<string, unknown>[]> = {};
+      if (!targetTenantId) {
+        for (const pCol of [
+          'subscriptionPlans',
+          'subscriptionPayments',
+          'platformSettings',
+          'loginAds',
+          'supportTickets',
+          'platformNotifications',
+          'supportAccessLogs',
+        ]) {
+          const rows = await fetchAllFirestoreCollectionAsUser(pCol, caller.token).catch(() => []);
+          platformCollections[pCol] = rows;
+          totalRecords += rows.length;
+        }
+      }
+
+      const backupPayload = {
+        backupId,
+        createdAt,
+        createdByUid: caller.uid,
+        createdByEmail: caller.email,
+        scope: targetTenantId ? 'single_shop' : 'full_platform',
+        tenantId: targetTenantId,
+        tenants: tenantData,
+        platform: platformCollections,
+      };
+
+      const { archiveBuffer, checksumSha256 } = encryptBackupArchive(backupPayload);
+      fs.writeFileSync(targetPath, archiveBuffer, { mode: 0o600 });
+
+      const entry: BackupManifestItem = {
+        id: backupId,
+        scope: targetTenantId ? 'single_shop' : 'full_platform',
+        tenantId: targetTenantId,
+        tenantName: targetTenantId
+          ? String(tenantsToBackup[0]?.name || targetTenantId)
+          : `All Shops (${tenantsToBackup.length})`,
+        createdAt,
+        createdByEmail: caller.email,
+        fileName,
+        sizeBytes: archiveBuffer.length,
+        checksumSha256,
+        encrypted: true,
+        cipher: 'AES-256-GCM',
+        tenantCount: Object.keys(tenantData).length,
+        totalRecords,
+        moduleCounts,
+        status: 'verified',
+      };
+
+      const cfg = readBackupConfig();
+      const manifest = [entry, ...readBackupManifest()];
+      // Enforce retention policy by removing oldest archives beyond retentionCount
+      const kept = manifest.slice(0, cfg.retentionCount);
+      const pruned = manifest.slice(cfg.retentionCount);
+      for (const old of pruned) {
+        try {
+          const oldPath = safeResolveBackupFile(old.fileName);
+          if (fs.existsSync(oldPath)) fs.unlinkSync(oldPath);
+        } catch {
+          // Ignore cleanup failure
+        }
+      }
+      writeBackupManifest(kept);
+      writeBackupConfig({ ...cfg, lastScheduledAttemptAt: createdAt });
+
+      res.status(201).json({ ok: true, backup: entry });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Backup failed';
+      if (msg === 'UNAUTHENTICATED') {
+        res.status(401).json({ error: 'Authentication required.' });
+        return;
+      }
+      if (msg === 'FORBIDDEN') {
+        res.status(403).json({ error: 'Super Admin access required.' });
+        return;
+      }
+      res.status(500).json({ error: msg });
+    }
+  });
+
+  app.get('/api/admin/backups/:backupId/download', async (req: Request, res: Response) => {
+    try {
+      await requireSuperAdmin(req);
+      const manifest = readBackupManifest();
+      const found = manifest.find((m) => m.id === req.params.backupId);
+      if (!found) {
+        res.status(404).json({ error: 'Backup not found.' });
+        return;
+      }
+      const filePath = safeResolveBackupFile(found.fileName);
+      if (!fs.existsSync(filePath)) {
+        res.status(404).json({ error: 'Backup archive file missing from disk.' });
+        return;
+      }
+      res.setHeader('Content-Type', 'application/octet-stream');
+      res.setHeader('Content-Disposition', `attachment; filename="${found.fileName}"`);
+      res.sendFile(filePath);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Download error';
+      if (msg === 'UNAUTHENTICATED') {
+        res.status(401).json({ error: 'Authentication required.' });
+        return;
+      }
+      if (msg === 'FORBIDDEN') {
+        res.status(403).json({ error: 'Super Admin access required.' });
+        return;
+      }
+      res.status(500).json({ error: msg });
+    }
+  });
+
+  app.post('/api/admin/backups/:backupId/verify', async (req: Request, res: Response) => {
+    try {
+      await requireSuperAdmin(req);
+      const manifest = readBackupManifest();
+      const found = manifest.find((m) => m.id === req.params.backupId);
+      if (!found) {
+        res.status(404).json({ error: 'Backup not found.' });
+        return;
+      }
+      const filePath = safeResolveBackupFile(found.fileName);
+      const result = decryptAndVerifyBackupArchive(filePath);
+      res.json({
+        ok: true,
+        verified: result.verified && result.checksumSha256 === found.checksumSha256,
+        checksumSha256: result.checksumSha256,
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Verification failed';
+      if (msg === 'UNAUTHENTICATED') {
+        res.status(401).json({ error: 'Authentication required.' });
+        return;
+      }
+      if (msg === 'FORBIDDEN') {
+        res.status(403).json({ error: 'Super Admin access required.' });
+        return;
+      }
+      res.status(400).json({ ok: false, verified: false, error: msg });
+    }
+  });
+
+  app.post('/api/admin/backups/:backupId/preview', async (req: Request, res: Response) => {
+    try {
+      await requireSuperAdmin(req);
+      const manifest = readBackupManifest();
+      const found = manifest.find((m) => m.id === req.params.backupId);
+      if (!found) {
+        res.status(404).json({ error: 'Backup not found.' });
+        return;
+      }
+      const filePath = safeResolveBackupFile(found.fileName);
+      const { verified, payload } = decryptAndVerifyBackupArchive(filePath);
+      const tenantsObj = (payload.tenants || {}) as Record<
+        string,
+        { tenant: Record<string, unknown>; collections: Record<string, Record<string, unknown>[]> }
+      >;
+      const tenantSummaries = Object.entries(tenantsObj).map(([tid, entry]) => ({
+        tenantId: tid,
+        tenantName: String(entry.tenant?.name || tid),
+        modules: Object.fromEntries(
+          Object.entries(entry.collections || {}).map(([mod, rows]) => [mod, rows.length])
+        ),
+      }));
+      res.json({
+        ok: true,
+        verified,
+        backupId: found.id,
+        createdAt: found.createdAt,
+        tenants: tenantSummaries,
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Preview failed';
+      if (msg === 'UNAUTHENTICATED') {
+        res.status(401).json({ error: 'Authentication required.' });
+        return;
+      }
+      if (msg === 'FORBIDDEN') {
+        res.status(403).json({ error: 'Super Admin access required.' });
+        return;
+      }
+      res.status(500).json({ error: msg });
+    }
+  });
+
+  app.post('/api/admin/backups/:backupId/restore', async (req: Request, res: Response) => {
+    try {
+      const caller = await requireSuperAdmin(req);
+      const { tenantId, modules, preserveNewer = true } = (req.body || {}) as {
+        tenantId?: unknown;
+        modules?: unknown;
+        preserveNewer?: unknown;
+      };
+      const manifest = readBackupManifest();
+      const found = manifest.find((m) => m.id === req.params.backupId);
+      if (!found) {
+        res.status(404).json({ error: 'Backup not found.' });
+        return;
+      }
+      const filePath = safeResolveBackupFile(found.fileName);
+      const { payload } = decryptAndVerifyBackupArchive(filePath);
+      const tenantsObj = (payload.tenants || {}) as Record<
+        string,
+        { tenant: Record<string, unknown>; collections: Record<string, Record<string, unknown>[]> }
+      >;
+
+      const targetTenantIds =
+        typeof tenantId === 'string' && tenantId.trim()
+          ? [tenantId.trim()]
+          : Object.keys(tenantsObj);
+      const allowedModules =
+        Array.isArray(modules) && modules.length > 0
+          ? modules.filter((m): m is string => typeof m === 'string')
+          : [...TENANT_BACKUP_MODULES];
+      const keepNewer = preserveNewer !== false;
+
+      let restoredDocs = 0;
+      let skippedNewerDocs = 0;
+      let failedDocs = 0;
+
+      for (const tid of targetTenantIds) {
+        const tBackup = tenantsObj[tid];
+        if (!tBackup) continue;
+
+        for (const mod of allowedModules) {
+          const rows = tBackup.collections?.[mod];
+          if (!Array.isArray(rows) || rows.length === 0) continue;
+          for (const row of rows) {
+            const docId = String(row.id || '');
+            if (!docId || !VALID_ID_REGEX.test(docId)) continue;
+            const docPath = `tenants/${tid}/${mod}/${docId}`;
+            try {
+              if (keepNewer) {
+                const live = await fetchFirestoreDocAsUser(docPath, caller.token);
+                if (live && extractComparableTimeMs(live) > extractComparableTimeMs(row)) {
+                  skippedNewerDocs += 1;
+                  continue;
+                }
+              }
+              const fieldsToWrite = { ...row };
+              delete fieldsToWrite.id;
+              await commitFirestoreDocAsUser(docPath, fieldsToWrite, ['updatedAt'], caller.token);
+              restoredDocs += 1;
+            } catch {
+              failedDocs += 1;
+            }
+          }
+        }
+
+        // Write restore audit log entry inside target tenant
+        const auditId = `aud_rst_${Date.now()}_${crypto.randomBytes(2).toString('hex')}`;
+        await commitFirestoreDocAsUser(
+          `tenants/${tid}/auditLogs/${auditId}`,
+          {
+            tenantId: tid,
+            actorUid: caller.uid,
+            actorEmail: caller.email,
+            actorName: caller.email,
+            action: 'BACKUP_RESTORE',
+            entityType: 'backup',
+            entityId: found.id,
+            summary: `Super Admin restored backup ${found.id} (${allowedModules.length} module(s), ${restoredDocs} restored, ${skippedNewerDocs} newer preserved)`,
+          },
+          ['createdAt'],
+          caller.token
+        ).catch(() => {});
+      }
+
+      res.json({
+        ok: true,
+        backupId: found.id,
+        restoredDocs,
+        skippedNewerDocs,
+        failedDocs,
+        preserveNewer: keepNewer,
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Restore failed';
+      if (msg === 'UNAUTHENTICATED') {
+        res.status(401).json({ error: 'Authentication required.' });
+        return;
+      }
+      if (msg === 'FORBIDDEN') {
+        res.status(403).json({ error: 'Super Admin access required.' });
+        return;
+      }
+      res.status(500).json({ error: msg });
+    }
+  });
+
+  // API 404 JSON catch-all: NEVER allow unmatched /api/* routes to fall through to Vite/index.html!
+  app.all('/api/*', (req: Request, res: Response) => {
+    res.status(404).json({
+      success: false,
+      status: 'failed',
+      errorCode: 'API_ROUTE_NOT_FOUND',
+      error: `API endpoint not found: ${req.method} ${req.originalUrl}`,
+    });
+  });
+
+  // Global JSON error handler for /api/* routes (prevents Express HTML stack traces from breaking JSON clients)
+  app.use((err: unknown, req: Request, res: Response, next: NextFunction) => {
+    if (req.path.startsWith('/api/')) {
+      const msg = err instanceof Error ? err.message : 'Internal server error';
+      res.status(500).json({
+        success: false,
+        status: 'failed',
+        errorCode: 'INTERNAL_SERVER_ERROR',
+        error: msg,
+      });
+      return;
+    }
+    next(err);
   });
 
   // Vite dev middleware or static production build

@@ -1,11 +1,14 @@
 import React, { useMemo, useState } from 'react';
 import {
   AlertTriangle,
+  Building2,
+  Calendar,
   Check,
   CheckCircle2,
   Copy,
   Edit3,
   Plus,
+  RefreshCw,
   Shield,
   Trash2,
   UserCheck,
@@ -19,6 +22,8 @@ import { ErpEmptyState, ErpPageHero, ErpStatCard } from '../components/ErpUi';
 import {
   createStaffInvite,
   deleteEmployee,
+  isStaffInviteExpired,
+  replaceStaffInvite,
   revokeStaffInvite,
   updateEmployeePermissions,
 } from '../lib/firestoreService';
@@ -45,134 +50,39 @@ interface EmployeesViewProps {
   onRefresh: () => Promise<void>;
 }
 
+import { ROLE_PERMISSION_PRESETS } from '../lib/industryModules';
+
 const PERMISSION_META: Array<{ key: keyof StaffPermissions; label: string; desc: string }> = [
-  { key: 'canViewDashboard', label: 'Dashboard', desc: 'View shop overview (buying costs & profit remain Admin-only)' },
+  { key: 'canViewDashboard', label: 'Dashboard', desc: 'View shop/facility overview (buying costs & profit remain Owner-only)' },
   { key: 'canManageSales', label: 'Sales & POS', desc: 'Create sales, record payments, issue customer receipts' },
   { key: 'canManageOrders', label: 'Orders', desc: 'Process customer storefront orders & prescription workflow' },
   { key: 'canManageMarketplace', label: 'Marketplace', desc: 'View and toggle public product visibility' },
-  { key: 'canManageInventory', label: 'Products & Stock', desc: 'Add/edit products and record stock movements' },
+  { key: 'canManageInventory', label: 'Products & Stock', desc: 'Add/edit products, batches, expiry & stock movements' },
   { key: 'canManageExpenses', label: 'Expenses', desc: 'Record and edit daily operating expenses' },
   { key: 'canManageCustomers', label: 'Customers', desc: 'Register and update customer profiles' },
   { key: 'canManageSms', label: 'SMS Center', desc: 'Send customer reminders & SMS campaigns' },
-  { key: 'canManageFollowUps', label: 'Follow-ups', desc: 'Manage customer care follow-up board' },
+  { key: 'canManageFollowUps', label: 'Follow-ups', desc: 'Manage dosage & customer care follow-up board' },
   { key: 'canManageDebts', label: 'Debts', desc: 'Track customer balances and record repayments' },
   { key: 'canManageSavings', label: 'Savings & Investment', desc: 'Record Akiba contributions & withdrawals' },
-  { key: 'canManageSuppliers', label: 'Suppliers & Payables', desc: 'Manage supplier directory, purchase invoices, and supplier payments' },
-  { key: 'canViewReports', label: 'Reports', desc: 'View sales & expense reports (no cost/profit for non-admins)' },
+  { key: 'canManageSuppliers', label: 'Suppliers & Payables', desc: 'Manage supplier directory, POs & payables' },
+  { key: 'canViewReports', label: 'Reports', desc: 'View sales & expense reports (no buying cost/profit for non-owners)' },
   { key: 'canManageTeam', label: 'Team View', desc: 'View team records (inviting/removing remains Owner-only)' },
-  { key: 'canViewAuditTrail', label: 'Audit Trail', desc: 'Inspect immutable financial audit logs' },
-  { key: 'canManageSettings', label: 'Shop Settings', desc: 'View shop configuration' },
+  { key: 'canViewAuditTrail', label: 'Audit Trail', desc: 'Inspect immutable financial & clinical audit logs' },
+  { key: 'canManageSettings', label: 'Facility Settings', desc: 'View facility configuration' },
+  // Healthcare & Clinical Department Permissions
+  { key: 'canManagePatients', label: 'Patients & Queue', desc: 'Register patients, issue patient cards, manage appointments & queue' },
+  { key: 'canManageTriage', label: 'Nursing Triage & Vitals', desc: 'Record vitals, BMI, allergies & critical clinical flags' },
+  { key: 'canManageConsultations', label: 'Doctor Consultations & EMR', desc: 'Write & finalize clinical notes, diagnoses, referrals & amendments' },
+  { key: 'canManagePrescriptions', label: 'Prescriptions & Dispensing', desc: 'Issue/verify prescriptions & dispense batch-verified medicines' },
+  { key: 'canManageLab', label: 'Laboratory', desc: 'Manage lab catalogue, sample receipt, results entry & verification' },
+  { key: 'canManageDental', label: 'Dental Clinic & Odontogram', desc: 'Record 32-tooth FDI dental charts, dental procedures & plans' },
+  { key: 'canManageRadiology', label: 'Radiology & Imaging', desc: 'Manage X-ray/Ultrasound requests, attachments & verified reports' },
+  { key: 'canManageInpatient', label: 'Hospital Wards & Inpatient', desc: 'Manage admissions, wards/beds, nursing MAR & discharge workflow' },
+  { key: 'canManageInsurance', label: 'Insurance & NHIF Claims', desc: 'Configure insurers, bill split calculator & claim reconciliation' },
+  { key: 'canManageMedicalCatalogue', label: 'Medical Service Catalogue', desc: 'Manage medical service tariffs & departmental pricing' },
 ];
 
-const ROLE_PRESETS: Record<StaffRole, StaffPermissions> = {
-  manager: {
-    canViewDashboard: true,
-    canManageSales: true,
-    canManageOrders: true,
-    canManageMarketplace: true,
-    canManageInventory: true,
-    canManageExpenses: true,
-    canManageCustomers: true,
-    canManageSms: true,
-    canManageFollowUps: true,
-    canManageDebts: true,
-    canManageSavings: true,
-    canManageSuppliers: true,
-    canViewReports: true,
-    canManageTeam: true,
-    canViewAuditTrail: true,
-    canManageSettings: false,
-  },
-  pharmacist: {
-    canViewDashboard: true,
-    canManageSales: true,
-    canManageOrders: true,
-    canManageMarketplace: true,
-    canManageInventory: true,
-    canManageExpenses: false,
-    canManageCustomers: true,
-    canManageSms: true,
-    canManageFollowUps: true,
-    canManageDebts: false,
-    canManageSavings: false,
-    canManageSuppliers: false,
-    canViewReports: false,
-    canManageTeam: false,
-    canViewAuditTrail: false,
-    canManageSettings: false,
-  },
-  cashier: {
-    canViewDashboard: true,
-    canManageSales: true,
-    canManageOrders: true,
-    canManageMarketplace: false,
-    canManageInventory: false,
-    canManageExpenses: false,
-    canManageCustomers: true,
-    canManageSms: false,
-    canManageFollowUps: false,
-    canManageDebts: true,
-    canManageSavings: false,
-    canManageSuppliers: false,
-    canViewReports: false,
-    canManageTeam: false,
-    canViewAuditTrail: false,
-    canManageSettings: false,
-  },
-  inventory_clerk: {
-    canViewDashboard: true,
-    canManageSales: false,
-    canManageOrders: true,
-    canManageMarketplace: true,
-    canManageInventory: true,
-    canManageExpenses: false,
-    canManageCustomers: false,
-    canManageSms: false,
-    canManageFollowUps: false,
-    canManageDebts: false,
-    canManageSavings: false,
-    canManageSuppliers: true,
-    canViewReports: false,
-    canManageTeam: false,
-    canViewAuditTrail: false,
-    canManageSettings: false,
-  },
-  accountant: {
-    canViewDashboard: true,
-    canManageSales: false,
-    canManageOrders: false,
-    canManageMarketplace: false,
-    canManageInventory: false,
-    canManageExpenses: true,
-    canManageCustomers: false,
-    canManageSms: false,
-    canManageFollowUps: false,
-    canManageDebts: true,
-    canManageSavings: true,
-    canManageSuppliers: true,
-    canViewReports: true,
-    canManageTeam: false,
-    canViewAuditTrail: true,
-    canManageSettings: false,
-  },
-  custom: {
-    canViewDashboard: true,
-    canManageSales: false,
-    canManageOrders: false,
-    canManageMarketplace: false,
-    canManageInventory: false,
-    canManageExpenses: false,
-    canManageCustomers: false,
-    canManageSms: false,
-    canManageFollowUps: false,
-    canManageDebts: false,
-    canManageSavings: false,
-    canViewReports: false,
-    canManageTeam: false,
-    canViewAuditTrail: false,
-    canManageSettings: false,
-  },
-};
+const ROLE_PRESETS: Record<StaffRole, StaffPermissions> = ROLE_PERMISSION_PRESETS;
 
 export function EmployeesView({
   tenant,
@@ -186,19 +96,33 @@ export function EmployeesView({
 }: EmployeesViewProps) {
   const [activeTab, setActiveTab] = useState<'accounts' | 'records'>('accounts');
 
+  const defaultExpiryDate = () => {
+    const d = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000);
+    return d.toISOString().slice(0, 10);
+  };
+
+  const branchOptions = useMemo(() => {
+    const list = ['Main Shop', ...(Array.isArray(tenant.branches) ? tenant.branches.filter(Boolean) : [])];
+    return Array.from(new Set(list));
+  }, [tenant.branches]);
+
   // Invite Modal
   const [showInviteModal, setShowInviteModal] = useState(false);
   const [invFullName, setInvFullName] = useState('');
   const [invEmail, setInvEmail] = useState('');
   const [invRole, setInvRole] = useState<StaffRole>('pharmacist');
+  const [invBranchName, setInvBranchName] = useState('Main Shop');
+  const [invExpiresAtDate, setInvExpiresAtDate] = useState(defaultExpiryDate);
   const [invPerms, setInvPerms] = useState<StaffPermissions>({ ...ROLE_PRESETS.pharmacist });
   const [createdInviteCode, setCreatedInviteCode] = useState<string | null>(null);
   const [copiedId, setCopiedId] = useState<string | null>(null);
+  const [inviteStatusFilter, setInviteStatusFilter] = useState<'all' | 'pending' | 'claimed' | 'expired' | 'revoked'>('all');
 
   // Edit Employee Modal
   const [editingEmp, setEditingEmp] = useState<Employee | null>(null);
   const [editFullName, setEditFullName] = useState('');
   const [editRole, setEditRole] = useState<StaffRole>('pharmacist');
+  const [editBranchName, setEditBranchName] = useState('Main Shop');
   const [editActive, setEditActive] = useState(true);
   const [editPerms, setEditPerms] = useState<StaffPermissions>({ ...ROLE_PRESETS.pharmacist });
   const [confirmRemoveId, setConfirmRemoveId] = useState<string | null>(null);
@@ -208,10 +132,59 @@ export function EmployeesView({
 
   const maxStaff = tenant.maxStaffAccounts || 5;
   const activeStaffCount = employees.filter((e) => e.isActive).length;
-  const pendingInvites = useMemo(
-    () => invites.filter((i) => i.tenantId === tenant.id && i.status === 'pending'),
+
+  const tenantInvites = useMemo(
+    () =>
+      invites
+        .filter((i) => i.tenantId === tenant.id)
+        .map((inv) => {
+          const expired = inv.status === 'pending' && isStaffInviteExpired(inv);
+          const effectiveStatus: 'pending' | 'claimed' | 'revoked' | 'expired' = expired
+            ? 'expired'
+            : inv.status;
+          return { ...inv, effectiveStatus };
+        }),
     [invites, tenant.id]
   );
+
+  const pendingInvites = useMemo(
+    () => tenantInvites.filter((i) => i.effectiveStatus === 'pending'),
+    [tenantInvites]
+  );
+
+  const filteredInvites = useMemo(() => {
+    if (inviteStatusFilter === 'all') return tenantInvites;
+    return tenantInvites.filter((i) => i.effectiveStatus === inviteStatusFilter);
+  }, [tenantInvites, inviteStatusFilter]);
+
+  const extractAllPermissions = (emp: Employee): StaffPermissions => ({
+    canViewDashboard: emp.canViewDashboard ?? true,
+    canManageSales: Boolean(emp.canManageSales),
+    canManageOrders: emp.canManageOrders ?? Boolean(emp.canManageSales),
+    canManageMarketplace: Boolean(emp.canManageMarketplace),
+    canManageInventory: Boolean(emp.canManageInventory),
+    canManageExpenses: Boolean(emp.canManageExpenses),
+    canManageCustomers: Boolean(emp.canManageCustomers),
+    canManageSms: Boolean(emp.canManageSms),
+    canManageFollowUps: Boolean(emp.canManageFollowUps),
+    canManageDebts: Boolean(emp.canManageDebts),
+    canManageSavings: Boolean(emp.canManageSavings),
+    canManageSuppliers: Boolean(emp.canManageSuppliers),
+    canViewReports: Boolean(emp.canViewReports),
+    canManageTeam: Boolean(emp.canManageTeam),
+    canViewAuditTrail: Boolean(emp.canViewAuditTrail),
+    canManageSettings: Boolean(emp.canManageSettings),
+    canManagePatients: Boolean(emp.canManagePatients),
+    canManageTriage: Boolean(emp.canManageTriage),
+    canManageConsultations: Boolean(emp.canManageConsultations),
+    canManageLab: Boolean(emp.canManageLab),
+    canManageDental: Boolean(emp.canManageDental),
+    canManageRadiology: Boolean(emp.canManageRadiology),
+    canManagePrescriptions: Boolean(emp.canManagePrescriptions),
+    canManageInpatient: Boolean(emp.canManageInpatient),
+    canManageInsurance: Boolean(emp.canManageInsurance),
+    canManageMedicalCatalogue: Boolean(emp.canManageMedicalCatalogue),
+  });
 
   // Per-staff performance metrics for Team Records tab
   const staffPerformance = useMemo(() => {
@@ -250,7 +223,10 @@ export function EmployeesView({
       });
       return;
     }
-    if (!invFullName.trim() || !invEmail.trim()) return;
+    if (!invFullName.trim()) {
+      setBanner({ type: 'error', text: 'Please enter the staff member name.' });
+      return;
+    }
 
     setSaving(true);
     setBanner(null);
@@ -259,6 +235,8 @@ export function EmployeesView({
         fullName: invFullName.trim(),
         email: invEmail.trim(),
         role: invRole,
+        branchName: invBranchName || 'Main Shop',
+        expiresAtDate: invExpiresAtDate,
         permissions: invPerms,
       });
       setCreatedInviteCode(code);
@@ -266,7 +244,7 @@ export function EmployeesView({
       setInvEmail('');
       setBanner({
         type: 'success',
-        text: `Invite code ${code} created! Share it with the staff member to sign in and claim access.`,
+        text: `Invite code ${code} created! Share it with the staff member to register or sign in and join ${tenant.name}.`,
       });
       await onRefresh();
     } catch (err) {
@@ -276,28 +254,32 @@ export function EmployeesView({
     }
   };
 
+  const handleReplaceInvite = async (inv: StaffInvite) => {
+    if (!canWrite) return;
+    setSaving(true);
+    setBanner(null);
+    try {
+      const newCode = await replaceStaffInvite(tenant, inv, defaultExpiryDate());
+      setCreatedInviteCode(newCode);
+      setBanner({
+        type: 'success',
+        text: `Replacement invite code ${newCode} generated for ${inv.fullName}. Previous code ${inv.id} has been invalidated.`,
+      });
+      await onRefresh();
+    } catch (err) {
+      setBanner({ type: 'error', text: err instanceof Error ? err.message : 'Failed to replace invite.' });
+    } finally {
+      setSaving(false);
+    }
+  };
+
   const openEditEmployee = (emp: Employee) => {
     setEditingEmp(emp);
     setEditFullName(emp.fullName);
     setEditRole(emp.role);
+    setEditBranchName(emp.branchName || 'Main Shop');
     setEditActive(emp.isActive);
-    setEditPerms({
-      canViewDashboard: emp.canViewDashboard ?? true,
-      canManageSales: Boolean(emp.canManageSales),
-      canManageOrders: emp.canManageOrders ?? Boolean(emp.canManageSales),
-      canManageMarketplace: Boolean(emp.canManageMarketplace),
-      canManageInventory: Boolean(emp.canManageInventory),
-      canManageExpenses: Boolean(emp.canManageExpenses),
-      canManageCustomers: Boolean(emp.canManageCustomers),
-      canManageSms: Boolean(emp.canManageSms),
-      canManageFollowUps: Boolean(emp.canManageFollowUps),
-      canManageDebts: Boolean(emp.canManageDebts),
-      canManageSavings: Boolean(emp.canManageSavings),
-      canViewReports: Boolean(emp.canViewReports),
-      canManageTeam: Boolean(emp.canManageTeam),
-      canViewAuditTrail: Boolean(emp.canViewAuditTrail),
-      canManageSettings: Boolean(emp.canManageSettings),
-    });
+    setEditPerms(extractAllPermissions(emp));
   };
 
   const handleSaveEmployee = async (e: React.FormEvent) => {
@@ -309,6 +291,7 @@ export function EmployeesView({
       await updateEmployeePermissions(tenant.id, editingEmp.id, {
         fullName: editFullName.trim() || editingEmp.fullName,
         role: editRole,
+        branchName: editBranchName || 'Main Shop',
         isActive: editActive,
         ...editPerms,
       });
@@ -329,26 +312,15 @@ export function EmployeesView({
       await updateEmployeePermissions(tenant.id, emp.id, {
         fullName: emp.fullName,
         role: emp.role,
+        branchName: emp.branchName || 'Main Shop',
         isActive: !emp.isActive,
-        canViewDashboard: emp.canViewDashboard ?? true,
-        canManageSales: emp.canManageSales,
-        canManageOrders: emp.canManageOrders ?? emp.canManageSales,
-        canManageMarketplace: emp.canManageMarketplace ?? false,
-        canManageInventory: emp.canManageInventory,
-        canManageExpenses: emp.canManageExpenses,
-        canManageCustomers: emp.canManageCustomers,
-        canManageSms: emp.canManageSms ?? false,
-        canManageFollowUps: emp.canManageFollowUps ?? false,
-        canManageDebts: emp.canManageDebts,
-        canManageSavings: emp.canManageSavings ?? false,
-        canViewReports: emp.canViewReports,
-        canManageTeam: emp.canManageTeam ?? false,
-        canViewAuditTrail: emp.canViewAuditTrail ?? false,
-        canManageSettings: emp.canManageSettings ?? false,
+        ...extractAllPermissions(emp),
       });
       setBanner({
         type: 'success',
-        text: emp.isActive ? `Suspended ${emp.fullName}.` : `Reactivated ${emp.fullName}.`,
+        text: emp.isActive
+          ? `Suspended ${emp.fullName}. Their shop access is disabled immediately while all historical transactions remain intact.`
+          : `Reactivated ${emp.fullName}.`,
       });
       await onRefresh();
     } catch (err) {
@@ -364,7 +336,10 @@ export function EmployeesView({
     try {
       await deleteEmployee(tenant.id, emp.id, emp.fullName);
       setConfirmRemoveId(null);
-      setBanner({ type: 'success', text: `Removed staff access for ${emp.fullName}.` });
+      setBanner({
+        type: 'success',
+        text: `Revoked staff access for ${emp.fullName}. All historical sales and audit logs created by them remain preserved.`,
+      });
       await onRefresh();
     } catch (err) {
       setBanner({ type: 'error', text: err instanceof Error ? err.message : 'Failed to remove staff.' });
@@ -605,53 +580,136 @@ export function EmployeesView({
             </div>
           </div>
 
-          {/* Pending Staff Invitations */}
-          <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-5 shadow-xs">
-            <h3 className="text-sm font-bold text-slate-900 dark:text-white mb-3">
-              Pending Staff Invitations ({pendingInvites.length})
-            </h3>
-            {pendingInvites.length === 0 ? (
-              <p className="text-xs text-slate-500">No pending invitations.</p>
+          {/* All Staff Invitations (Pending, Accepted, Expired, Revoked) */}
+          <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-5 shadow-xs space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <h3 className="text-sm font-bold text-slate-900 dark:text-white">
+                  Staff Invitations ({tenantInvites.length})
+                </h3>
+                <p className="text-[11px] text-slate-500 mt-0.5">
+                  Track pending, accepted, expired, and revoked invitation codes. Share codes so staff can register or sign in with an existing account.
+                </p>
+              </div>
+              <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+                {(['all', 'pending', 'claimed', 'expired', 'revoked'] as const).map((statusKey) => {
+                  const count =
+                    statusKey === 'all'
+                      ? tenantInvites.length
+                      : tenantInvites.filter((i) => i.effectiveStatus === statusKey).length;
+                  const label =
+                    statusKey === 'all'
+                      ? 'All'
+                      : statusKey === 'claimed'
+                        ? 'Accepted'
+                        : statusKey.charAt(0).toUpperCase() + statusKey.slice(1);
+                  return (
+                    <button
+                      key={statusKey}
+                      type="button"
+                      onClick={() => setInviteStatusFilter(statusKey)}
+                      className={`px-2.5 py-1 rounded-lg font-semibold transition-colors ${
+                        inviteStatusFilter === statusKey
+                          ? 'bg-[#132B67] text-white'
+                          : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 hover:bg-slate-200 dark:hover:bg-slate-700'
+                      }`}
+                    >
+                      {label} ({count})
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+
+            {filteredInvites.length === 0 ? (
+              <p className="text-xs text-slate-500">No invitations matching this filter.</p>
             ) : (
               <div className="space-y-2.5">
-                {pendingInvites.map((inv) => (
-                  <div
-                    key={inv.id}
-                    className="p-3.5 rounded-xl border border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-3 text-xs"
-                  >
-                    <div>
-                      <div className="font-bold text-slate-900 dark:text-white">
-                        {inv.fullName} <span className="font-normal text-slate-500">({inv.email})</span>
+                {filteredInvites.map((inv) => {
+                  const statusStyles: Record<'pending' | 'claimed' | 'expired' | 'revoked', string> = {
+                    pending: 'bg-amber-50 dark:bg-amber-950/60 text-amber-700 dark:text-amber-300 border-amber-200 dark:border-amber-800',
+                    claimed: 'bg-emerald-50 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300 border-emerald-200 dark:border-emerald-800',
+                    expired: 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 border-slate-200 dark:border-slate-700',
+                    revoked: 'bg-rose-50 dark:bg-rose-950/60 text-rose-700 dark:text-rose-300 border-rose-200 dark:border-rose-800',
+                  };
+                  const statusLabel =
+                    inv.effectiveStatus === 'claimed'
+                      ? 'Accepted'
+                      : inv.effectiveStatus.charAt(0).toUpperCase() + inv.effectiveStatus.slice(1);
+                  return (
+                    <div
+                      key={inv.id}
+                      className="p-3.5 rounded-xl border border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-3 text-xs"
+                    >
+                      <div className="space-y-1 min-w-0">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="font-bold text-slate-900 dark:text-white">{inv.fullName}</span>
+                          <span className="text-slate-500">
+                            {inv.email ? `(${inv.email})` : '(Open code — any verified staff email)'}
+                          </span>
+                          <span
+                            className={`inline-flex px-2 py-0.5 text-[10px] font-bold uppercase rounded-md border ${statusStyles[inv.effectiveStatus]}`}
+                          >
+                            {statusLabel}
+                          </span>
+                        </div>
+                        <div className="text-[11px] text-slate-500 flex flex-wrap items-center gap-x-3 gap-y-0.5">
+                          <span>Role: <strong className="text-slate-700 dark:text-slate-200">{STAFF_ROLE_LABELS[inv.role] || inv.role}</strong></span>
+                          <span>Branch: <strong className="text-slate-700 dark:text-slate-200">{inv.branchName || 'Main Shop'}</strong></span>
+                          <span>
+                            Code:{' '}
+                            <strong className="font-mono-num text-[#132B67] dark:text-sky-300">{inv.id}</strong>
+                          </span>
+                          {inv.expiresAtIso && (
+                            <span>Expires: {inv.expiresAtIso.slice(0, 10)}</span>
+                          )}
+                          {inv.effectiveStatus === 'claimed' && inv.claimedByEmail && (
+                            <span className="text-emerald-700 dark:text-emerald-300">
+                              Accepted by {inv.claimedByEmail}
+                              {inv.claimedAtIso ? ` on ${inv.claimedAtIso.slice(0, 10)}` : ''}
+                            </span>
+                          )}
+                        </div>
                       </div>
-                      <div className="text-[11px] text-slate-500 mt-0.5">
-                        Role: {STAFF_ROLE_LABELS[inv.role] || inv.role} · Invite Code:{' '}
-                        <strong className="font-mono-num text-[#132B67] dark:text-sky-300">{inv.id}</strong>
+                      <div className="flex flex-wrap items-center gap-2">
+                        {inv.effectiveStatus === 'pending' && (
+                          <button
+                            type="button"
+                            onClick={() => handleCopyCode(inv.id)}
+                            className="inline-flex items-center gap-1 px-3 py-1.5 font-semibold text-slate-700 dark:text-slate-200 bg-slate-100 dark:bg-slate-800 rounded-lg"
+                          >
+                            {copiedId === inv.id ? <Check className="w-3.5 h-3.5 text-emerald-600" /> : <Copy className="w-3.5 h-3.5" />}
+                            {copiedId === inv.id ? 'Copied' : 'Copy Code'}
+                          </button>
+                        )}
+                        {canWrite && inv.effectiveStatus !== 'claimed' && (
+                          <button
+                            type="button"
+                            disabled={saving}
+                            onClick={() => handleReplaceInvite(inv)}
+                            className="inline-flex items-center gap-1 px-3 py-1.5 font-semibold text-[#132B67] dark:text-sky-300 bg-sky-50 dark:bg-sky-950/60 rounded-lg"
+                          >
+                            <RefreshCw className="w-3.5 h-3.5" />
+                            Replacement Code
+                          </button>
+                        )}
+                        {canWrite && inv.effectiveStatus === 'pending' && (
+                          <button
+                            type="button"
+                            disabled={saving}
+                            onClick={async () => {
+                              await revokeStaffInvite(inv.id, tenant.id);
+                              await onRefresh();
+                            }}
+                            className="px-3 py-1.5 font-semibold text-rose-600 bg-rose-50 dark:bg-rose-950/50 rounded-lg"
+                          >
+                            Revoke
+                          </button>
+                        )}
                       </div>
                     </div>
-                    <div className="flex items-center gap-2">
-                      <button
-                        type="button"
-                        onClick={() => handleCopyCode(inv.id)}
-                        className="inline-flex items-center gap-1 px-3 py-1.5 font-semibold text-slate-700 dark:text-slate-200 bg-slate-100 dark:bg-slate-800 rounded-lg"
-                      >
-                        {copiedId === inv.id ? <Check className="w-3.5 h-3.5 text-emerald-600" /> : <Copy className="w-3.5 h-3.5" />}
-                        {copiedId === inv.id ? 'Copied' : 'Copy Code'}
-                      </button>
-                      {canWrite && (
-                        <button
-                          type="button"
-                          onClick={async () => {
-                            await revokeStaffInvite(inv.id, tenant.id);
-                            await onRefresh();
-                          }}
-                          className="px-3 py-1.5 font-semibold text-rose-600 bg-rose-50 dark:bg-rose-950/50 rounded-lg"
-                        >
-                          Revoke
-                        </button>
-                      )}
-                    </div>
-                  </div>
-                ))}
+                  );
+                })}
               </div>
             )}
           </div>
@@ -735,7 +793,7 @@ export function EmployeesView({
                 </div>
               )}
 
-              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3.5">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
                 <div>
                   <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
                     Full name *
@@ -751,20 +809,19 @@ export function EmployeesView({
                 </div>
                 <div>
                   <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
-                    Staff email *
+                    Staff email (optional — leave blank for code-only)
                   </label>
                   <input
                     type="email"
-                    required
                     value={invEmail}
                     onChange={(e) => setInvEmail(e.target.value)}
-                    placeholder="staff@email.com"
+                    placeholder="staff@email.com (optional)"
                     className="w-full px-3 py-2 text-sm bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl"
                   />
                 </div>
                 <div>
                   <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
-                    Role preset
+                    Role preset *
                   </label>
                   <select
                     value={invRole}
@@ -781,6 +838,43 @@ export function EmployeesView({
                       </option>
                     ))}
                   </select>
+                </div>
+                <div className="grid grid-cols-2 gap-2.5">
+                  <div>
+                    <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                      <span className="inline-flex items-center gap-1">
+                        <Building2 className="w-3 h-3" />
+                        Shop / Branch
+                      </span>
+                    </label>
+                    <select
+                      value={invBranchName}
+                      onChange={(e) => setInvBranchName(e.target.value)}
+                      className="w-full px-3 py-2 text-sm bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl"
+                    >
+                      {branchOptions.map((b) => (
+                        <option key={b} value={b}>
+                          {b}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                  <div>
+                    <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                      <span className="inline-flex items-center gap-1">
+                        <Calendar className="w-3 h-3" />
+                        Expires on *
+                      </span>
+                    </label>
+                    <input
+                      type="date"
+                      required
+                      min={new Date(Date.now() + 86400000).toISOString().slice(0, 10)}
+                      value={invExpiresAtDate}
+                      onChange={(e) => setInvExpiresAtDate(e.target.value)}
+                      className="w-full px-3 py-2 text-sm bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl"
+                    />
+                  </div>
                 </div>
               </div>
 
@@ -847,7 +941,7 @@ export function EmployeesView({
               </button>
             </div>
             <form onSubmit={handleSaveEmployee} className="p-6 space-y-4">
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3.5">
                 <div>
                   <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
                     Full name
@@ -876,6 +970,22 @@ export function EmployeesView({
                     {(Object.keys(STAFF_ROLE_LABELS) as StaffRole[]).map((r) => (
                       <option key={r} value={r}>
                         {STAFF_ROLE_LABELS[r]}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                    Shop / Branch
+                  </label>
+                  <select
+                    value={editBranchName}
+                    onChange={(e) => setEditBranchName(e.target.value)}
+                    className="w-full px-3 py-2 text-sm bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl"
+                  >
+                    {branchOptions.map((b) => (
+                      <option key={b} value={b}>
+                        {b}
                       </option>
                     ))}
                   </select>

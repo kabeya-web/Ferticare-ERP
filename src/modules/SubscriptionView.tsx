@@ -171,14 +171,21 @@ export function SubscriptionView({
         }
       />
 
-      {isExpired && (
+      {isExpired ? (
         <div className="flex items-start gap-2.5 p-4 rounded-2xl bg-amber-50 dark:bg-amber-950/50 border border-amber-200 dark:border-amber-800 text-xs text-amber-900 dark:text-amber-200">
           <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
           <span>
-            <strong>Subscription Expired:</strong> Your workspace is currently in read-only mode. Submit a renewal payment below so the Platform Administrator can reactivate full access.
+            <strong>Subscription / Trial Expired:</strong> Your workspace is currently in read-only mode. Choose one of the official FertiCare ERP packages (1 Month TZS 50,000 · 3 Months TZS 150,000 · 6 Months TZS 300,000 · 12 Months TZS 600,000) and submit your payment proof below for Super Admin verification.
           </span>
         </div>
-      )}
+      ) : tenant.subscriptionStatus === 'trial' ? (
+        <div className="flex items-start gap-2.5 p-4 rounded-2xl bg-sky-50 dark:bg-sky-950/40 border border-sky-200 dark:border-sky-800 text-xs text-sky-900 dark:text-sky-200">
+          <CheckCircle2 className="w-4 h-4 text-sky-600 shrink-0 mt-0.5" />
+          <span>
+            <strong>14-Day Free Trial Active ({daysLeft} day{daysLeft === 1 ? '' : 's'} remaining):</strong> Enjoy full access until <strong>{formatDate(tenant.subscriptionExpiresAt)}</strong>. Upgrade anytime before expiry by choosing a package and submitting payment proof for Super Admin approval.
+          </span>
+        </div>
+      ) : null}
 
       {banner && (
         <div
@@ -408,13 +415,18 @@ export function SubscriptionView({
                   )}
                 </div>
 
+                <div className="p-3 rounded-xl bg-amber-50/80 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-800 text-[11px] text-amber-900 dark:text-amber-200 leading-relaxed">
+                  <strong>Verification Required:</strong> Submitting payment proof creates a{' '}
+                  <span className="font-mono-num font-bold uppercase">pending</span> request only. Your selected package will activate immediately after Platform Super Admin verification & approval, and you will be notified inside the system.
+                </div>
+
                 <button
                   type="submit"
                   disabled={saving || uploadingProof || !chosenPlan}
                   className="w-full inline-flex items-center justify-center gap-2 px-5 py-2.5 text-xs sm:text-sm font-semibold text-white bg-[#132B67] hover:bg-[#0F2557] disabled:opacity-50 rounded-xl shadow-sm"
                 >
                   <Send className="w-4 h-4" />
-                  {saving ? 'Submitting...' : 'Submit Payment for Approval'}
+                  {saving ? 'Submitting...' : 'Submit Payment Proof (Pending Admin Approval)'}
                 </button>
               </>
             )}

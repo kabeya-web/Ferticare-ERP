@@ -30,12 +30,14 @@ import {
   addSalePayment,
   cancelSale,
   updateSaleDetails,
+  updateSaleFull,
   updateSaleStatus,
 } from '../lib/firestoreService';
 import { formatMoney, todayIsoDate } from '../lib/format';
 import { REVIEW_FLAG_LABELS, type HistoricalReviewFlag } from '../lib/historicalSalesImporter';
 import { downloadSaleReceiptPdf } from '../lib/pdfReceipt';
 import { OFFICIAL_2026_REFERENCE } from '../lib/reconciliationEngine';
+import { calculateVat, NON_TRA_RECEIPT_DISCLAIMER_EN } from '../lib/vatEngine';
 import { ErpEmptyState, ErpPageHero, ErpStatCard, ErpTablePagination } from '../components/ErpUi';
 import { HistoricalSalesImportModal } from './HistoricalSalesImportModal';
 import { RecordSaleModal } from './RecordSaleModal';
@@ -46,6 +48,7 @@ import {
   type DebtPayment,
   type Employee,
   type Expense,
+  type LineItem,
   type PaymentMethod,
   type Product,
   type ProductCost,
@@ -54,6 +57,7 @@ import {
   type SaleStatus,
   type Tenant,
   type TenantSettings,
+  type VatMode,
 } from '../types/erp';
 
 interface SalesViewProps {
@@ -155,15 +159,31 @@ export const SalesView: React.FC<SalesViewProps> = ({
   const [addPayMethod, setAddPayMethod] = useState<PaymentMethod>('cash');
   const [addPayRef, setAddPayRef] = useState('');
   const [editingSale, setEditingSale] = useState(false);
+  const [editCustomerName, setEditCustomerName] = useState('');
+  const [editCustomerPhone, setEditCustomerPhone] = useState('');
+  const [editCustomerLocation, setEditCustomerLocation] = useState('');
   const [editSaleDate, setEditSaleDate] = useState('');
   const [editSaleDiscount, setEditSaleDiscount] = useState('0');
+  const [editDirectCost, setEditDirectCost] = useState('0');
+  const [editVatMode, setEditVatMode] = useState<VatMode>('none');
+  const [editAmountPaid, setEditAmountPaid] = useState('0');
+  const [editPaymentMethod, setEditPaymentMethod] = useState<PaymentMethod>('cash');
+  const [editStatus, setEditStatus] = useState<SaleStatus>('completed');
+  const [editItems, setEditItems] = useState<LineItem[]>([]);
   const [editSaleNotes, setEditSaleNotes] = useState('');
   const [editFulfilmentType, setEditFulfilmentType] = useState<'collection' | 'delivery'>('collection');
   const [editDeliveryInfo, setEditDeliveryInfo] = useState('');
-  const [editItemsDescription, setEditItemsDescription] = useState('');
+  const [editReason, setEditReason] = useState('');
   const [cancelReason, setCancelReason] = useState('');
   const [showCancelConfirm, setShowCancelConfirm] = useState(false);
   const [printMode, setPrintMode] = useState(false);
+  const [printLayout, setPrintLayout] = useState<'a4' | 'thermal80' | 'thermal58'>('a4');
+
+  const productsMap = useMemo(() => {
+    const map: Record<string, Product> = {};
+    for (const p of products) map[p.id] = p;
+    return map;
+  }, [products]);
 
   const customersById = useMemo(() => {
     const map: Record<string, Customer> = {};
@@ -342,39 +362,89 @@ export const SalesView: React.FC<SalesViewProps> = ({
 
   const handleSaveSaleEdits = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!selectedSale || !canWrite) return;
+    if (!selectedSale || !canWrite || !isOwner) return;
+    if (editReason.trim().length < 3) {
+      setFeedback({ type: 'err', text: 'A clear edit reason (min 3 characters) is mandatory for audit compliance.' });
+      return;
+    }
+    const cleanItems = editItems.filter((i) => i.name.trim().length > 0 && i.qty > 0);
+    if (cleanItems.length === 0) {
+      setFeedback({ type: 'err', text: 'Sale must have at least 1 valid line item.' });
+      return;
+    }
     setSaving(true);
     setFeedback(null);
     try {
-      const fin = isOwner ? saleFinMap[selectedSale.id] : undefined;
-      const updated = await updateSaleDetails(
+      const fin = saleFinMap[selectedSale.id] || null;
+      const linkedDebt = debts.find((d) => d.saleId === selectedSale.id) || null;
+      const discountVal = Math.max(0, Number(editSaleDiscount) || 0);
+      const directCostVal = Math.max(0, Number(editDirectCost) || 0);
+      const paidVal = Math.max(0, Number(editAmountPaid) || 0);
+      const updated = await updateSaleFull(
         tenant.id,
         selectedSale,
         {
+          customerId: selectedSale.customerId || '',
+          customerName: editCustomerName.trim() || selectedSale.customerName,
+          customerPhone: editCustomerPhone.trim(),
+          customerLocation: editCustomerLocation.trim(),
           saleDate: editSaleDate || selectedSale.saleDate,
-          discount: Math.max(0, Number(editSaleDiscount) || 0),
-          notes: editSaleNotes.trim(),
+          items: cleanItems.map((it) => ({
+            ...it,
+            qty: Math.max(1, Math.round(Number(it.qty) || 1)),
+            unitPrice: Math.max(0, Number(it.unitPrice) || 0),
+            costPrice: Math.max(0, Number(it.costPrice) || 0),
+            total: Math.max(1, Math.round(Number(it.qty) || 1)) * Math.max(0, Number(it.unitPrice) || 0),
+          })),
+          discount: discountVal,
+          vatMode: editVatMode,
+          vatRate: editVatMode === 'none' ? 0 : 18,
+          directCost: directCostVal,
+          amountPaid: paidVal,
+          paymentMethod: editPaymentMethod,
+          status: editStatus,
           fulfilmentType: editFulfilmentType,
           deliveryInfo: editDeliveryInfo.trim(),
-          itemsDescription: editItemsDescription.trim() || undefined,
+          notes: editSaleNotes.trim(),
+          editReason: editReason.trim(),
         },
-        fin,
-        isOwner
+        {
+          productsMap,
+          saleFinancial: fin,
+          linkedDebt,
+          isOwnerOrAdmin: isOwner,
+        }
       );
+      const nextSubtotal = cleanItems.reduce((s, i) => s + i.qty * i.unitPrice, 0);
+      const nextVat = calculateVat(Math.max(0, nextSubtotal - discountVal), editVatMode, 18);
       setSelectedSale({
         ...selectedSale,
+        customerName: editCustomerName.trim() || selectedSale.customerName,
+        customerPhone: editCustomerPhone.trim(),
+        customerLocation: editCustomerLocation.trim(),
         saleDate: editSaleDate || selectedSale.saleDate,
-        discount: Math.min(selectedSale.subtotal, Math.max(0, Number(editSaleDiscount) || 0)),
+        items: cleanItems,
+        subtotal: nextSubtotal,
+        discount: discountVal,
+        vatEnabled: nextVat.vatEnabled,
+        vatMode: nextVat.vatMode,
+        vatRate: nextVat.vatRate,
+        vatAmount: nextVat.vatAmount,
+        directCost: directCostVal,
+        totalAmount: updated.totalAmount,
+        amountPaid: Math.min(updated.totalAmount, paidVal),
+        balanceDue: updated.balanceDue,
+        paymentMethod: editPaymentMethod,
+        paymentStatus: updated.paymentStatus,
+        status: editStatus,
         notes: editSaleNotes.trim(),
         fulfilmentType: editFulfilmentType,
         deliveryInfo: editDeliveryInfo.trim(),
-        itemsDescription: editItemsDescription.trim() || selectedSale.itemsDescription,
-        totalAmount: updated.totalAmount,
-        balanceDue: updated.balanceDue,
-        paymentStatus: updated.paymentStatus,
+        lastEditedReason: editReason.trim(),
       });
       setEditingSale(false);
-      setFeedback({ type: 'ok', text: `Updated sale ${selectedSale.receiptNumber}.` });
+      setEditReason('');
+      setFeedback({ type: 'ok', text: `Updated sale ${selectedSale.receiptNumber} and recorded immutable audit trail.` });
       await onRefresh();
     } catch (err) {
       setFeedback({ type: 'err', text: err instanceof Error ? err.message : 'Failed to update sale.' });
@@ -1152,7 +1222,17 @@ export const SalesView: React.FC<SalesViewProps> = ({
                   {selectedSale.sourceRecordId ? ` · Source ID: ${selectedSale.sourceRecordId}` : ''}
                 </p>
               </div>
-              <div className="flex items-center gap-2">
+              <div className="flex flex-wrap items-center gap-2">
+                <select
+                  value={printLayout}
+                  onChange={(e) => setPrintLayout(e.target.value as 'a4' | 'thermal80' | 'thermal58')}
+                  aria-label="Print layout"
+                  className="px-2.5 py-1.5 text-xs font-semibold bg-slate-100 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-lg"
+                >
+                  <option value="a4">A4 Standard</option>
+                  <option value="thermal80">Thermal 80mm</option>
+                  <option value="thermal58">Thermal 58mm</option>
+                </select>
                 <button
                   type="button"
                   onClick={() =>
@@ -1166,7 +1246,7 @@ export const SalesView: React.FC<SalesViewProps> = ({
                   className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-[#132B67] dark:text-sky-300 bg-sky-50 dark:bg-sky-950/40 border border-sky-200 dark:border-sky-800 hover:bg-sky-100 rounded-lg"
                 >
                   <FileDown className="w-3.5 h-3.5" />
-                  Download PDF
+                  PDF
                 </button>
                 <button
                   type="button"
@@ -1177,7 +1257,7 @@ export const SalesView: React.FC<SalesViewProps> = ({
                   className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-white bg-[#132B67] hover:bg-[#0F2557] rounded-lg"
                 >
                   <Printer className="w-3.5 h-3.5" />
-                  Print Receipt
+                  Print
                 </button>
                 <button type="button" onClick={() => setSelectedSale(null)} className="text-slate-400 hover:text-slate-700">
                   <X className="w-5 h-5" />
@@ -1187,7 +1267,15 @@ export const SalesView: React.FC<SalesViewProps> = ({
 
             <div className="p-5 space-y-5">
               {/* Printable Customer Receipt (STRICTLY CUSTOMER-SAFE: NEVER shows buying prices, total cost, or profit!) */}
-              <div className={`rounded-xl border border-slate-200 dark:border-slate-700 p-5 bg-white text-slate-900 ${printMode ? 'shadow-none' : ''}`}>
+              <div
+                className={`print-document mx-auto rounded-xl border border-slate-200 dark:border-slate-700 p-5 bg-white text-slate-900 ${
+                  printLayout === 'thermal58'
+                    ? 'print-thermal-58 max-w-[240px] text-[11px]'
+                    : printLayout === 'thermal80'
+                      ? 'print-thermal-80 max-w-[320px] text-xs'
+                      : 'print-a4 w-full'
+                } ${printMode ? 'shadow-none' : ''}`}
+              >
                 <div className="text-center border-b border-slate-200 pb-3">
                   <div className="text-base font-extrabold text-[#0F2557]">{tenant.name}</div>
                   {tenant.tagline && <div className="text-[11px] text-slate-500">{tenant.tagline}</div>}
@@ -1279,6 +1367,14 @@ export const SalesView: React.FC<SalesViewProps> = ({
                       <span className="font-mono-num">-{formatMoney(selectedSale.discount, cur)}</span>
                     </div>
                   )}
+                  {selectedSale.vatEnabled && (selectedSale.vatAmount || 0) > 0 && (
+                    <div className="flex justify-between">
+                      <span className="text-slate-600">
+                        VAT ({selectedSale.vatRate || 18}% {selectedSale.vatMode === 'inclusive' ? 'incl.' : 'excl.'})
+                      </span>
+                      <span className="font-mono-num">{formatMoney(selectedSale.vatAmount || 0, cur)}</span>
+                    </div>
+                  )}
                   <div className="flex justify-between text-sm font-bold text-[#0F2557] pt-1">
                     <span>Total</span>
                     <span className="font-mono-num">{formatMoney(selectedSale.totalAmount, cur)}</span>
@@ -1303,8 +1399,9 @@ export const SalesView: React.FC<SalesViewProps> = ({
                   </div>
                 )}
 
-                <div className="text-center text-[11px] text-slate-500 mt-4 pt-2 border-t border-dashed border-slate-200">
-                  {settings?.receiptFooter || 'Thank you for choosing us.'}
+                <div className="text-center text-[11px] text-slate-500 mt-4 pt-2 border-t border-dashed border-slate-200 space-y-1">
+                  <div>{settings?.receiptFooter || 'Thank you for choosing us.'}</div>
+                  <div className="text-[10px] text-slate-400">{NON_TRA_RECEIPT_DISCLAIMER_EN}</div>
                 </div>
               </div>
 
@@ -1525,13 +1622,34 @@ export const SalesView: React.FC<SalesViewProps> = ({
                       <button
                         type="button"
                         onClick={() => {
-                          setEditingSale((v) => !v);
-                          setEditSaleDate(selectedSale.saleDate);
-                          setEditSaleDiscount(String(selectedSale.discount || 0));
-                          setEditSaleNotes(selectedSale.notes || '');
-                          setEditFulfilmentType(selectedSale.fulfilmentType || 'collection');
-                          setEditDeliveryInfo(selectedSale.deliveryInfo || '');
-                          setEditItemsDescription(selectedSale.itemsDescription || '');
+                          const nextOpen = !editingSale;
+                          setEditingSale(nextOpen);
+                          if (nextOpen) {
+                            const fin = saleFinMap[selectedSale.id];
+                            setEditCustomerName(selectedSale.customerName || '');
+                            setEditCustomerPhone(selectedSale.customerPhone || selectedCustomer?.phone || '');
+                            setEditCustomerLocation(selectedSale.customerLocation || selectedCustomer?.address || '');
+                            setEditSaleDate(selectedSale.saleDate);
+                            setEditSaleDiscount(String(selectedSale.discount || 0));
+                            setEditDirectCost(String(fin?.directCost ?? selectedSale.directCost ?? 0));
+                            setEditVatMode(selectedSale.vatMode || 'none');
+                            setEditAmountPaid(String(selectedSale.amountPaid || 0));
+                            setEditPaymentMethod(selectedSale.paymentMethod || 'cash');
+                            setEditStatus(selectedSale.status);
+                            setEditSaleNotes(selectedSale.notes || '');
+                            setEditFulfilmentType(selectedSale.fulfilmentType || 'collection');
+                            setEditDeliveryInfo(selectedSale.deliveryInfo || '');
+                            setEditReason('');
+                            setEditItems(
+                              (selectedSale.items || []).map((item) => {
+                                const ic = fin?.itemCosts?.find((c) => c.productId === item.productId);
+                                return {
+                                  ...item,
+                                  costPrice: ic ? ic.unitCost : item.costPrice ?? productsMap[item.productId]?.purchasePrice ?? 0,
+                                };
+                              })
+                            );
+                          }
                           setShowCancelConfirm(false);
                         }}
                         className="inline-flex items-center gap-1 px-3 py-1.5 text-xs font-semibold text-[#162C6B] dark:text-sky-400 hover:bg-slate-100 dark:hover:bg-slate-800 rounded-lg"
@@ -1561,23 +1679,146 @@ export const SalesView: React.FC<SalesViewProps> = ({
               {editingSale && isOwner && selectedSale.status !== 'cancelled' && (
                 <form
                   onSubmit={handleSaveSaleEdits}
-                  className="no-print p-4 rounded-xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700 space-y-3"
+                  className="no-print p-4 rounded-xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700 space-y-4"
                 >
-                  <div className="text-xs font-bold text-slate-900 dark:text-white">
-                    Edit Sale Details (Audit-logged · Receipt number {selectedSale.receiptNumber} is immutable)
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="text-xs font-bold text-slate-900 dark:text-white">
+                      Authorized Full Sale Edit (Immutable Audit Log · Receipt {selectedSale.receiptNumber})
+                    </div>
                   </div>
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+
+                  {/* Customer & Date */}
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
                     <div>
                       <label className="block text-[11px] font-semibold text-slate-600 dark:text-slate-400 mb-1">
-                        Transaction Date
+                        Customer Name *
+                      </label>
+                      <input
+                        type="text"
+                        required
+                        value={editCustomerName}
+                        onChange={(e) => setEditCustomerName(e.target.value)}
+                        className="w-full px-2.5 py-1.5 text-xs bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-lg"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-[11px] font-semibold text-slate-600 dark:text-slate-400 mb-1">
+                        Phone
+                      </label>
+                      <input
+                        type="text"
+                        value={editCustomerPhone}
+                        onChange={(e) => setEditCustomerPhone(e.target.value)}
+                        className="w-full px-2.5 py-1.5 text-xs font-mono-num bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-lg"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-[11px] font-semibold text-slate-600 dark:text-slate-400 mb-1">
+                        Sale Date *
                       </label>
                       <input
                         type="date"
+                        required
                         value={editSaleDate}
                         onChange={(e) => setEditSaleDate(e.target.value)}
-                        className="w-full px-3 py-1.5 text-xs bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-lg"
+                        className="w-full px-2.5 py-1.5 text-xs font-mono-num bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-lg"
                       />
                     </div>
+                  </div>
+
+                  {/* Editable Line Items */}
+                  <div className="space-y-2">
+                    <div className="flex items-center justify-between">
+                      <span className="text-[11px] font-bold uppercase text-slate-500">Line Items (Stock auto-adjusted)</span>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setEditItems((prev) => [
+                            ...prev,
+                            {
+                              productId: `custom_${Date.now()}`,
+                              sku: 'SVC',
+                              name: '',
+                              qty: 1,
+                              unitPrice: 0,
+                              costPrice: 0,
+                              total: 0,
+                              requiresPrescription: false,
+                            },
+                          ])
+                        }
+                        className="text-[11px] font-bold text-[#132B67] dark:text-sky-400 hover:underline"
+                      >
+                        + Add Line Item
+                      </button>
+                    </div>
+                    <div className="space-y-2">
+                      {editItems.map((it, idx) => (
+                        <div key={idx} className="grid grid-cols-12 gap-1.5 items-center bg-white dark:bg-slate-900 p-2 rounded-lg border border-slate-200 dark:border-slate-700">
+                          <input
+                            type="text"
+                            value={it.name}
+                            onChange={(e) =>
+                              setEditItems((prev) => prev.map((x, i) => (i === idx ? { ...x, name: e.target.value } : x)))
+                            }
+                            placeholder="Item name"
+                            className="col-span-5 px-2 py-1 text-xs bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded"
+                          />
+                          <input
+                            type="number"
+                            min={1}
+                            value={it.qty}
+                            onChange={(e) => {
+                              const q = Math.max(1, Number(e.target.value) || 1);
+                              setEditItems((prev) =>
+                                prev.map((x, i) => (i === idx ? { ...x, qty: q, total: q * x.unitPrice } : x))
+                              );
+                            }}
+                            title="Quantity"
+                            className="col-span-2 px-2 py-1 text-xs font-mono-num bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded"
+                          />
+                          <input
+                            type="number"
+                            min={0}
+                            value={it.costPrice}
+                            onChange={(e) => {
+                              const c = Math.max(0, Number(e.target.value) || 0);
+                              setEditItems((prev) => prev.map((x, i) => (i === idx ? { ...x, costPrice: c } : x)));
+                            }}
+                            title="Buying / unit"
+                            placeholder="Buy"
+                            className="col-span-2 px-2 py-1 text-xs font-mono-num bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded"
+                          />
+                          <input
+                            type="number"
+                            min={0}
+                            value={it.unitPrice}
+                            onChange={(e) => {
+                              const p = Math.max(0, Number(e.target.value) || 0);
+                              setEditItems((prev) =>
+                                prev.map((x, i) => (i === idx ? { ...x, unitPrice: p, total: x.qty * p } : x))
+                              );
+                            }}
+                            title="Selling / unit"
+                            placeholder="Sell"
+                            className="col-span-2 px-2 py-1 text-xs font-mono-num bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded"
+                          />
+                          {editItems.length > 1 && (
+                            <button
+                              type="button"
+                              onClick={() => setEditItems((prev) => prev.filter((_, i) => i !== idx))}
+                              className="col-span-1 text-rose-500 hover:text-rose-700 flex justify-center"
+                            >
+                              <X className="w-3.5 h-3.5" />
+                            </button>
+                          )}
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+
+                  {/* Discount, VAT, Direct Cost, Payment */}
+                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
                     <div>
                       <label className="block text-[11px] font-semibold text-slate-600 dark:text-slate-400 mb-1">
                         Discount ({cur})
@@ -1585,63 +1826,111 @@ export const SalesView: React.FC<SalesViewProps> = ({
                       <input
                         type="number"
                         min={0}
-                        max={selectedSale.subtotal}
                         value={editSaleDiscount}
                         onChange={(e) => setEditSaleDiscount(e.target.value)}
-                        className="w-full px-3 py-1.5 text-xs font-mono-num bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-lg"
+                        className="w-full px-2.5 py-1.5 text-xs font-mono-num bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-lg"
                       />
                     </div>
                     <div>
                       <label className="block text-[11px] font-semibold text-slate-600 dark:text-slate-400 mb-1">
-                        Fulfilment Type
+                        18% VAT Mode
                       </label>
                       <select
-                        value={editFulfilmentType}
-                        onChange={(e) => setEditFulfilmentType(e.target.value as 'collection' | 'delivery')}
-                        className="w-full px-3 py-1.5 text-xs bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-lg"
+                        value={editVatMode}
+                        onChange={(e) => setEditVatMode(e.target.value as VatMode)}
+                        className="w-full px-2.5 py-1.5 text-xs bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-lg"
                       >
-                        <option value="collection">In-Shop Collection</option>
-                        <option value="delivery">Delivery / Dispatch</option>
+                        <option value="none">No VAT</option>
+                        <option value="exclusive">VAT +18% (Excl.)</option>
+                        <option value="inclusive">VAT 18% (Incl.)</option>
                       </select>
                     </div>
                     <div>
                       <label className="block text-[11px] font-semibold text-slate-600 dark:text-slate-400 mb-1">
-                        Delivery / Collection Info
+                        Amount Paid ({cur})
+                      </label>
+                      <input
+                        type="number"
+                        min={0}
+                        value={editAmountPaid}
+                        onChange={(e) => setEditAmountPaid(e.target.value)}
+                        className="w-full px-2.5 py-1.5 text-xs font-mono-num bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-lg"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-[11px] font-semibold text-slate-600 dark:text-slate-400 mb-1">
+                        Payment Method
+                      </label>
+                      <select
+                        value={editPaymentMethod}
+                        onChange={(e) => setEditPaymentMethod(e.target.value as PaymentMethod)}
+                        className="w-full px-2.5 py-1.5 text-xs bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-lg"
+                      >
+                        <option value="cash">Cash</option>
+                        <option value="mobile_money">Mobile Money</option>
+                        <option value="bank_transfer">Bank Transfer</option>
+                        <option value="card">Card</option>
+                        <option value="credit">Credit</option>
+                        <option value="other">Other</option>
+                      </select>
+                    </div>
+                  </div>
+
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+                    <div>
+                      <label className="block text-[11px] font-semibold text-slate-600 dark:text-slate-400 mb-1">
+                        Direct Cost ({cur})
+                      </label>
+                      <input
+                        type="number"
+                        min={0}
+                        value={editDirectCost}
+                        onChange={(e) => setEditDirectCost(e.target.value)}
+                        className="w-full px-2.5 py-1.5 text-xs font-mono-num bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-lg"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-[11px] font-semibold text-slate-600 dark:text-slate-400 mb-1">
+                        Fulfilment
+                      </label>
+                      <select
+                        value={editFulfilmentType}
+                        onChange={(e) => setEditFulfilmentType(e.target.value as 'collection' | 'delivery')}
+                        className="w-full px-2.5 py-1.5 text-xs bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-lg"
+                      >
+                        <option value="collection">Office Pickup</option>
+                        <option value="delivery">Delivery</option>
+                      </select>
+                    </div>
+                    <div>
+                      <label className="block text-[11px] font-semibold text-slate-600 dark:text-slate-400 mb-1">
+                        Notes
                       </label>
                       <input
                         type="text"
-                        value={editDeliveryInfo}
-                        onChange={(e) => setEditDeliveryInfo(e.target.value)}
-                        placeholder="Address, parcel ref, or pickup note..."
-                        className="w-full px-3 py-1.5 text-xs bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-lg"
+                        value={editSaleNotes}
+                        onChange={(e) => setEditSaleNotes(e.target.value)}
+                        className="w-full px-2.5 py-1.5 text-xs bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-lg"
                       />
                     </div>
                   </div>
-                  {isHistoricalAggregateSale && (
-                    <div>
-                      <label className="block text-[11px] font-semibold text-slate-600 dark:text-slate-400 mb-1">
-                        Items Description
-                      </label>
-                      <input
-                        type="text"
-                        value={editItemsDescription}
-                        onChange={(e) => setEditItemsDescription(e.target.value)}
-                        className="w-full px-3 py-1.5 text-xs bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-lg"
-                      />
-                    </div>
-                  )}
+
+                  {/* Mandatory Edit Reason */}
                   <div>
-                    <label className="block text-[11px] font-semibold text-slate-600 dark:text-slate-400 mb-1">
-                      Transaction Notes
+                    <label className="block text-[11px] font-bold text-rose-700 dark:text-rose-300 mb-1">
+                      Mandatory Edit Reason (Recorded in Immutable Audit Trail) *
                     </label>
                     <input
                       type="text"
-                      value={editSaleNotes}
-                      onChange={(e) => setEditSaleNotes(e.target.value)}
-                      placeholder="Optional note..."
-                      className="w-full px-3 py-1.5 text-xs bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-lg"
+                      required
+                      minLength={3}
+                      value={editReason}
+                      onChange={(e) => setEditReason(e.target.value)}
+                      placeholder="e.g. Corrected quantity from 2 to 1 per customer receipt verification"
+                      className="w-full px-3 py-2 text-xs bg-white dark:bg-slate-900 border border-rose-300 dark:border-rose-700 rounded-lg"
                     />
                   </div>
+
                   <div className="flex justify-end gap-2">
                     <button
                       type="button"
@@ -1652,10 +1941,10 @@ export const SalesView: React.FC<SalesViewProps> = ({
                     </button>
                     <button
                       type="submit"
-                      disabled={saving}
+                      disabled={saving || editReason.trim().length < 3}
                       className="px-4 py-1.5 text-xs font-semibold text-white bg-[#162C6B] hover:bg-[#0F265C] disabled:opacity-50 rounded-lg"
                     >
-                      {saving ? 'Saving...' : 'Save Changes'}
+                      {saving ? 'Saving...' : 'Save Audited Edit'}
                     </button>
                   </div>
                 </form>

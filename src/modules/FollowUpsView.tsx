@@ -1,24 +1,57 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   AlertTriangle,
+  BellRing,
   Calendar,
   CheckCircle2,
   Clock,
   ExternalLink,
   MessageSquare,
   Phone,
+  Pill,
+  Play,
   Plus,
+  Send,
+  ShieldAlert,
+  ShieldCheck,
   Sparkles,
+  Trash2,
   UserCheck,
+  UserX,
   X,
 } from 'lucide-react';
 import { ErpEmptyState, ErpPageHero, ErpStatCard } from '../components/ErpUi';
+import { FollowUpApprovalPopup, type ApprovalQueueItem } from '../components/FollowUpApprovalPopup';
+import {
+  FollowUpActionPicker,
+  FollowUpActionWorkflowModal,
+} from '../components/FollowUpActionWorkflow';
+import { useLanguage } from '../contexts/LanguageContext';
+import { safeFetchJson } from '../lib/apiClient';
 import { auth } from '../lib/firebase';
 import {
+  FOLLOW_UP_ACTION_BY_CODE,
+  getFollowUpActionLabel,
+  isValidFollowUpActionCode,
+  matchPredefinedActionCode,
+  PREDEFINED_FOLLOW_UP_ACTIONS,
+  resolveFollowUpAction,
+} from '../lib/followUpActions';
+import {
+  createDosageFollowUp,
   createFollowUp,
+  deleteDosageFollowUp,
+  listDosageFollowUps,
+  listNoPurchaseFollowUps,
   logFollowUpContact,
   updateFollowUpStatus,
+  upsertNoPurchaseFollowUp,
 } from '../lib/firestoreService';
+import {
+  computeDosageMilestones,
+  detectNonPurchasingCustomers72h,
+  getDueDosageReminders,
+} from '../lib/followUpEngine';
 import {
   formatDate,
   formatDateTime,
@@ -27,9 +60,16 @@ import {
 } from '../lib/format';
 import type {
   Customer,
+  Debt,
+  DosageFollowUp,
+  DosageMilestoneKey,
+  FollowUpActionCode,
   FollowUpItem,
   FollowUpStatus,
+  NoPurchaseFollowUp,
+  Product,
   Sale,
+  SmsConfig,
   Tenant,
 } from '../types/erp';
 
@@ -37,8 +77,14 @@ interface FollowUpsViewProps {
   tenant: Tenant;
   customers: Customer[];
   sales: Sale[];
+  debts?: Debt[];
+  products?: Product[];
+  smsConfig?: SmsConfig | null;
   followUps: FollowUpItem[];
+  dosageFollowUps?: DosageFollowUp[];
+  noPurchaseFollowUps?: NoPurchaseFollowUp[];
   canWrite: boolean;
+  isOwner?: boolean;
   readOnlyReason?: string;
   onRefresh: () => Promise<void>;
 }
@@ -50,6 +96,7 @@ interface AiSuggestion {
   dueDate: string;
   reason: string;
   recommendedAction: string;
+  recommendedActionCode?: FollowUpActionCode;
 }
 
 type StatusFilter = FollowUpStatus | 'all';
@@ -58,24 +105,89 @@ export function FollowUpsView({
   tenant,
   customers,
   sales,
+  debts = [],
+  products = [],
+  smsConfig = null,
   followUps,
+  dosageFollowUps: dosageProp,
+  noPurchaseFollowUps: noPurchaseProp,
   canWrite,
+  isOwner = false,
   readOnlyReason,
   onRefresh,
 }: FollowUpsViewProps) {
+  const { language, pick } = useLanguage();
+  const [activeSection, setActiveSection] = useState<'dosage' | 'no_purchase_72h' | 'general'>('dosage');
   const [statusFilter, setStatusFilter] = useState<StatusFilter>('all');
   const [showNewModal, setShowNewModal] = useState(false);
+  const [showNewDosageModal, setShowNewDosageModal] = useState(false);
+  const [approvalQueue, setApprovalQueue] = useState<ApprovalQueueItem[]>([]);
   const [logModalItem, setLogModalItem] = useState<FollowUpItem | null>(null);
   const [rescheduleItem, setRescheduleItem] = useState<FollowUpItem | null>(null);
   const [newDueDate, setNewDueDate] = useState(todayIsoDate());
+  const [newScheduledTime, setNewScheduledTime] = useState('');
+  const [activeWorkflow, setActiveWorkflow] = useState<{
+    item: FollowUpItem;
+    actionCode: FollowUpActionCode;
+  } | null>(null);
 
-  // New follow-up form
+  // Local fallback state if parent hasn't supplied dosage/72h arrays
+  const [localDosageList, setLocalDosageList] = useState<DosageFollowUp[]>([]);
+  const [localNoPurchaseList, setLocalNoPurchaseList] = useState<NoPurchaseFollowUp[]>([]);
+
+  useEffect(() => {
+    if (dosageProp !== undefined && noPurchaseProp !== undefined) return;
+    let active = true;
+    Promise.all([
+      dosageProp === undefined ? listDosageFollowUps(tenant.id) : Promise.resolve(dosageProp),
+      noPurchaseProp === undefined ? listNoPurchaseFollowUps(tenant.id) : Promise.resolve(noPurchaseProp),
+    ])
+      .then(([dList, npList]) => {
+        if (!active) return;
+        setLocalDosageList(dList);
+        setLocalNoPurchaseList(npList);
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, [tenant.id, dosageProp, noPurchaseProp]);
+
+  const dosageFollowUps = dosageProp !== undefined ? dosageProp : localDosageList;
+  const noPurchaseFollowUps = noPurchaseProp !== undefined ? noPurchaseProp : localNoPurchaseList;
+
+  const refreshAll = async () => {
+    if (dosageProp === undefined || noPurchaseProp === undefined) {
+      const [dList, npList] = await Promise.all([
+        listDosageFollowUps(tenant.id),
+        listNoPurchaseFollowUps(tenant.id),
+      ]);
+      setLocalDosageList(dList);
+      setLocalNoPurchaseList(npList);
+    }
+    await onRefresh();
+  };
+
+  // New Patient Dosage Follow-up form
+  const [dosageCustomerId, setDosageCustomerId] = useState('');
+  const [dosagePatientName, setDosagePatientName] = useState('');
+  const [dosagePhone, setDosagePhone] = useState('');
+  const [dosageProductId, setDosageProductId] = useState('');
+  const [dosageProductName, setDosageProductName] = useState('');
+  const [dosageDate, setDosageDate] = useState(todayIsoDate());
+  const [dosageNotes, setDosageNotes] = useState('');
+  const [dosageStaff, setDosageStaff] = useState(auth.currentUser?.displayName || auth.currentUser?.email || '');
+  const [dosageChannel, setDosageChannel] = useState<'whatsapp' | 'sms' | 'call'>('whatsapp');
+  const [dosageConsent, setDosageConsent] = useState(true);
+
+  // New general follow-up form
   const [selectedCustomerId, setSelectedCustomerId] = useState('');
   const [manualName, setManualName] = useState('');
   const [manualPhone, setManualPhone] = useState('');
   const [dueDate, setDueDate] = useState(todayIsoDate());
+  const [scheduledTime, setScheduledTime] = useState('');
   const [reason, setReason] = useState('');
-  const [recommendedAction, setRecommendedAction] = useState('');
+  const [recommendedActionCode, setRecommendedActionCode] = useState<FollowUpActionCode>('call_customer');
   const [customerNotes, setCustomerNotes] = useState('');
 
   // Log contact form
@@ -96,11 +208,205 @@ export function FollowUpsView({
 
   const today = todayIsoDate();
 
+  // Due dosage reminders (Day 10, 20, 30)
+  const dueDosageReminders = useMemo(
+    () => getDueDosageReminders(dosageFollowUps, today),
+    [dosageFollowUps, today]
+  );
+
+  // Separate 72-hour non-purchasing registered customers
+  const nonPurchasing72h = useMemo(
+    () =>
+      detectNonPurchasingCustomers72h(
+        customers,
+        sales,
+        noPurchaseFollowUps,
+        tenant.name,
+        language
+      ),
+    [customers, sales, noPurchaseFollowUps, tenant.name, language]
+  );
+
+  const openDosageMilestoneApproval = (
+    dosage: DosageFollowUp,
+    milestoneKey: DosageMilestoneKey
+  ) => {
+    const m = dosage.milestones?.[milestoneKey];
+    if (!m) return;
+    setApprovalQueue([
+      {
+        kind: 'dosage',
+        id: `${dosage.id}_${milestoneKey}`,
+        dosage,
+        milestoneKey,
+        customerId: dosage.customerId,
+        recipientName: dosage.patientName,
+        phone: dosage.phone,
+        productName: dosage.productName,
+        dueDate: m.dueDate,
+        consentGiven: dosage.consentGiven !== false,
+        preferredChannel: dosage.preferredChannel || 'whatsapp',
+        defaultMessage: m.messageBody,
+      },
+    ]);
+  };
+
+  const openAllDueApprovals = () => {
+    const dosageItems: ApprovalQueueItem[] = dueDosageReminders.map((r) => ({
+      kind: 'dosage',
+      id: `${r.dosageId}_${r.milestoneKey}`,
+      dosage: r.dosage,
+      milestoneKey: r.milestoneKey,
+      customerId: r.dosage.customerId,
+      recipientName: r.dosage.patientName,
+      phone: r.dosage.phone,
+      productName: r.dosage.productName,
+      dueDate: r.dueDate,
+      consentGiven: r.dosage.consentGiven !== false,
+      preferredChannel: r.dosage.preferredChannel || 'whatsapp',
+      defaultMessage: r.milestone.messageBody,
+    }));
+    const npItems: ApprovalQueueItem[] = nonPurchasing72h.map((c) => ({
+      kind: 'no_purchase_72h',
+      id: `np_${c.customer.id}`,
+      customerId: c.customer.id,
+      recipientName: c.customer.fullName,
+      phone: c.customer.phone,
+      registeredAt: c.registeredAtIso,
+      dueAt: c.dueAtIso,
+      hoursSinceRegistration: c.hoursSinceRegistration,
+      consentGiven: !c.customer.optOutMarketing,
+      defaultMessage: c.defaultMessage,
+    }));
+    setApprovalQueue([...dosageItems, ...npItems]);
+  };
+
+  const handleCreateDosage = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!canWrite) return;
+    const cust = customers.find((c) => c.id === dosageCustomerId);
+    const patientName = (cust?.fullName || dosagePatientName).trim();
+    const phone = (cust?.phone || dosagePhone).trim();
+    const prod = products.find((p) => p.id === dosageProductId);
+    const productName = (prod?.name || dosageProductName).trim();
+    if (!patientName || !phone || !productName || !dosageDate) {
+      setBanner({
+        type: 'error',
+        text: 'Patient name, phone number, product/dosage name, and dosage date are required.',
+      });
+      return;
+    }
+
+    setSaving(true);
+    try {
+      const milestones = computeDosageMilestones(
+        dosageDate,
+        patientName,
+        productName,
+        tenant.name,
+        language
+      );
+      await createDosageFollowUp(tenant.id, tenant.name, {
+        customerId: cust?.id || '',
+        patientName,
+        phone,
+        productId: prod?.id || '',
+        productName,
+        dosageDate,
+        notes: dosageNotes.trim(),
+        responsibleStaffName: dosageStaff.trim() || auth.currentUser?.email || 'Staff',
+        preferredChannel: dosageChannel,
+        consentGiven: dosageConsent,
+        lang: language,
+      });
+      setShowNewDosageModal(false);
+      setDosageCustomerId('');
+      setDosagePatientName('');
+      setDosagePhone('');
+      setDosageProductId('');
+      setDosageProductName('');
+      setDosageNotes('');
+      setDosageConsent(true);
+      setBanner({
+        type: 'success',
+        text: `Scheduled Day 10 (${milestones.day_10.dueDate}), Day 20 (${milestones.day_20.dueDate}), and Day 30 (${milestones.day_30.dueDate}) dosage reminders for ${patientName}. Messages require human approval before sending.`,
+      });
+      await refreshAll();
+    } catch (err) {
+      setBanner({
+        type: 'error',
+        text: err instanceof Error ? err.message : 'Failed to create dosage follow-up.',
+      });
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleDismiss72hCandidate = async (candidate: (typeof nonPurchasing72h)[number]) => {
+    if (!canWrite) return;
+    const user = auth.currentUser;
+    if (!user) return;
+    setSaving(true);
+    try {
+      await upsertNoPurchaseFollowUp(tenant.id, {
+        customerId: candidate.customer.id,
+        customerName: candidate.customer.fullName,
+        phone: candidate.customer.phone,
+        registeredAt: candidate.registeredAtIso,
+        dueAt: candidate.dueAtIso,
+        status: 'dismissed',
+        messageBody: candidate.defaultMessage,
+        channel: 'whatsapp',
+        approvedByUid: user.uid,
+        approvedByName: user.displayName || user.email || 'Staff',
+        handledAt: new Date().toISOString(),
+      });
+      setBanner({
+        type: 'success',
+        text: `Dismissed 72-hour follow-up for ${candidate.customer.fullName}. They will not receive duplicate reminders.`,
+      });
+      await refreshAll();
+    } catch (err) {
+      setBanner({
+        type: 'error',
+        text: err instanceof Error ? err.message : 'Failed to dismiss follow-up.',
+      });
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleDeleteDosage = async (item: DosageFollowUp) => {
+    if (!canWrite) return;
+    setSaving(true);
+    try {
+      await deleteDosageFollowUp(tenant.id, item.id);
+      setBanner({
+        type: 'success',
+        text: `Removed dosage follow-up record for ${item.patientName}.`,
+      });
+      await refreshAll();
+    } catch (err) {
+      setBanner({
+        type: 'error',
+        text: err instanceof Error ? err.message : 'Failed to delete dosage follow-up.',
+      });
+    } finally {
+      setSaving(false);
+    }
+  };
+
   // Compute effective status (overdue / due_today dynamically for open items)
   const enrichedFollowUps = useMemo(() => {
     return followUps.map((f) => {
       let effectiveStatus = f.status;
-      if (f.status !== 'completed' && f.status !== 'contacted' && f.status !== 'interested' && f.dueDate) {
+      if (
+        f.status !== 'completed' &&
+        f.status !== 'no_further_action' &&
+        f.status !== 'contacted' &&
+        f.status !== 'interested' &&
+        f.dueDate
+      ) {
         if (f.dueDate < today) effectiveStatus = 'overdue';
         else if (f.dueDate === today) effectiveStatus = 'due_today';
         else effectiveStatus = 'upcoming';
@@ -117,6 +423,7 @@ export function FollowUpsView({
       interested: enrichedFollowUps.filter((f) => f.effectiveStatus === 'interested').length,
       contacted: enrichedFollowUps.filter((f) => f.effectiveStatus === 'contacted').length,
       completed: enrichedFollowUps.filter((f) => f.effectiveStatus === 'completed').length,
+      no_further_action: enrichedFollowUps.filter((f) => f.effectiveStatus === 'no_further_action').length,
       all: enrichedFollowUps.length,
     };
   }, [enrichedFollowUps]);
@@ -144,7 +451,11 @@ export function FollowUpsView({
     setBanner(null);
     try {
       const idToken = await user.getIdToken();
-      const resp = await fetch('/api/ai/follow-up-suggestions', {
+      const res = await safeFetchJson<{
+        summary?: string;
+        suggestions?: AiSuggestion[];
+        error?: string;
+      }>('/api/ai/follow-up-suggestions', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -152,17 +463,12 @@ export function FollowUpsView({
         },
         body: JSON.stringify({ tenantId: tenant.id }),
       });
-      const data = (await resp.json()) as {
-        summary?: string;
-        suggestions?: AiSuggestion[];
-        error?: string;
-      };
-      if (!resp.ok) {
-        setBanner({ type: 'error', text: data.error || 'Could not load Msaidizi suggestions.' });
+      if (!res.ok) {
+        setBanner({ type: 'error', text: res.error || res.data?.error || 'Could not load Msaidizi suggestions.' });
         return;
       }
-      setAiSummary(data.summary || 'Msaidizi analyzed your customer care records.');
-      setAiSuggestions(Array.isArray(data.suggestions) ? data.suggestions : []);
+      setAiSummary(res.data?.summary || 'Msaidizi analyzed your customer care records.');
+      setAiSuggestions(Array.isArray(res.data?.suggestions) ? res.data.suggestions : []);
     } catch (err) {
       setBanner({ type: 'error', text: err instanceof Error ? err.message : 'AI request failed.' });
     } finally {
@@ -175,13 +481,18 @@ export function FollowUpsView({
     setSaving(true);
     try {
       const ctx = getCustomerPurchaseContext(s.customerId);
+      const resolvedCode: FollowUpActionCode =
+        s.recommendedActionCode && isValidFollowUpActionCode(s.recommendedActionCode)
+          ? s.recommendedActionCode
+          : matchPredefinedActionCode(s.recommendedAction) || 'call_customer';
       await createFollowUp(tenant.id, {
         customerId: s.customerId,
         customerName: s.customerName,
         customerPhone: s.customerPhone,
         dueDate: s.dueDate || today,
         reason: s.reason,
-        recommendedAction: s.recommendedAction,
+        recommendedAction: getFollowUpActionLabel(resolvedCode),
+        recommendedActionCode: resolvedCode,
         lastVisitDate: ctx.lastVisitDate,
         previousPurchasesSummary: ctx.summary,
       });
@@ -205,6 +516,10 @@ export function FollowUpsView({
       setBanner({ type: 'error', text: 'Customer name and follow-up reason are required.' });
       return;
     }
+    if (!isValidFollowUpActionCode(recommendedActionCode)) {
+      setBanner({ type: 'error', text: 'Select one of the 10 predefined recommendation actions.' });
+      return;
+    }
 
     setSaving(true);
     try {
@@ -214,8 +529,10 @@ export function FollowUpsView({
         customerName: name,
         customerPhone: phone,
         dueDate: dueDate || today,
+        scheduledTime: scheduledTime.trim(),
         reason: reason.trim(),
-        recommendedAction: recommendedAction.trim(),
+        recommendedAction: getFollowUpActionLabel(recommendedActionCode),
+        recommendedActionCode,
         lastVisitDate: ctx.lastVisitDate,
         previousPurchasesSummary: ctx.summary,
         customerNotes: customerNotes.trim() || cust?.notes || '',
@@ -225,12 +542,38 @@ export function FollowUpsView({
       setManualName('');
       setManualPhone('');
       setReason('');
-      setRecommendedAction('');
+      setScheduledTime('');
+      setRecommendedActionCode('call_customer');
       setCustomerNotes('');
       setBanner({ type: 'success', text: `Scheduled follow-up for ${name}.` });
       await onRefresh();
     } catch (err) {
       setBanner({ type: 'error', text: err instanceof Error ? err.message : 'Failed to create follow-up.' });
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleChangeCardAction = async (item: FollowUpItem, newCode: FollowUpActionCode) => {
+    if (!canWrite || !isValidFollowUpActionCode(newCode)) return;
+    setSaving(true);
+    setBanner(null);
+    try {
+      const resolvedBefore = resolveFollowUpAction(item);
+      await updateFollowUpStatus(tenant.id, item.id, {
+        recommendedActionCode: newCode,
+        preserveLegacyAction: resolvedBefore.isLegacy ? resolvedBefore.legacyText : undefined,
+      });
+      setBanner({
+        type: 'success',
+        text: `Updated recommended action for ${item.customerName} to "${getFollowUpActionLabel(newCode)}".`,
+      });
+      await onRefresh();
+    } catch (err) {
+      setBanner({
+        type: 'error',
+        text: err instanceof Error ? err.message : 'Failed to update recommended action.',
+      });
     } finally {
       setSaving(false);
     }
@@ -271,10 +614,16 @@ export function FollowUpsView({
         newDueDate < today ? 'overdue' : newDueDate === today ? 'due_today' : 'upcoming';
       await updateFollowUpStatus(tenant.id, rescheduleItem.id, {
         dueDate: newDueDate,
+        scheduledTime: newScheduledTime.trim(),
         status: nextSt,
+        recommendedActionCode: 'schedule_follow_up',
       });
       setRescheduleItem(null);
-      setBanner({ type: 'success', text: `Rescheduled ${rescheduleItem.customerName} to ${formatDate(newDueDate)}.` });
+      setNewScheduledTime('');
+      setBanner({
+        type: 'success',
+        text: `Rescheduled ${rescheduleItem.customerName} to ${formatDate(newDueDate)}${newScheduledTime ? ` at ${newScheduledTime}` : ''}.`,
+      });
       await onRefresh();
     } catch (err) {
       setBanner({ type: 'error', text: err instanceof Error ? err.message : 'Failed to reschedule.' });
@@ -285,16 +634,7 @@ export function FollowUpsView({
 
   const handleMarkDone = async (item: FollowUpItem) => {
     if (!canWrite) return;
-    setSaving(true);
-    try {
-      await updateFollowUpStatus(tenant.id, item.id, { status: 'completed' });
-      setBanner({ type: 'success', text: `Marked follow-up for ${item.customerName} as completed.` });
-      await onRefresh();
-    } catch (err) {
-      setBanner({ type: 'error', text: err instanceof Error ? err.message : 'Failed to update status.' });
-    } finally {
-      setSaving(false);
-    }
+    setActiveWorkflow({ item, actionCode: 'mark_completed' });
   };
 
   const statusPillStyle = (s: FollowUpStatus) => {
@@ -311,18 +651,34 @@ export function FollowUpsView({
         return 'bg-teal-50 dark:bg-teal-950/60 text-teal-700 dark:text-teal-300 border-teal-200 dark:border-teal-800';
       case 'completed':
         return 'bg-emerald-50 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300 border-emerald-200 dark:border-emerald-800';
+      case 'no_further_action':
+        return 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 border-slate-300 dark:border-slate-700';
     }
   };
 
   return (
     <div className="space-y-6 animate-erp-in">
       <ErpPageHero
-        eyebrow="PATIENTS & FOLLOW-UPS"
-        title="Customer Care"
-        subtitle="Refill reminders, post-dispensing check-ins, conversation logs, and Msaidizi care suggestions."
+        eyebrow={pick('UFUATILIAJI WA WAGONJWA NA WATEJA', 'PATIENTS & FOLLOW-UPS')}
+        title={pick('Ufuatiliaji wa Dozi & Wateja', 'Patient Dosage & Customer Care')}
+        subtitle={pick(
+          'Ratiba za dozi (Siku 10, 20, 30) zenye idhini ya binadamu, wateja wapya wasionunua ndani ya saa 72, na bodi ya huduma.',
+          'Day 10 / 20 / 30 patient dosage follow-ups with mandatory human approval, separate 72-hour non-purchaser outreach, and care board.'
+        )}
         icon={<UserCheck className="w-4 h-4 text-white" />}
         actions={
           <>
+            {(dueDosageReminders.length > 0 || nonPurchasing72h.length > 0) && canWrite && (
+              <button
+                type="button"
+                onClick={openAllDueApprovals}
+                className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-bold bg-amber-400 hover:bg-amber-300 text-[#0F2557] rounded-xl shadow-sm transition-colors"
+              >
+                <BellRing className="w-4 h-4" />
+                {pick('Idhinisha Zinazosubiri', 'Review Pending Approvals')} (
+                {dueDosageReminders.length + nonPurchasing72h.length})
+              </button>
+            )}
             <button
               type="button"
               disabled={loadingAi}
@@ -333,14 +689,24 @@ export function FollowUpsView({
               {loadingAi ? 'Analyzing records...' : 'Ask Msaidizi'}
             </button>
             {canWrite && (
-              <button
-                type="button"
-                onClick={() => setShowNewModal(true)}
-                className="erp-btn-hero-primary"
-              >
-                <Plus className="w-4 h-4" />
-                New Follow-up
-              </button>
+              <>
+                <button
+                  type="button"
+                  onClick={() => setShowNewDosageModal(true)}
+                  className="erp-btn-hero-primary"
+                >
+                  <Pill className="w-4 h-4" />
+                  {pick('Rekodi Dozi Mpya', 'Record Dosage Plan')}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setShowNewModal(true)}
+                  className="erp-btn-hero-secondary"
+                >
+                  <Plus className="w-4 h-4" />
+                  {pick('Ufuatiliaji Mwingine', 'General Follow-up')}
+                </button>
+              </>
             )}
           </>
         }
@@ -348,33 +714,82 @@ export function FollowUpsView({
 
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
         <ErpStatCard
-          label="Attention Needed"
-          value={(counts.overdue + counts.due_today).toLocaleString()}
-          sub={`${counts.overdue} overdue · ${counts.due_today} due today`}
-          icon={<AlertTriangle className="w-5 h-5" />}
+          label={pick('Vikumbusho vya Dozi Vilivyofika', 'Dosage Reminders Due')}
+          value={dueDosageReminders.length.toLocaleString()}
+          sub={`${dosageFollowUps.length} active dosage plans (Day 10 / 20 / 30)`}
+          icon={<Pill className="w-5 h-5" />}
           featured
         />
         <ErpStatCard
-          label="Upcoming Check-ins"
-          value={counts.upcoming.toLocaleString()}
-          sub="Scheduled future reminders"
-          icon={<Calendar className="w-5 h-5" />}
-          tone="sky"
+          label={pick('Wateja Wapya (Saa 72)', '72h Non-Purchasers')}
+          value={nonPurchasing72h.length.toLocaleString()}
+          sub="Registered >= 72h with 0 purchases"
+          icon={<UserX className="w-5 h-5" />}
+          tone="amber"
         />
         <ErpStatCard
-          label="Active Conversations"
-          value={(counts.contacted + counts.interested).toLocaleString()}
-          sub={`${counts.interested} interested · ${counts.contacted} contacted`}
-          icon={<MessageSquare className="w-5 h-5" />}
-          tone="amber"
+          label="General Care Due"
+          value={(counts.overdue + counts.due_today).toLocaleString()}
+          sub={`${counts.overdue} overdue · ${counts.due_today} due today`}
+          icon={<AlertTriangle className="w-5 h-5" />}
+          tone="sky"
         />
         <ErpStatCard
           label="Completed Care"
           value={counts.completed.toLocaleString()}
-          sub={`Out of ${counts.all} total follow-ups`}
+          sub={`Out of ${counts.all} general care records`}
           icon={<CheckCircle2 className="w-5 h-5" />}
           tone="emerald"
         />
+      </div>
+
+      {/* Section Tabs (Strictly Separating Dosage Follow-Up from 72h Non-Purchasers) */}
+      <div className="flex flex-wrap items-center gap-2 border-b border-slate-200 dark:border-slate-800 pb-3">
+        <button
+          type="button"
+          onClick={() => setActiveSection('dosage')}
+          className={`inline-flex items-center gap-2 px-4 py-2.5 text-xs font-bold rounded-xl transition-all ${
+            activeSection === 'dosage'
+              ? 'bg-[#132B67] text-white shadow-sm'
+              : 'bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 text-slate-700 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800'
+          }`}
+        >
+          <Pill className="w-4 h-4" />
+          {pick('Ufuatiliaji wa Dozi (Siku 10 / 20 / 30)', 'Patient Dosage Follow-Up (Day 10 / 20 / 30)')}
+          <span className="px-1.5 py-0.5 rounded-md text-[10px] bg-white/20 font-mono-num">
+            {dosageFollowUps.length}
+          </span>
+        </button>
+        <button
+          type="button"
+          onClick={() => setActiveSection('no_purchase_72h')}
+          className={`inline-flex items-center gap-2 px-4 py-2.5 text-xs font-bold rounded-xl transition-all ${
+            activeSection === 'no_purchase_72h'
+              ? 'bg-[#132B67] text-white shadow-sm'
+              : 'bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 text-slate-700 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800'
+          }`}
+        >
+          <UserX className="w-4 h-4" />
+          {pick('Wateja Wapya Bila Manunuzi (Saa 72)', '72-Hour Non-Purchasers')}
+          <span className="px-1.5 py-0.5 rounded-md text-[10px] bg-white/20 font-mono-num">
+            {nonPurchasing72h.length}
+          </span>
+        </button>
+        <button
+          type="button"
+          onClick={() => setActiveSection('general')}
+          className={`inline-flex items-center gap-2 px-4 py-2.5 text-xs font-bold rounded-xl transition-all ${
+            activeSection === 'general'
+              ? 'bg-[#132B67] text-white shadow-sm'
+              : 'bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 text-slate-700 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800'
+          }`}
+        >
+          <UserCheck className="w-4 h-4" />
+          {pick('Bodi ya Huduma kwa Wateja', 'General Care Board')}
+          <span className="px-1.5 py-0.5 rounded-md text-[10px] bg-white/20 font-mono-num">
+            {counts.all}
+          </span>
+        </button>
       </div>
 
       {!canWrite && readOnlyReason && (
@@ -477,7 +892,384 @@ export function FollowUpsView({
         </div>
       )}
 
-      {/* 7 Status Count Filter Chips */}
+      {/* ================================================================ */}
+      {/* TAB 1: PATIENT DOSAGE FOLLOW-UP SYSTEM (DAY 10 / 20 / 30)       */}
+      {/* ================================================================ */}
+      {activeSection === 'dosage' && (
+        <div className="space-y-4">
+          <div className="p-4 rounded-2xl bg-sky-50/80 dark:bg-sky-950/30 border border-sky-200 dark:border-sky-800/70 flex flex-wrap items-center justify-between gap-3">
+            <div className="space-y-1 text-xs text-sky-950 dark:text-sky-100">
+              <div className="font-bold flex items-center gap-1.5">
+                <ShieldCheck className="w-4 h-4 text-[#132B67] dark:text-sky-300" />
+                Strict Human Approval &amp; Medical Safety Policy
+              </div>
+              <p className="text-[11px] text-sky-800 dark:text-sky-300">
+                Every dosage automatically schedules Day 10 (20 days left), Day 20 (10 days left), and Day 30 (advising consultation with a qualified healthcare professional before starting another cycle). <strong>FertiCare ERP never auto-sends patient messages</strong> — authorized staff must review and approve each popup.
+              </p>
+            </div>
+            {canWrite && (
+              <button
+                type="button"
+                onClick={() => setShowNewDosageModal(true)}
+                className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-bold text-white bg-[#132B67] hover:bg-[#0F2557] rounded-xl shrink-0"
+              >
+                <Plus className="w-4 h-4" />
+                Record Patient Dosage
+              </button>
+            )}
+          </div>
+
+          {dueDosageReminders.length > 0 && (
+            <div className="p-4 rounded-2xl bg-amber-50 dark:bg-amber-950/40 border border-amber-300 dark:border-amber-700 flex flex-wrap items-center justify-between gap-3">
+              <div className="flex items-start gap-2.5">
+                <BellRing className="w-5 h-5 text-amber-600 shrink-0 mt-0.5" />
+                <div>
+                  <div className="text-xs font-extrabold text-amber-950 dark:text-amber-200">
+                    {dueDosageReminders.length} Dosage Check-In Reminder{dueDosageReminders.length === 1 ? '' : 's'} Ready for Human Approval
+                  </div>
+                  <div className="text-[11px] text-amber-800 dark:text-amber-300">
+                    Review, customize if necessary, and explicitly click &ldquo;Approve &amp; Send&rdquo; to dispatch via WhatsApp or NextSMS.
+                  </div>
+                </div>
+              </div>
+              {canWrite && (
+                <button
+                  type="button"
+                  onClick={() =>
+                    setApprovalQueue(
+                      dueDosageReminders.map((r) => ({
+                        kind: 'dosage',
+                        id: `${r.dosageId}_${r.milestoneKey}`,
+                        dosage: r.dosage,
+                        milestoneKey: r.milestoneKey,
+                        customerId: r.dosage.customerId,
+                        recipientName: r.dosage.patientName,
+                        phone: r.dosage.phone,
+                        productName: r.dosage.productName,
+                        dueDate: r.dueDate,
+                        consentGiven: r.dosage.consentGiven !== false,
+                        preferredChannel: r.dosage.preferredChannel || 'whatsapp',
+                        defaultMessage: r.milestone.messageBody,
+                      }))
+                    )
+                  }
+                  className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-bold bg-[#132B67] hover:bg-[#0F2557] text-white rounded-xl"
+                >
+                  <Send className="w-3.5 h-3.5" />
+                  Open Approval Queue ({dueDosageReminders.length})
+                </button>
+              )}
+            </div>
+          )}
+
+          {dosageFollowUps.length === 0 ? (
+            <div className="bg-white dark:bg-slate-900 border border-slate-200/85 dark:border-slate-800 rounded-2xl">
+              <ErpEmptyState
+                icon={<Pill className="w-6 h-6" />}
+                title="No patient dosage plans recorded yet"
+                description="Record when a patient receives a dosage or supplement course to automatically track Day 10, Day 20, and Day 30 follow-up milestones."
+                action={
+                  canWrite ? (
+                    <button
+                      type="button"
+                      onClick={() => setShowNewDosageModal(true)}
+                      className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-white bg-[#132B67] hover:bg-[#0F2557] rounded-xl"
+                    >
+                      <Plus className="w-4 h-4" />
+                      Record First Dosage Plan
+                    </button>
+                  ) : undefined
+                }
+              />
+            </div>
+          ) : (
+            <div className="space-y-4">
+              {dosageFollowUps.map((d) => {
+                const milestoneList: Array<{ key: DosageMilestoneKey; label: string; subtitle: string }> = [
+                  { key: 'day_10', label: 'Day 10 Check-In', subtitle: '20 days remaining' },
+                  { key: 'day_20', label: 'Day 20 Check-In', subtitle: '10 days remaining' },
+                  { key: 'day_30', label: 'Day 30 Completion', subtitle: 'Consult healthcare pro' },
+                ];
+                return (
+                  <div
+                    key={d.id}
+                    className="bg-white dark:bg-slate-900 border border-slate-200/90 dark:border-slate-800 rounded-2xl p-5 shadow-xs space-y-4"
+                  >
+                    <div className="flex flex-wrap items-start justify-between gap-3">
+                      <div>
+                        <div className="flex flex-wrap items-center gap-2">
+                          <h3 className="text-sm font-extrabold text-slate-900 dark:text-white">
+                            {d.patientName}
+                          </h3>
+                          <span className="text-xs font-mono-num text-slate-500">{d.phone}</span>
+                          <span className="px-2 py-0.5 text-[10px] font-bold uppercase rounded-md bg-sky-50 dark:bg-sky-950/60 text-[#132B67] dark:text-sky-300 border border-sky-200 dark:border-sky-800">
+                            {d.productName}
+                          </span>
+                          <span
+                            className={`px-2 py-0.5 text-[10px] font-bold rounded-md ${
+                              d.consentGiven !== false
+                                ? 'bg-emerald-50 text-emerald-700 border border-emerald-200'
+                                : 'bg-rose-50 text-rose-700 border border-rose-200'
+                            }`}
+                          >
+                            {d.consentGiven !== false ? 'Consent Active' : 'No Consent'}
+                          </span>
+                        </div>
+                        <div className="text-[11px] text-slate-500 mt-1 flex flex-wrap items-center gap-3">
+                          <span>Dosage Start: <strong>{formatDate(d.dosageDate)}</strong></span>
+                          <span>Staff: <strong>{d.responsibleStaffName || '—'}</strong></span>
+                          <span>Channel: <strong className="uppercase">{d.preferredChannel || 'whatsapp'}</strong></span>
+                        </div>
+                        {d.notes && (
+                          <p className="text-xs text-slate-600 dark:text-slate-300 mt-1.5">
+                            Notes: {d.notes}
+                          </p>
+                        )}
+                      </div>
+                      {canWrite && isOwner && (
+                        <button
+                          type="button"
+                          disabled={saving}
+                          onClick={() => handleDeleteDosage(d)}
+                          className="p-1.5 text-rose-600 hover:bg-rose-50 dark:hover:bg-rose-950/50 rounded-lg"
+                          title="Delete dosage plan"
+                        >
+                          <Trash2 className="w-4 h-4" />
+                        </button>
+                      )}
+                    </div>
+
+                    <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+                      {milestoneList.map(({ key, label, subtitle }) => {
+                        const m = d.milestones?.[key];
+                        if (!m) return null;
+                        const isDue = m.status === 'pending' && m.dueDate <= today;
+                        return (
+                          <div
+                            key={key}
+                            className={`p-3.5 rounded-xl border text-xs space-y-2 ${
+                              m.status === 'approved_sent'
+                                ? 'bg-emerald-50/60 dark:bg-emerald-950/20 border-emerald-200 dark:border-emerald-800'
+                                : m.status === 'cancelled'
+                                  ? 'bg-slate-50 dark:bg-slate-800/40 border-slate-200 dark:border-slate-700 opacity-75'
+                                  : isDue
+                                    ? 'bg-amber-50/80 dark:bg-amber-950/30 border-amber-300 dark:border-amber-700'
+                                    : 'bg-slate-50/70 dark:bg-slate-800/50 border-slate-200 dark:border-slate-700'
+                            }`}
+                          >
+                            <div className="flex items-center justify-between gap-2">
+                              <div>
+                                <div className="font-bold text-slate-900 dark:text-white">{label}</div>
+                                <div className="text-[10px] text-slate-500">{subtitle}</div>
+                              </div>
+                              <span
+                                className={`px-2 py-0.5 text-[10px] font-bold uppercase rounded-md ${
+                                  m.status === 'approved_sent'
+                                    ? 'bg-emerald-100 text-emerald-800'
+                                    : m.status === 'cancelled'
+                                      ? 'bg-slate-200 text-slate-600'
+                                      : isDue
+                                        ? 'bg-amber-200 text-amber-950'
+                                        : 'bg-sky-100 text-sky-800'
+                                }`}
+                              >
+                                {m.status === 'approved_sent'
+                                  ? m.deliveryStatus === 'sent'
+                                    ? 'Sent'
+                                    : 'Approved'
+                                  : m.status === 'cancelled'
+                                    ? 'Cancelled'
+                                    : isDue
+                                      ? 'Due Now'
+                                      : 'Scheduled'}
+                              </span>
+                            </div>
+                            <div className="text-[11px] font-mono-num text-slate-600 dark:text-slate-300">
+                              Due: {formatDate(m.dueDate)}
+                            </div>
+                            {m.approvedByName && (
+                              <div className="text-[10px] text-slate-500">
+                                By {m.approvedByName} {m.approvedAt ? `· ${formatDateTime(m.approvedAt)}` : ''}
+                              </div>
+                            )}
+                            {m.status === 'pending' && canWrite && (
+                              <button
+                                type="button"
+                                onClick={() => openDosageMilestoneApproval(d, key)}
+                                className={`w-full inline-flex items-center justify-center gap-1.5 px-3 py-1.5 text-[11px] font-bold rounded-lg transition-colors ${
+                                  isDue
+                                    ? 'bg-[#132B67] hover:bg-[#0F2557] text-white'
+                                    : 'bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-600 text-slate-700 dark:text-slate-200 hover:bg-slate-100'
+                                }`}
+                              >
+                                <Send className="w-3 h-3" />
+                                Review &amp; Approve Send
+                              </button>
+                            )}
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* ================================================================ */}
+      {/* TAB 2: 72-HOUR REGISTERED NON-PURCHASING CUSTOMERS               */}
+      {/* ================================================================ */}
+      {activeSection === 'no_purchase_72h' && (
+        <div className="space-y-5">
+          <div className="p-4 rounded-2xl bg-amber-50/80 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-800/70 space-y-1 text-xs">
+            <div className="font-bold text-amber-950 dark:text-amber-200 flex items-center gap-1.5">
+              <UserX className="w-4 h-4 text-amber-600" />
+              Separate 72-Hour Customer Care Queue (Non-Dosage)
+            </div>
+            <p className="text-[11px] text-amber-800 dark:text-amber-300">
+              Automatically identifies customers registered 72+ hours ago who still have zero recorded purchases. When a customer completes a purchase, their 72-hour follow-up closes automatically. Duplicate outreach is prevented and every message requires staff approval before sending.
+            </p>
+          </div>
+
+          {nonPurchasing72h.length === 0 ? (
+            <div className="bg-white dark:bg-slate-900 border border-slate-200/85 dark:border-slate-800 rounded-2xl">
+              <ErpEmptyState
+                icon={<CheckCircle2 className="w-6 h-6 text-emerald-600" />}
+                title="No unhandled 72-hour non-purchasing customers"
+                description="All recently registered customers have either made a purchase, are under 72 hours old, or have already been followed up."
+              />
+            </div>
+          ) : (
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+              {nonPurchasing72h.map((cand) => (
+                <div
+                  key={cand.customer.id}
+                  className="bg-white dark:bg-slate-900 border border-slate-200/90 dark:border-slate-800 rounded-2xl p-4 shadow-xs flex flex-col justify-between gap-3"
+                >
+                  <div className="space-y-1.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-sm font-extrabold text-slate-900 dark:text-white">
+                        {cand.customer.fullName}
+                      </span>
+                      <span className="px-2 py-0.5 text-[10px] font-bold rounded-md bg-amber-100 text-amber-900">
+                        {cand.hoursSinceRegistration}h since sign-up
+                      </span>
+                    </div>
+                    <div className="text-xs font-mono-num text-slate-500">
+                      {cand.customer.phone || 'No phone number'} · Registered {cand.registeredAtIso.slice(0, 10)}
+                    </div>
+                    {cand.customer.optOutMarketing && (
+                      <div className="text-[11px] font-semibold text-rose-600">
+                        Marketing opt-out active — cannot send promotional messages.
+                      </div>
+                    )}
+                    <p className="text-xs text-slate-600 dark:text-slate-300 bg-slate-50 dark:bg-slate-800/60 p-2.5 rounded-xl border border-slate-200/70 dark:border-slate-700">
+                      {cand.defaultMessage}
+                    </p>
+                  </div>
+                  {canWrite && (
+                    <div className="flex items-center justify-between gap-2 pt-2 border-t border-slate-100 dark:border-slate-800">
+                      <button
+                        type="button"
+                        disabled={saving}
+                        onClick={() => handleDismiss72hCandidate(cand)}
+                        className="px-3 py-1.5 text-xs font-semibold text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 rounded-lg"
+                      >
+                        Dismiss
+                      </button>
+                      <button
+                        type="button"
+                        disabled={saving || cand.customer.optOutMarketing}
+                        onClick={() =>
+                          setApprovalQueue([
+                            {
+                              kind: 'no_purchase_72h',
+                              id: `np_${cand.customer.id}`,
+                              customerId: cand.customer.id,
+                              recipientName: cand.customer.fullName,
+                              phone: cand.customer.phone,
+                              registeredAt: cand.registeredAtIso,
+                              dueAt: cand.dueAtIso,
+                              hoursSinceRegistration: cand.hoursSinceRegistration,
+                              consentGiven: !cand.customer.optOutMarketing,
+                              defaultMessage: cand.defaultMessage,
+                            },
+                          ])
+                        }
+                        className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-bold text-white bg-[#132B67] hover:bg-[#0F2557] disabled:opacity-40 rounded-lg"
+                      >
+                        <Send className="w-3.5 h-3.5" />
+                        Review &amp; Approve Send
+                      </button>
+                    </div>
+                  )}
+                </div>
+              ))}
+            </div>
+          )}
+
+          {noPurchaseFollowUps.length > 0 && (
+            <div className="bg-white dark:bg-slate-900 border border-slate-200/90 dark:border-slate-800 rounded-2xl overflow-hidden">
+              <div className="px-5 py-3.5 border-b border-slate-200 dark:border-slate-800 text-xs font-bold text-slate-900 dark:text-white">
+                72-Hour Follow-Up Audit History ({noPurchaseFollowUps.length})
+              </div>
+              <div className="overflow-x-auto">
+                <table className="w-full text-left text-xs">
+                  <thead className="bg-slate-50 dark:bg-slate-800/80 text-[10px] uppercase text-slate-500">
+                    <tr>
+                      <th className="px-4 py-2.5">Customer</th>
+                      <th className="px-4 py-2.5">Phone</th>
+                      <th className="px-4 py-2.5">Status</th>
+                      <th className="px-4 py-2.5">Channel</th>
+                      <th className="px-4 py-2.5">Handled By</th>
+                      <th className="px-4 py-2.5">Date</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                    {noPurchaseFollowUps.map((fu) => (
+                      <tr key={fu.id}>
+                        <td className="px-4 py-2.5 font-semibold text-slate-900 dark:text-white">
+                          {fu.customerName}
+                        </td>
+                        <td className="px-4 py-2.5 font-mono-num text-slate-500">{fu.phone}</td>
+                        <td className="px-4 py-2.5">
+                          <span
+                            className={`px-2 py-0.5 text-[10px] font-bold uppercase rounded-md ${
+                              fu.status === 'auto_closed_purchased'
+                                ? 'bg-emerald-100 text-emerald-800'
+                                : fu.status === 'approved_sent'
+                                  ? 'bg-sky-100 text-sky-800'
+                                  : fu.status === 'dismissed'
+                                    ? 'bg-slate-100 text-slate-600'
+                                    : 'bg-amber-100 text-amber-800'
+                            }`}
+                          >
+                            {fu.status.replace(/_/g, ' ')}
+                          </span>
+                        </td>
+                        <td className="px-4 py-2.5 uppercase text-[11px]">{fu.channel || '—'}</td>
+                        <td className="px-4 py-2.5">{fu.approvedByName || 'System'}</td>
+                        <td className="px-4 py-2.5 font-mono-num text-slate-500">
+                          {fu.handledAt ? formatDateTime(fu.handledAt) : '—'}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* ================================================================ */}
+      {/* TAB 3: GENERAL CUSTOMER CARE BOARD (EXISTING FUNCTIONALITY)      */}
+      {/* ================================================================ */}
+      {activeSection === 'general' && (
+        <>
+      {/* Status Count Filter Chips */}
       <div className="flex flex-wrap items-center gap-2">
         {(
           [
@@ -487,6 +1279,7 @@ export function FollowUpsView({
             { id: 'interested', label: 'Interested', count: counts.interested },
             { id: 'contacted', label: 'Contacted', count: counts.contacted },
             { id: 'completed', label: 'Completed', count: counts.completed },
+            { id: 'no_further_action', label: 'No Action', count: counts.no_further_action },
             { id: 'all', label: 'All', count: counts.all },
           ] as const
         ).map((chip) => (
@@ -538,12 +1331,10 @@ export function FollowUpsView({
       ) : (
         <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
           {filteredItems.map((item) => {
-            const waNorm = normalizeTanzanianPhone(item.customerPhone || '');
-            const waUrl = waNorm
-              ? `https://wa.me/${waNorm}?text=${encodeURIComponent(
-                  `Hello ${item.customerName}, checking in from ${tenant.name} regarding ${item.reason}.`
-                )}`
-              : '';
+            const resolvedAction = resolveFollowUpAction(item);
+            const activeActionDef = resolvedAction.code
+              ? FOLLOW_UP_ACTION_BY_CODE[resolvedAction.code]
+              : null;
             return (
               <div
                 key={item.id}
@@ -564,21 +1355,108 @@ export function FollowUpsView({
                         item.effectiveStatus
                       )}`}
                     >
-                      {item.effectiveStatus.replace('_', ' ')}
+                      {item.effectiveStatus.replace(/_/g, ' ')}
                     </span>
                   </div>
 
-                  <div className="text-xs space-y-1.5">
+                  <div className="text-xs space-y-2">
                     <div className="font-semibold text-slate-800 dark:text-slate-200">{item.reason}</div>
-                    {item.recommendedAction && (
-                      <div className="text-slate-600 dark:text-slate-400">
-                        Next step: {item.recommendedAction}
+
+                    {/* Structured Predefined Recommendation Action Display (with Legacy Preservation) */}
+                    <div className="p-2.5 rounded-xl bg-slate-50 dark:bg-slate-800/70 border border-slate-200/80 dark:border-slate-700/80 space-y-2">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="flex items-center gap-1.5 flex-wrap">
+                          <span className="text-[10px] font-bold uppercase tracking-wider text-slate-500">
+                            Recommended Action:
+                          </span>
+                          {resolvedAction.isLegacy ? (
+                            <span className="inline-flex items-center gap-1 px-2 py-0.5 text-[11px] font-semibold rounded-md bg-amber-100 dark:bg-amber-950/60 text-amber-800 dark:text-amber-300 border border-amber-200 dark:border-amber-800">
+                              Legacy Entry: {resolvedAction.label}
+                            </span>
+                          ) : (
+                            <span className="inline-flex items-center gap-1 px-2 py-0.5 text-[11px] font-bold rounded-md bg-[#132B67]/10 dark:bg-sky-900/40 text-[#132B67] dark:text-sky-300">
+                              {resolvedAction.label}
+                            </span>
+                          )}
+                        </div>
+                        {canWrite && activeActionDef && (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setActiveWorkflow({ item, actionCode: activeActionDef.code })
+                            }
+                            className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-bold text-white bg-[#132B67] hover:bg-[#0F2557] rounded-lg shadow-2xs"
+                          >
+                            <Play className="w-3 h-3" />
+                            {activeActionDef.buttonLabel}
+                          </button>
+                        )}
+                      </div>
+
+                      {!resolvedAction.isLegacy && resolvedAction.legacyText && (
+                        <div className="text-[11px] text-slate-500 dark:text-slate-400">
+                          Historical note preserved: {resolvedAction.legacyText}
+                        </div>
+                      )}
+
+                      {canWrite && (
+                        <div className="flex items-center gap-2">
+                          <select
+                            aria-label="Change recommendation action"
+                            value={resolvedAction.code || ''}
+                            disabled={saving}
+                            onChange={(e) => {
+                              const nextCode = e.target.value as FollowUpActionCode;
+                              if (isValidFollowUpActionCode(nextCode)) {
+                                void handleChangeCardAction(item, nextCode);
+                              }
+                            }}
+                            className="flex-1 px-2.5 py-1.5 text-xs bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-lg text-slate-700 dark:text-slate-200"
+                          >
+                            {!resolvedAction.code && (
+                              <option value="" disabled>
+                                Select predefined action to replace legacy text...
+                              </option>
+                            )}
+                            {PREDEFINED_FOLLOW_UP_ACTIONS.map((opt) => (
+                              <option key={opt.code} value={opt.code}>
+                                {opt.label}
+                              </option>
+                            ))}
+                          </select>
+                        </div>
+                      )}
+                    </div>
+
+                    {item.escalatedToOwnerAt && (
+                      <div className="p-2.5 rounded-xl bg-amber-50 dark:bg-amber-950/50 border border-amber-200 dark:border-amber-800 text-[11px] text-amber-900 dark:text-amber-200 flex items-start gap-2">
+                        <ShieldAlert className="w-4 h-4 shrink-0 mt-0.5 text-amber-600 dark:text-amber-400" />
+                        <div>
+                          <div className="font-bold">
+                            Escalated to Shop Owner
+                            {item.escalatedByName ? ` by ${item.escalatedByName}` : ''}
+                            {` · ${formatDateTime(item.escalatedToOwnerAt)}`}
+                          </div>
+                          {item.escalationNotes && <div className="mt-0.5">{item.escalationNotes}</div>}
+                        </div>
                       </div>
                     )}
+
+                    {(item.completedByName || item.closedReason) &&
+                      (item.effectiveStatus === 'completed' ||
+                        item.effectiveStatus === 'no_further_action') && (
+                        <div className="text-[11px] text-emerald-700 dark:text-emerald-400">
+                          {item.completedByName ? `Closed by ${item.completedByName}` : 'Closed'}
+                          {item.completedAtIso ? ` · ${formatDateTime(item.completedAtIso)}` : ''}
+                          {item.closedReason ? ` — ${item.closedReason}` : ''}
+                        </div>
+                      )}
+
                     <div className="flex flex-wrap items-center gap-3 text-[11px] text-slate-500">
                       <span className="inline-flex items-center gap-1">
                         <Calendar className="w-3.5 h-3.5" />
                         Due: {formatDate(item.dueDate)}
+                        {item.scheduledTime ? ` at ${item.scheduledTime}` : ''}
                       </span>
                       {item.lastVisitDate && (
                         <span>Last visit: {formatDate(item.lastVisitDate)}</span>
@@ -620,31 +1498,34 @@ export function FollowUpsView({
                   )}
                 </div>
 
-                {/* Card Actions */}
+                {/* Card Quick Actions (Connected to Real Workflows) */}
                 <div className="flex flex-wrap items-center gap-2 pt-3 border-t border-slate-100 dark:border-slate-800">
-                  {item.customerPhone && (
-                    <a
-                      href={`tel:${item.customerPhone}`}
-                      className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-semibold text-slate-700 dark:text-slate-200 bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 rounded-lg"
-                    >
-                      <Phone className="w-3.5 h-3.5" />
-                      Call
-                    </a>
-                  )}
-                  {waUrl && (
-                    <a
-                      href={waUrl}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-semibold text-emerald-700 dark:text-emerald-300 bg-emerald-50 dark:bg-emerald-950/50 hover:bg-emerald-100 rounded-lg"
-                    >
-                      <MessageSquare className="w-3.5 h-3.5" />
-                      WhatsApp
-                      <ExternalLink className="w-3 h-3" />
-                    </a>
-                  )}
+                  <button
+                    type="button"
+                    onClick={() => setActiveWorkflow({ item, actionCode: 'call_customer' })}
+                    className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-semibold text-slate-700 dark:text-slate-200 bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 rounded-lg"
+                  >
+                    <Phone className="w-3.5 h-3.5" />
+                    Call
+                  </button>
                   {canWrite && (
                     <>
+                      <button
+                        type="button"
+                        onClick={() => setActiveWorkflow({ item, actionCode: 'send_sms' })}
+                        className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-semibold text-sky-700 dark:text-sky-300 bg-sky-50 dark:bg-sky-950/50 hover:bg-sky-100 rounded-lg"
+                      >
+                        <Send className="w-3.5 h-3.5" />
+                        SMS
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setActiveWorkflow({ item, actionCode: 'send_whatsapp' })}
+                        className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-semibold text-emerald-700 dark:text-emerald-300 bg-emerald-50 dark:bg-emerald-950/50 hover:bg-emerald-100 rounded-lg"
+                      >
+                        <MessageSquare className="w-3.5 h-3.5" />
+                        WhatsApp
+                      </button>
                       <button
                         type="button"
                         onClick={() => {
@@ -658,26 +1539,24 @@ export function FollowUpsView({
                       </button>
                       <button
                         type="button"
-                        onClick={() => {
-                          setRescheduleItem(item);
-                          setNewDueDate(item.dueDate || today);
-                        }}
+                        onClick={() => setActiveWorkflow({ item, actionCode: 'schedule_follow_up' })}
                         className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-semibold text-slate-600 dark:text-slate-300 border border-slate-200 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800 rounded-lg"
                       >
                         <Clock className="w-3.5 h-3.5" />
-                        Reschedule
+                        Schedule
                       </button>
-                      {item.effectiveStatus !== 'completed' && (
-                        <button
-                          type="button"
-                          disabled={saving}
-                          onClick={() => handleMarkDone(item)}
-                          className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-semibold text-emerald-700 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800 hover:bg-emerald-50 dark:hover:bg-emerald-950/50 rounded-lg"
-                        >
-                          <CheckCircle2 className="w-3.5 h-3.5" />
-                          Mark Done
-                        </button>
-                      )}
+                      {item.effectiveStatus !== 'completed' &&
+                        item.effectiveStatus !== 'no_further_action' && (
+                          <button
+                            type="button"
+                            disabled={saving}
+                            onClick={() => handleMarkDone(item)}
+                            className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-semibold text-emerald-700 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800 hover:bg-emerald-50 dark:hover:bg-emerald-950/50 rounded-lg"
+                          >
+                            <CheckCircle2 className="w-3.5 h-3.5" />
+                            Complete
+                          </button>
+                        )}
                     </>
                   )}
                 </div>
@@ -685,6 +1564,215 @@ export function FollowUpsView({
             );
           })}
         </div>
+      )}
+        </>
+      )}
+
+      {/* Record Patient Dosage Follow-Up Modal */}
+      {showNewDosageModal && (
+        <div className="fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-4 overflow-y-auto">
+          <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-2xl w-full max-w-lg p-6 shadow-2xl space-y-4 animate-modal-in">
+            <div className="flex items-center justify-between">
+              <div>
+                <h3 className="text-base font-bold text-slate-900 dark:text-white">
+                  Record Patient Dosage Follow-Up
+                </h3>
+                <p className="text-[11px] text-slate-500 mt-0.5">
+                  Automatically schedules Day 10, Day 20, and Day 30 human-approved check-ins.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowNewDosageModal(false)}
+                className="text-slate-400 hover:text-slate-700"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+            <form onSubmit={handleCreateDosage} className="space-y-3.5">
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                  Select Saved Patient / Customer (optional)
+                </label>
+                <select
+                  value={dosageCustomerId}
+                  onChange={(e) => {
+                    setDosageCustomerId(e.target.value);
+                    const found = customers.find((c) => c.id === e.target.value);
+                    if (found) {
+                      setDosagePatientName(found.fullName);
+                      setDosagePhone(found.phone);
+                      setDosageConsent(!found.optOutMarketing);
+                    }
+                  }}
+                  className="w-full px-3 py-2 text-sm bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl"
+                >
+                  <option value="">-- Enter patient manually or choose saved --</option>
+                  {customers
+                    .filter((c) => !c.archived)
+                    .map((c) => (
+                      <option key={c.id} value={c.id}>
+                        {c.fullName} ({c.phone})
+                      </option>
+                    ))}
+                </select>
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                    Patient / Customer Name *
+                  </label>
+                  <input
+                    type="text"
+                    required
+                    value={dosagePatientName}
+                    onChange={(e) => setDosagePatientName(e.target.value)}
+                    placeholder="Full name"
+                    className="w-full px-3 py-2 text-sm bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                    Phone / WhatsApp *
+                  </label>
+                  <input
+                    type="tel"
+                    required
+                    value={dosagePhone}
+                    onChange={(e) => setDosagePhone(e.target.value)}
+                    placeholder="0712 345 678"
+                    className="w-full px-3 py-2 text-sm bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl"
+                  />
+                </div>
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                    Select Product (optional)
+                  </label>
+                  <select
+                    value={dosageProductId}
+                    onChange={(e) => {
+                      setDosageProductId(e.target.value);
+                      const p = products.find((x) => x.id === e.target.value);
+                      if (p) setDosageProductName(p.name);
+                    }}
+                    className="w-full px-3 py-2 text-sm bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl"
+                  >
+                    <option value="">-- Type dosage name manually --</option>
+                    {products.map((p) => (
+                      <option key={p.id} value={p.id}>
+                        {p.name}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                    Product / Dosage Name *
+                  </label>
+                  <input
+                    type="text"
+                    required
+                    value={dosageProductName}
+                    onChange={(e) => setDosageProductName(e.target.value)}
+                    placeholder="e.g. Nature Made Prenatal + CoQ10"
+                    className="w-full px-3 py-2 text-sm bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl"
+                  />
+                </div>
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                    Date Received *
+                  </label>
+                  <input
+                    type="date"
+                    required
+                    value={dosageDate}
+                    onChange={(e) => setDosageDate(e.target.value)}
+                    className="w-full px-3 py-2 text-sm bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                    Preferred Channel
+                  </label>
+                  <select
+                    value={dosageChannel}
+                    onChange={(e) => setDosageChannel(e.target.value as 'whatsapp' | 'sms' | 'call')}
+                    className="w-full px-3 py-2 text-sm bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl"
+                  >
+                    <option value="whatsapp">WhatsApp</option>
+                    <option value="sms">SMS (NextSMS)</option>
+                    <option value="call">Phone Call</option>
+                  </select>
+                </div>
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                    Responsible Staff
+                  </label>
+                  <input
+                    type="text"
+                    value={dosageStaff}
+                    onChange={(e) => setDosageStaff(e.target.value)}
+                    className="w-full px-3 py-2 text-sm bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl"
+                  />
+                </div>
+              </div>
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                  Relevant Care Notes
+                </label>
+                <textarea
+                  rows={2}
+                  value={dosageNotes}
+                  onChange={(e) => setDosageNotes(e.target.value)}
+                  placeholder="General care instructions or follow-up context..."
+                  className="w-full px-3 py-2 text-sm bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl"
+                />
+              </div>
+              <label className="flex items-start gap-2 text-xs text-slate-700 dark:text-slate-300 cursor-pointer p-2.5 rounded-xl bg-slate-50 dark:bg-slate-800/70 border border-slate-200 dark:border-slate-700">
+                <input
+                  type="checkbox"
+                  checked={dosageConsent}
+                  onChange={(e) => setDosageConsent(e.target.checked)}
+                  className="mt-0.5 rounded text-[#132B67]"
+                />
+                <span>
+                  Patient/customer consented to receive Day 10, Day 20, and Day 30 follow-up check-in reminders.
+                </span>
+              </label>
+              <div className="flex justify-end gap-2 pt-2">
+                <button
+                  type="button"
+                  onClick={() => setShowNewDosageModal(false)}
+                  className="px-4 py-2 text-xs font-semibold text-slate-600 dark:text-slate-300 rounded-xl"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={saving}
+                  className="px-5 py-2 text-xs font-bold text-white bg-[#132B67] hover:bg-[#0F2557] disabled:opacity-50 rounded-xl"
+                >
+                  {saving ? 'Scheduling...' : 'Save Dosage Schedule'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* Human-Approval Popup Queue for Dosage & 72h Reminders */}
+      {approvalQueue.length > 0 && (
+        <FollowUpApprovalPopup
+          tenant={tenant}
+          smsConfig={smsConfig}
+          items={approvalQueue}
+          onClose={() => setApprovalQueue([])}
+          onProcessed={refreshAll}
+        />
       )}
 
       {/* New Follow-up Modal */}
@@ -747,17 +1835,30 @@ export function FollowUpsView({
                   />
                 </div>
               </div>
-              <div>
-                <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
-                  Due date *
-                </label>
-                <input
-                  type="date"
-                  required
-                  value={dueDate}
-                  onChange={(e) => setDueDate(e.target.value)}
-                  className="w-full px-3 py-2 text-sm bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl"
-                />
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                    Due date *
+                  </label>
+                  <input
+                    type="date"
+                    required
+                    value={dueDate}
+                    onChange={(e) => setDueDate(e.target.value)}
+                    className="w-full px-3 py-2 text-sm bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                    Reminder time (optional)
+                  </label>
+                  <input
+                    type="time"
+                    value={scheduledTime}
+                    onChange={(e) => setScheduledTime(e.target.value)}
+                    className="w-full px-3 py-2 text-sm bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl"
+                  />
+                </div>
               </div>
               <div>
                 <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
@@ -772,18 +1873,11 @@ export function FollowUpsView({
                   className="w-full px-3 py-2 text-sm bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl"
                 />
               </div>
-              <div>
-                <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
-                  Recommended action
-                </label>
-                <input
-                  type="text"
-                  value={recommendedAction}
-                  onChange={(e) => setRecommendedAction(e.target.value)}
-                  placeholder="e.g. Call to confirm dosage adherence & refill date"
-                  className="w-full px-3 py-2 text-sm bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl"
-                />
-              </div>
+              <FollowUpActionPicker
+                label="Recommended action *"
+                value={recommendedActionCode}
+                onChange={setRecommendedActionCode}
+              />
               <div className="flex justify-end gap-2 pt-2">
                 <button
                   type="button"
@@ -847,6 +1941,7 @@ export function FollowUpsView({
                     <option value="interested">Interested</option>
                     <option value="upcoming">Upcoming</option>
                     <option value="completed">Completed</option>
+                    <option value="no_further_action">No Further Action</option>
                   </select>
                 </div>
               </div>
@@ -929,6 +2024,17 @@ export function FollowUpsView({
                   className="w-full px-3 py-2 text-sm bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl"
                 />
               </div>
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                  Time (optional)
+                </label>
+                <input
+                  type="time"
+                  value={newScheduledTime}
+                  onChange={(e) => setNewScheduledTime(e.target.value)}
+                  className="w-full px-3 py-2 text-sm bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl"
+                />
+              </div>
               <div className="flex justify-end gap-2">
                 <button
                   type="button"
@@ -948,6 +2054,33 @@ export function FollowUpsView({
             </form>
           </div>
         </div>
+      )}
+
+      {/* Predefined Follow-Up Action Workflow Modal (All 10 Real Workflows) */}
+      {activeWorkflow && (
+        <FollowUpActionWorkflowModal
+          tenant={tenant}
+          item={activeWorkflow.item}
+          actionCode={activeWorkflow.actionCode}
+          customer={
+            customers.find((c) => c.id === activeWorkflow.item.customerId) || null
+          }
+          debts={debts}
+          products={products}
+          smsConfig={smsConfig}
+          onClose={() => setActiveWorkflow(null)}
+          onCompleted={async (feedbackText) => {
+            setActiveWorkflow(null);
+            setBanner({ type: 'success', text: feedbackText });
+            await refreshAll();
+          }}
+          onOpenCallLog={(target) => {
+            setLogModalItem(target);
+            setContactMethod('call');
+            setNextStatus(target.status === 'completed' ? 'completed' : 'contacted');
+            setNextFollowUpDate('');
+          }}
+        />
       )}
     </div>
   );

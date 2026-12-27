@@ -86,6 +86,7 @@ import {
 } from '../lib/format';
 import { ErpEmptyState, ErpPageHero, ErpStatCard, ErpTablePagination } from '../components/ErpUi';
 import { ReconciliationPanel } from './ReconciliationPanel';
+import { Base44FollowUpMigrationCard } from './Base44FollowUpMigrationCard';
 import type {
   Customer,
   CustomerOrder,
@@ -2963,6 +2964,16 @@ export const MigrationView: React.FC<MigrationViewProps> = ({
                 ))}
               </div>
             )}
+          </div>
+
+          <div className="lg:col-span-12">
+            <Base44FollowUpMigrationCard
+              tenant={tenant}
+              customers={customers}
+              followUps={followUps}
+              canWrite={canWrite}
+              onRefresh={onRefresh}
+            />
           </div>
         </div>
       )}

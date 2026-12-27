@@ -173,16 +173,53 @@
 }
 
 @media print {
+  @page {
+    margin: 8mm;
+  }
+  *,
+  *::before,
+  *::after {
+    animation: none !important;
+    transition: none !important;
+  }
   .no-print {
     display: none !important;
   }
+  html,
   body {
     background: #ffffff !important;
-    color: #0f172a !important;
+    color: #000000 !important;
+    margin: 0 !important;
+    padding: 0 !important;
+    height: auto !important;
+    overflow: visible !important;
   }
-  .print-receipt {
+  .print-receipt,
+  .print-document {
     border: none !important;
     box-shadow: none !important;
-    max-width: 100% !important;
+    margin-left: auto !important;
+    margin-right: auto !important;
+    background: #ffffff !important;
+    color: #000000 !important;
+    break-inside: avoid;
+    page-break-after: avoid !important;
+    break-after: avoid !important;
+  }
+  .print-a4 {
+    width: 100% !important;
+    max-width: 190mm !important;
+  }
+  .print-thermal-80 {
+    width: 78mm !important;
+    max-width: 78mm !important;
+    padding: 2mm !important;
+    font-size: 10px !important;
+  }
+  .print-thermal-58 {
+    width: 56mm !important;
+    max-width: 56mm !important;
+    padding: 1.5mm !important;
+    font-size: 9px !important;
   }
 }

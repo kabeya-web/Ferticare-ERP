@@ -29,19 +29,21 @@ import {
   ShoppingCart,
   Sparkles,
   Target,
-  TrendingUp,
   UserCheck,
   Users,
   Wallet,
   X,
   Youtube,
 } from 'lucide-react';
+import heroCorporateImg from '../assets/images/hero_corporate_erp_1798221237183.jpg';
+import aboutEnterpriseImg from '../assets/images/about_digital_enterprise_1798221238671.jpg';
 import sectorSupplementImg from '../assets/images/sector_supplement_shop_1798213926359.jpg';
 import sectorPharmacyImg from '../assets/images/sector_pharmacy_retail_1798213926784.jpg';
 import sectorAgroImg from '../assets/images/sector_agro_inputs_1798213929154.jpg';
 import sectorRetailImg from '../assets/images/sector_modern_retail_1798213930838.jpg';
 import { BrandMark } from '../components/BrandMark';
 import { HeroDashboardMockup, SystemDemoShowcase } from '../components/PublicSystemShowcase';
+import { useLanguage } from '../contexts/LanguageContext';
 import {
   DEFAULT_PUBLIC_SITE_CONTENT,
   DEFAULT_SITE_FAQS,
@@ -57,7 +59,6 @@ import type {
   PublicNewsArticle,
   PublicSiteContent,
   PublicTestimonial,
-  SiteLanguage,
   SubscriptionPlan,
 } from '../types/erp';
 
@@ -66,6 +67,7 @@ interface PublicHomepageProps {
   onOpenLogin: () => void;
   onOpenRegister: () => void;
   onOpenDashboard?: () => void;
+  onEnterDemo?: () => void;
 }
 
 function renderServiceIcon(iconKey: string): React.ReactNode {
@@ -116,16 +118,19 @@ export const PublicHomepage: React.FC<PublicHomepageProps> = ({
   onOpenLogin,
   onOpenRegister,
   onOpenDashboard,
+  onEnterDemo,
 }) => {
-  const [lang, setLang] = useState<SiteLanguage>(() => {
-    try {
-      const saved = localStorage.getItem('ferticare_public_lang');
-      return saved === 'en' ? 'en' : 'sw';
-    } catch {
-      return 'sw';
-    }
-  });
+  const { language: lang, setLanguage: setLang } = useLanguage();
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+  const [headerScrolled, setHeaderScrolled] = useState(false);
+  const [brokenEditorialImgs, setBrokenEditorialImgs] = useState<Record<string, boolean>>({});
+
+  useEffect(() => {
+    const onScroll = () => setHeaderScrolled(window.scrollY > 16);
+    onScroll();
+    window.addEventListener('scroll', onScroll, { passive: true });
+    return () => window.removeEventListener('scroll', onScroll);
+  }, []);
 
   // Live Firestore public datasets (never private tenant records)
   const [siteContent, setSiteContent] = useState<PublicSiteContent>({
@@ -534,8 +539,8 @@ export const PublicHomepage: React.FC<PublicHomepageProps> = ({
 
   return (
     <div className="min-h-screen bg-white text-slate-900 flex flex-col">
-      {/* 1. INSTITUTIONAL TOP UTILITY BAR (Desktop only — keeps mobile sticky height minimal) */}
-      <div className="hidden lg:block bg-[#0B1D4A] text-slate-200 text-xs border-b border-white/10">
+      {/* 1. CORPORATE TOP UTILITY BAR (Desktop only — keeps mobile sticky height well under 15%) */}
+      <div className="hidden lg:block bg-[#071433] text-slate-300 text-xs border-b border-white/10">
         <div className="max-w-7xl mx-auto px-6 h-10 flex items-center justify-between gap-6">
           <div className="flex items-center gap-6 min-w-0">
             {siteContent.contactPhone && (
@@ -563,24 +568,59 @@ export const PublicHomepage: React.FC<PublicHomepageProps> = ({
               </span>
             )}
           </div>
-          <div className="flex items-center gap-4 shrink-0">
-            <span className="text-sky-200/80 whitespace-nowrap">
-              {lang === 'sw' ? siteContent.brandTaglineSw : siteContent.brandTaglineEn}
-            </span>
+          <div className="flex items-center gap-5 shrink-0">
+            <button
+              type="button"
+              onClick={() => scrollToSection('mawasiliano')}
+              className="text-sky-200 hover:text-white font-medium transition-colors whitespace-nowrap"
+            >
+              {lang === 'sw' ? 'Wasiliana Nasi' : 'Contact Us'}
+            </button>
+            <div
+              role="group"
+              aria-label={lang === 'sw' ? 'Chagua Lugha' : 'Language selector'}
+              className="inline-flex items-center gap-1 text-[11px] font-semibold"
+            >
+              <button
+                type="button"
+                onClick={() => setLang('sw')}
+                className={`px-2 py-0.5 rounded transition-colors ${
+                  lang === 'sw' ? 'bg-white/18 text-white' : 'text-slate-400 hover:text-white'
+                }`}
+              >
+                SW
+              </button>
+              <span className="text-slate-600" aria-hidden="true">/</span>
+              <button
+                type="button"
+                onClick={() => setLang('en')}
+                className={`px-2 py-0.5 rounded transition-colors ${
+                  lang === 'en' ? 'bg-white/18 text-white' : 'text-slate-400 hover:text-white'
+                }`}
+              >
+                EN
+              </button>
+            </div>
           </div>
         </div>
       </div>
 
-      {/* 2. STICKY MAIN HEADER (JKCI-inspired institutional layout) */}
-      <header className="sticky top-0 z-40 bg-white/95 backdrop-blur-md border-b border-slate-200/90 shadow-[0_2px_12px_-6px_rgba(15,38,92,0.1)]">
-        <div className="max-w-7xl mx-auto px-4 sm:px-6 h-16 lg:h-[74px] flex items-center justify-between gap-4">
-          {/* Left: Logo + Brand Name + Short Tagline */}
+      {/* 2. STICKY CORPORATE NAVIGATION HEADER */}
+      <header
+        className={`sticky top-0 z-40 transition-all duration-200 border-b ${
+          headerScrolled
+            ? 'bg-white/95 backdrop-blur-md border-slate-200/90 shadow-[0_6px_24px_-12px_rgba(7,20,51,0.18)]'
+            : 'bg-white border-slate-200/80'
+        }`}
+      >
+        <div className="max-w-7xl mx-auto px-4 sm:px-6 h-16 lg:h-[76px] flex items-center justify-between gap-6">
+          {/* Zone 1: Clean Brand Wordmark */}
           <button
             type="button"
             onClick={() => scrollToSection('mwanzo')}
-            className="flex items-center gap-3 text-left shrink-0 focus-visible:outline-none"
+            className="flex items-center gap-2.5 text-left shrink-0 focus-visible:outline-none group"
           >
-            <div className="w-9 h-9 rounded-xl bg-gradient-to-br from-[#0F265C] to-[#1465A8] text-white flex items-center justify-center shadow-sm shrink-0">
+            <div className="w-9 h-9 rounded-xl bg-gradient-to-br from-[#0B1D4A] to-[#1465A8] text-white flex items-center justify-center shadow-xs shrink-0 transition-transform duration-200 group-hover:scale-[1.03]">
               <svg viewBox="0 0 32 32" className="w-5 h-5" fill="none" aria-hidden="true">
                 <path
                   d="M16 4C11.5 4 8 7.6 8 12.2C8 18.4 16 27 16 27C16 27 24 18.4 24 12.2C24 7.6 20.5 4 16 4Z"
@@ -596,46 +636,41 @@ export const PublicHomepage: React.FC<PublicHomepageProps> = ({
                 />
               </svg>
             </div>
-            <div className="min-w-0">
-              <div className="font-display font-extrabold text-base sm:text-lg tracking-tight text-[#0F265C] leading-none whitespace-nowrap">
-                FertiCare ERP
-              </div>
-              <div className="hidden sm:block text-[11px] text-slate-500 mt-0.5 truncate max-w-[190px]">
-                {lang === 'sw' ? siteContent.brandTaglineSw : siteContent.brandTaglineEn}
-              </div>
-            </div>
+            <span className="font-display font-extrabold text-lg tracking-tight text-[#0B1D4A] leading-none whitespace-nowrap">
+              FertiCare ERP
+            </span>
           </button>
 
-          {/* Center: Clean Institutional Navigation */}
+          {/* Zone 2: Clean Single-Line Navigation Links */}
           <nav
             aria-label={lang === 'sw' ? 'Urambazaji Mkuu' : 'Main Navigation'}
-            className="hidden xl:flex items-center gap-5 text-[13px] font-medium text-slate-600"
+            className="hidden xl:flex items-center gap-6 text-[13.5px] font-medium text-slate-600"
           >
             {navItems.map((item) => (
               <button
                 key={item.id}
                 type="button"
                 onClick={() => scrollToSection(item.id)}
-                className="py-1 text-slate-700 hover:text-[#0F265C] border-b-2 border-transparent hover:border-[#0F265C] transition-colors whitespace-nowrap shrink-0"
+                className="py-1 text-slate-700 hover:text-[#0B1D4A] border-b-2 border-transparent hover:border-emerald-600 transition-colors whitespace-nowrap shrink-0"
               >
                 {item.label}
               </button>
             ))}
           </nav>
 
-          {/* Right: Language Switcher + Login + Register (or Open Dashboard if signed in) */}
+          {/* Zone 3: Prominent Login + Register CTAs (+ Mobile Language Toggle & Menu) */}
           <div className="flex items-center gap-2 sm:gap-2.5 shrink-0">
-            {/* SW | EN Toggle */}
+            {/* Compact SW/EN switcher visible on mobile/tablet where top bar is hidden */}
             <div
               role="group"
               aria-label={lang === 'sw' ? 'Chagua Lugha' : 'Language selector'}
-              className="inline-flex items-center p-0.5 rounded-lg bg-slate-100 border border-slate-200 text-xs font-semibold"
+              className="lg:hidden inline-flex items-center p-0.5 rounded-lg bg-slate-100 border border-slate-200 text-xs font-semibold"
             >
               <button
                 type="button"
                 onClick={() => setLang('sw')}
                 className={`px-2 py-1 rounded-md transition-colors whitespace-nowrap ${
-                  lang === 'sw' ? 'bg-[#0F265C] text-white' : 'text-slate-600 hover:text-slate-900'
+                  lang === 'sw' ? 'bg-[#0B1D4A] text-white' : 'text-slate-600 hover:text-slate-900'
                 }`}
               >
                 SW
@@ -644,40 +679,29 @@ export const PublicHomepage: React.FC<PublicHomepageProps> = ({
                 type="button"
                 onClick={() => setLang('en')}
                 className={`px-2 py-1 rounded-md transition-colors whitespace-nowrap ${
-                  lang === 'en' ? 'bg-[#0F265C] text-white' : 'text-slate-600 hover:text-slate-900'
+                  lang === 'en' ? 'bg-[#0B1D4A] text-white' : 'text-slate-600 hover:text-slate-900'
                 }`}
               >
                 EN
               </button>
             </div>
 
-            {isAuthenticated && onOpenDashboard ? (
-              <button
-                type="button"
-                onClick={onOpenDashboard}
-                className="hidden sm:inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-[#0F265C] hover:bg-[#162C6B] text-white text-xs font-semibold transition-colors whitespace-nowrap shrink-0"
-              >
-                {lang === 'sw' ? 'Fungua Dashboard' : 'Open Dashboard'}
-                <ArrowRight className="w-3.5 h-3.5" />
-              </button>
-            ) : (
-              <>
-                <button
-                  type="button"
-                  onClick={onOpenLogin}
-                  className="hidden md:inline-flex items-center px-3.5 py-2 rounded-xl text-xs font-semibold text-[#0F265C] border border-[#0F265C]/25 hover:bg-slate-50 transition-colors whitespace-nowrap shrink-0"
-                >
-                  {lang === 'sw' ? 'Ingia kwenye Mfumo' : 'Sign In'}
-                </button>
-                <button
-                  type="button"
-                  onClick={onOpenRegister}
-                  className="hidden sm:inline-flex items-center px-4 py-2 rounded-xl text-xs font-semibold text-white bg-emerald-600 hover:bg-emerald-700 transition-colors shadow-xs whitespace-nowrap shrink-0"
-                >
-                  {lang === 'sw' ? 'Jisajili Sasa' : 'Register Now'}
-                </button>
-              </>
-            )}
+            <button
+              type="button"
+              onClick={isAuthenticated && onOpenDashboard ? onOpenDashboard : onOpenLogin}
+              className="hidden md:inline-flex items-center px-4 py-2.5 rounded-xl text-xs font-bold tracking-wide bg-white text-[#0B1D4A] border border-slate-300 hover:border-[#0B1D4A] hover:bg-slate-50 transition-colors whitespace-nowrap shrink-0"
+            >
+              {lang === 'sw' ? 'INGIA KWENYE MFUMO' : 'SIGN IN'}
+            </button>
+
+            <button
+              type="button"
+              onClick={onOpenRegister}
+              className="hidden sm:inline-flex items-center gap-1.5 px-4 py-2.5 rounded-xl text-xs font-bold tracking-wide text-white bg-[#DC2626] hover:bg-[#B91C1C] transition-colors shadow-xs whitespace-nowrap shrink-0"
+            >
+              {lang === 'sw' ? 'JISAJILI SASA' : 'REGISTER NOW'}
+              <ArrowRight className="w-3.5 h-3.5" />
+            </button>
 
             {/* Mobile & Tablet Hamburger Button */}
             <button
@@ -685,69 +709,64 @@ export const PublicHomepage: React.FC<PublicHomepageProps> = ({
               onClick={() => setMobileMenuOpen((v) => !v)}
               aria-label={mobileMenuOpen ? 'Close navigation menu' : 'Open navigation menu'}
               aria-expanded={mobileMenuOpen}
-              className="xl:hidden p-2 rounded-lg text-slate-700 hover:bg-slate-100 min-w-[40px] min-h-[40px] flex items-center justify-center"
+              className="xl:hidden p-2 rounded-lg text-slate-700 hover:bg-slate-100 min-w-[44px] min-h-[44px] flex items-center justify-center"
             >
               {mobileMenuOpen ? <X className="w-5 h-5" /> : <Menu className="w-5 h-5" />}
             </button>
           </div>
         </div>
 
-        {/* Institutional 2-tone hairline accent */}
-        <div className="h-[3px] flex">
-          <div className="w-2/3 bg-[#0F265C]" />
-          <div className="w-1/3 bg-emerald-600" />
-        </div>
-
         {/* Mobile / Tablet Responsive Drawer */}
         {mobileMenuOpen && (
-          <div className="xl:hidden bg-white border-b border-slate-200 px-4 py-4 space-y-3 shadow-lg">
+          <div className="xl:hidden bg-white border-t border-slate-100 px-4 py-5 space-y-4 shadow-xl">
             <nav className="grid grid-cols-1 sm:grid-cols-2 gap-1">
               {navItems.map((item) => (
                 <button
                   key={item.id}
                   type="button"
                   onClick={() => scrollToSection(item.id)}
-                  className="text-left px-3 py-2.5 rounded-lg text-sm font-medium text-slate-700 hover:bg-slate-100 hover:text-[#0F265C]"
+                  className="text-left px-3 py-2.5 rounded-xl text-sm font-medium text-slate-700 hover:bg-slate-100 hover:text-[#0B1D4A] min-h-[44px]"
                 >
                   {item.label}
                 </button>
               ))}
             </nav>
-            <div className="pt-3 border-t border-slate-100 flex flex-col sm:flex-row gap-2">
-              {isAuthenticated && onOpenDashboard ? (
+            <div className="pt-3 border-t border-slate-100 grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+              <button
+                type="button"
+                onClick={() => {
+                  setMobileMenuOpen(false);
+                  if (isAuthenticated && onOpenDashboard) {
+                    onOpenDashboard();
+                  } else {
+                    onOpenLogin();
+                  }
+                }}
+                className="w-full py-3 px-4 rounded-xl border border-[#0B1D4A]/25 text-[#0B1D4A] text-xs font-bold tracking-wide min-h-[44px]"
+              >
+                {lang === 'sw' ? 'INGIA KWENYE MFUMO' : 'SIGN IN TO SYSTEM'}
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setMobileMenuOpen(false);
+                  onOpenRegister();
+                }}
+                className="w-full py-3 px-4 rounded-xl bg-[#DC2626] hover:bg-[#B91C1C] text-white text-xs font-bold tracking-wide min-h-[44px]"
+              >
+                {lang === 'sw' ? 'JISAJILI SASA' : 'REGISTER NOW'}
+              </button>
+              {onEnterDemo && (
                 <button
                   type="button"
                   onClick={() => {
                     setMobileMenuOpen(false);
-                    onOpenDashboard();
+                    onEnterDemo();
                   }}
-                  className="w-full py-2.5 px-4 rounded-xl bg-[#0F265C] text-white text-sm font-semibold"
+                  className="sm:col-span-2 w-full py-3 px-4 rounded-xl bg-white border border-[#DC2626]/30 text-[#DC2626] text-xs font-bold tracking-wide min-h-[44px]"
                 >
-                  {lang === 'sw' ? 'Fungua Dashboard' : 'Open Dashboard'}
+                  {lang === 'sw' ? 'JARIBU AKAUNTI YA DEMO (BURE)' : 'TRY DEMO TRAINING ACCOUNT'}
                 </button>
-              ) : (
-                <>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setMobileMenuOpen(false);
-                      onOpenLogin();
-                    }}
-                    className="w-full py-2.5 px-4 rounded-xl border border-[#0F265C]/25 text-[#0F265C] text-sm font-semibold"
-                  >
-                    {lang === 'sw' ? 'Ingia kwenye Mfumo' : 'Sign In'}
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setMobileMenuOpen(false);
-                      onOpenRegister();
-                    }}
-                    className="w-full py-2.5 px-4 rounded-xl bg-emerald-600 text-white text-sm font-semibold"
-                  >
-                    {lang === 'sw' ? 'Jisajili Sasa' : 'Register Now'}
-                  </button>
-                </>
               )}
             </div>
           </div>
@@ -755,72 +774,112 @@ export const PublicHomepage: React.FC<PublicHomepageProps> = ({
       </header>
 
       <main className="flex-1">
-        {/* 3. HERO SECTION */}
+        {/* 3. PREMIUM CORPORATE TECHNOLOGY HERO SECTION */}
         <section
           id="mwanzo"
-          className="relative overflow-hidden bg-gradient-to-br from-[#0B1D4A] via-[#0F265C] to-[#13467D] text-white"
+          className="relative overflow-hidden bg-[#071433] text-white"
         >
+          {/* Full-bleed architectural corporate photography with measured contrast scrim */}
+          {!brokenEditorialImgs.hero && (
+            <img
+              src={heroCorporateImg}
+              alt=""
+              aria-hidden="true"
+              referrerPolicy="no-referrer"
+              onError={() => setBrokenEditorialImgs((prev) => ({ ...prev, hero: true }))}
+              className="absolute inset-0 w-full h-full object-cover object-center opacity-25 scale-[1.01] pointer-events-none select-none"
+            />
+          )}
           <div
-            className="absolute inset-0 opacity-[0.07] pointer-events-none"
-            style={{
-              backgroundImage:
-                'radial-gradient(circle at 20% 20%, #38bdf8 0, transparent 45%), radial-gradient(circle at 80% 75%, #10b981 0, transparent 45%)',
-            }}
+            className="absolute inset-0 bg-gradient-to-br from-[#071433]/96 via-[#0C2152]/91 to-[#0E3669]/84 pointer-events-none"
             aria-hidden="true"
           />
 
-          <div className="relative max-w-7xl mx-auto px-4 sm:px-6 py-14 sm:py-20 lg:py-24">
-            <div className="grid grid-cols-1 lg:grid-cols-12 gap-10 lg:gap-12 items-center">
-              {/* Left Column */}
-              <div className="lg:col-span-6 space-y-6">
+          <div className="relative max-w-7xl mx-auto px-4 sm:px-6 py-16 sm:py-24 lg:py-28">
+            <div className="grid grid-cols-1 lg:grid-cols-12 gap-12 lg:gap-14 items-center">
+              {/* Left Column: Executive Proposition & Clear Action Buttons */}
+              <div className="lg:col-span-6 space-y-7 animate-erp-in">
                 <p className="text-xs sm:text-sm font-semibold text-emerald-300 tracking-wide">
                   {lang === 'sw' ? siteContent.heroEyebrowSw : siteContent.heroEyebrowEn}
                 </p>
 
-                <h1 className="font-display font-extrabold text-3xl sm:text-5xl lg:text-[52px] leading-[1.08] tracking-tight text-white [text-wrap:balance]">
+                <h1 className="font-display font-extrabold text-[clamp(2.25rem,4.3vw,3.65rem)] leading-[1.06] tracking-tight text-white [text-wrap:balance]">
                   {lang === 'sw' ? siteContent.heroHeadingSw : siteContent.heroHeadingEn}
                 </h1>
 
-                <p className="text-base sm:text-lg text-sky-100/90 leading-relaxed max-w-xl">
+                <p className="text-base sm:text-lg text-slate-200/90 leading-relaxed max-w-xl">
                   {lang === 'sw' ? siteContent.heroSubheadingSw : siteContent.heroSubheadingEn}
                 </p>
 
-                <div className="flex flex-wrap items-center gap-3.5 pt-2">
+                {/* Primary & Secondary Action Buttons — Crisp Red & White Corporate Contrast */}
+                <div className="flex flex-wrap items-center gap-3 pt-1">
                   <button
                     type="button"
-                    onClick={isAuthenticated && onOpenDashboard ? onOpenDashboard : onOpenRegister}
-                    className="inline-flex items-center gap-2 px-6 py-3.5 rounded-xl bg-emerald-500 hover:bg-emerald-600 text-white text-sm font-bold tracking-wide shadow-lg shadow-emerald-950/30 transition-colors whitespace-nowrap"
+                    onClick={onOpenRegister}
+                    className="inline-flex items-center justify-center gap-2 px-6 py-3.5 rounded-xl bg-[#DC2626] hover:bg-[#B91C1C] text-white text-xs sm:text-sm font-bold tracking-wide shadow-lg shadow-red-950/40 transition-all duration-200 hover:-translate-y-0.5 whitespace-nowrap"
                   >
-                    {isAuthenticated
-                      ? lang === 'sw'
-                        ? 'FUNGUA DASHBOARD'
-                        : 'OPEN DASHBOARD'
-                      : lang === 'sw'
-                        ? 'ANZA SASA'
-                        : 'GET STARTED'}
+                    {lang === 'sw' ? 'JISAJILI SASA — JARIBIO LA SIKU 14' : 'REGISTER NOW — 14-DAY FREE TRIAL'}
                     <ArrowRight className="w-4 h-4" />
                   </button>
 
                   <button
                     type="button"
-                    onClick={() => scrollToSection('maonyesho')}
-                    className="inline-flex items-center gap-2 px-6 py-3.5 rounded-xl bg-white/10 hover:bg-white/18 border border-white/25 text-white text-sm font-semibold tracking-wide transition-colors whitespace-nowrap"
+                    onClick={isAuthenticated && onOpenDashboard ? onOpenDashboard : onOpenLogin}
+                    className="inline-flex items-center justify-center gap-2 px-6 py-3.5 rounded-xl bg-white text-[#0B1D4A] hover:bg-slate-100 text-xs sm:text-sm font-bold tracking-wide shadow-lg shadow-slate-950/20 transition-all duration-200 hover:-translate-y-0.5 whitespace-nowrap"
                   >
-                    {lang === 'sw' ? 'GUNDUA MFUMO' : 'EXPLORE PLATFORM'}
+                    {lang === 'sw' ? 'INGIA KWENYE MFUMO' : 'SIGN IN TO SYSTEM'}
+                  </button>
+
+                  {onEnterDemo && (
+                    <button
+                      type="button"
+                      onClick={onEnterDemo}
+                      className="inline-flex items-center justify-center gap-2 px-5 py-3.5 rounded-xl bg-white/10 hover:bg-white/20 border border-white/30 text-white text-xs sm:text-sm font-bold tracking-wide transition-all duration-200 hover:-translate-y-0.5 whitespace-nowrap"
+                    >
+                      <Sparkles className="w-4 h-4 text-rose-300" />
+                      {lang === 'sw' ? 'JARIBU DEMO YA MAFUNZO' : 'TRY DEMO TRAINING'}
+                    </button>
+                  )}
+                </div>
+
+                {/* Discovery & Contact Links */}
+                <div className="flex flex-wrap items-center gap-x-6 gap-y-2.5 pt-1 text-xs sm:text-sm font-semibold">
+                  <button
+                    type="button"
+                    onClick={() => scrollToSection('huduma-zetu')}
+                    className="inline-flex items-center gap-1.5 text-white hover:text-sky-200 transition-colors whitespace-nowrap"
+                  >
+                    <span>{lang === 'sw' ? 'GUNDUA MFUMO' : 'EXPLORE PLATFORM'}</span>
+                    <ArrowRight className="w-4 h-4" />
+                  </button>
+                  <span className="text-white/25" aria-hidden="true">·</span>
+                  <button
+                    type="button"
+                    onClick={() => scrollToSection('mawasiliano')}
+                    className="inline-flex items-center gap-1.5 text-rose-200 hover:text-white transition-colors whitespace-nowrap"
+                  >
+                    <span>{lang === 'sw' ? 'WASILIANA NASI' : 'CONTACT US'}</span>
+                    <ArrowRight className="w-4 h-4" />
                   </button>
                 </div>
 
-                {/* Trust statement */}
-                <div className="pt-4 border-t border-white/15 flex flex-wrap items-center gap-x-6 gap-y-2 text-sm text-sky-100/90">
+                {/* Quiet Institutional Trust Statement */}
+                <div className="pt-5 border-t border-white/15 flex flex-wrap items-center gap-x-5 gap-y-2 text-xs sm:text-sm text-slate-200/90">
                   <span className="font-medium text-white">
                     {lang === 'sw'
                       ? siteContent.heroTrustStatementSw
                       : siteContent.heroTrustStatementEn}
                   </span>
+                  <span className="text-white/30" aria-hidden="true">·</span>
+                  <span className="text-sky-200/85">
+                    {lang === 'sw'
+                      ? 'Ulinzi wa data kwa kila duka (Multi-Tenant)'
+                      : 'Isolated Multi-Tenant Security'}
+                  </span>
                 </div>
               </div>
 
-              {/* Right Column: Realistic FertiCare ERP Desktop Interface Preview */}
+              {/* Right Column: Interactive Executive ERP Preview */}
               <div className="lg:col-span-6">
                 <HeroDashboardMockup lang={lang} customHeroImageUrl={siteContent.heroImageUrl} />
               </div>
@@ -828,95 +887,144 @@ export const PublicHomepage: React.FC<PublicHomepageProps> = ({
           </div>
         </section>
 
-        {/* 4. ABOUT FERTICARE ERP */}
-        <section id="kuhusu-sisi" className="py-16 sm:py-22 bg-white border-b border-slate-100">
-          <div className="max-w-7xl mx-auto px-4 sm:px-6 space-y-12">
-            <div className="max-w-3xl space-y-4">
-              <div className="text-xs font-semibold text-emerald-700 tracking-wide">
-                {lang === 'sw' ? 'Utambulisho wa Jukwaa' : 'Platform Identity'}
-              </div>
-              <h2 className="font-display font-extrabold text-2xl sm:text-4xl tracking-tight text-[#0F265C] [text-wrap:balance]">
-                {lang === 'sw' ? siteContent.aboutHeadingSw : siteContent.aboutHeadingEn}
-              </h2>
-              <p className="text-base text-slate-600 leading-relaxed">
-                {lang === 'sw' ? siteContent.aboutIntroSw : siteContent.aboutIntroEn}
-              </p>
-            </div>
-
-            <div className="grid grid-cols-1 md:grid-cols-3 gap-6">
-              {[
-                {
-                  icon: <Compass className="w-6 h-6" />,
-                  titleSw: 'Dira Yetu (Vision)',
-                  titleEn: 'Our Vision',
-                  text: lang === 'sw' ? siteContent.visionSw : siteContent.visionEn,
-                },
-                {
-                  icon: <Target className="w-6 h-6" />,
-                  titleSw: 'Dhamira Yetu (Mission)',
-                  titleEn: 'Our Mission',
-                  text: lang === 'sw' ? siteContent.missionSw : siteContent.missionEn,
-                },
-                {
-                  icon: <ShieldCheck className="w-6 h-6" />,
-                  titleSw: 'Mabadiliko ya Kidijitali',
-                  titleEn: 'Digital Business Transformation',
-                  text: lang === 'sw' ? siteContent.commitmentSw : siteContent.commitmentEn,
-                },
-              ].map((card) => (
-                <div
-                  key={card.titleEn}
-                  className="rounded-2xl bg-[#F4F7FB] border border-slate-200/80 p-7 space-y-4"
-                >
-                  <div className="w-12 h-12 rounded-xl bg-[#0F265C] text-white flex items-center justify-center">
-                    {card.icon}
+        {/* 4. EDITORIAL ABOUT SECTION (Asymmetric Photography + Corporate Pillars) */}
+        <section id="kuhusu-sisi" className="py-20 sm:py-28 bg-white border-b border-slate-100">
+          <div className="max-w-7xl mx-auto px-4 sm:px-6 space-y-16">
+            <div className="grid grid-cols-1 lg:grid-cols-12 gap-10 lg:gap-12 items-stretch">
+              {/* Left Editorial Image */}
+              <div className="lg:col-span-6 flex">
+                <div className="relative w-full min-h-[280px] sm:min-h-[360px] rounded-2xl overflow-hidden bg-gradient-to-br from-[#0B1D4A] to-[#14538A] border border-slate-200/80">
+                  {!brokenEditorialImgs.about ? (
+                    <img
+                      src={aboutEnterpriseImg}
+                      alt={
+                        lang === 'sw'
+                          ? 'Timu ya usimamizi wa biashara ikikagua ripoti za FertiCare ERP'
+                          : 'Business managers reviewing inventory and financial reports in FertiCare ERP'
+                      }
+                      referrerPolicy="no-referrer"
+                      loading="lazy"
+                      onError={() => setBrokenEditorialImgs((prev) => ({ ...prev, about: true }))}
+                      className="w-full h-full object-cover"
+                    />
+                  ) : (
+                    <div className="w-full h-full flex flex-col items-center justify-center text-white/90 p-8 text-center">
+                      <Building2 className="w-12 h-12 text-emerald-300 mb-3" />
+                      <span className="font-display font-bold text-lg">FertiCare ERP</span>
+                    </div>
+                  )}
+                  <div className="absolute inset-x-0 bottom-0 bg-gradient-to-t from-[#071433]/85 via-[#071433]/40 to-transparent p-6">
+                    <div className="text-xs text-emerald-300 font-semibold">
+                      {lang === 'sw' ? 'Jukwaa la Kisasa la Biashara' : 'Modern Cloud Enterprise Platform'}
+                    </div>
+                    <div className="text-sm text-white/95 font-medium mt-0.5">
+                      {lang === 'sw'
+                        ? 'Imeundwa kwa uhalisia wa maduka ya afya, kilimo na rejareja Afrika Mashariki.'
+                        : 'Engineered for the real operational workflows of East African health, agro-input, and retail shops.'}
+                    </div>
                   </div>
-                  <h3 className="font-display font-bold text-lg text-[#0F265C]">
-                    {lang === 'sw' ? card.titleSw : card.titleEn}
-                  </h3>
-                  <p className="text-sm text-slate-600 leading-relaxed">{card.text}</p>
                 </div>
-              ))}
+              </div>
+
+              {/* Right Copy & Corporate Identity */}
+              <div className="lg:col-span-6 flex flex-col justify-between space-y-6 py-1">
+                <div className="space-y-4">
+                  <div className="text-xs font-semibold text-emerald-700 tracking-wide">
+                    {lang === 'sw' ? 'Kuhusu Kampuni na Jukwaa' : 'Platform Identity'}
+                  </div>
+                  <h2 className="font-display font-extrabold text-3xl sm:text-4xl tracking-tight text-[#0B1D4A] leading-tight [text-wrap:balance]">
+                    {lang === 'sw' ? siteContent.aboutHeadingSw : siteContent.aboutHeadingEn}
+                  </h2>
+                  <p className="text-base text-slate-600 leading-relaxed">
+                    {lang === 'sw' ? siteContent.aboutIntroSw : siteContent.aboutIntroEn}
+                  </p>
+                </div>
+
+                <div className="divide-y divide-slate-200/80 border-t border-slate-200/80 pt-2">
+                  {[
+                    {
+                      icon: <Compass className="w-5 h-5" />,
+                      titleSw: 'Dira Yetu',
+                      titleEn: 'Our Vision',
+                      text: lang === 'sw' ? siteContent.visionSw : siteContent.visionEn,
+                    },
+                    {
+                      icon: <Target className="w-5 h-5" />,
+                      titleSw: 'Dhamira Yetu',
+                      titleEn: 'Our Mission',
+                      text: lang === 'sw' ? siteContent.missionSw : siteContent.missionEn,
+                    },
+                    {
+                      icon: <ShieldCheck className="w-5 h-5" />,
+                      titleSw: 'Mabadiliko ya Kidijitali',
+                      titleEn: 'Digital Transformation',
+                      text: lang === 'sw' ? siteContent.commitmentSw : siteContent.commitmentEn,
+                    },
+                  ].map((pillar) => (
+                    <div key={pillar.titleEn} className="py-4 flex items-start gap-4">
+                      <div className="w-10 h-10 rounded-xl bg-[#0B1D4A]/8 text-[#0B1D4A] flex items-center justify-center shrink-0 mt-0.5">
+                        {pillar.icon}
+                      </div>
+                      <div className="space-y-1">
+                        <h3 className="font-display font-bold text-base text-[#0B1D4A]">
+                          {lang === 'sw' ? pillar.titleSw : pillar.titleEn}
+                        </h3>
+                        <p className="text-sm text-slate-600 leading-relaxed">{pillar.text}</p>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              </div>
             </div>
           </div>
         </section>
 
-        {/* 5. OUR SERVICES (10 Institutional Cards) */}
-        <section id="huduma-zetu" className="py-16 sm:py-22 bg-[#F4F7FB]">
+        {/* 5. OUR SERVICES (10 Modern Elevated Cards) */}
+        <section id="huduma-zetu" className="py-20 sm:py-28 bg-[#F4F7FB]">
           <div className="max-w-7xl mx-auto px-4 sm:px-6 space-y-12">
-            <div className="flex flex-col md:flex-row md:items-end justify-between gap-4">
+            <div className="flex flex-col md:flex-row md:items-end justify-between gap-6">
               <div className="max-w-2xl space-y-3">
                 <div className="text-xs font-semibold text-emerald-700 tracking-wide">
                   {lang === 'sw' ? 'Moduli Jumuishi za Uendeshaji' : 'Integrated Operational Modules'}
                 </div>
-                <h2 className="font-display font-extrabold text-2xl sm:text-4xl tracking-tight text-[#0F265C] [text-wrap:balance]">
+                <h2 className="font-display font-extrabold text-3xl sm:text-4xl tracking-tight text-[#0B1D4A] [text-wrap:balance]">
                   {lang === 'sw' ? 'Huduma Zetu' : 'Our Services'}
                 </h2>
                 <p className="text-sm sm:text-base text-slate-600 leading-relaxed">
                   {lang === 'sw'
-                    ? 'Zana kumi za msingi zinazofanya kazi kwa pamoja kuendesha duka lako kwa ufanisi na uwazi.'
+                    ? 'Zana kumi za msingi zinazofanya kazi kwa pamoja kuendesha duka lako kwa ufanisi, uwazi na usahihi wa hesabu.'
                     : 'Ten integrated operational modules built to work together across every part of your retail business.'}
                 </p>
               </div>
-              <button
-                type="button"
-                onClick={isAuthenticated && onOpenDashboard ? onOpenDashboard : onOpenRegister}
-                className="self-start md:self-auto inline-flex items-center gap-2 text-sm font-semibold text-[#0F265C] hover:text-emerald-700 transition-colors"
-              >
-                {lang === 'sw' ? 'Anza kutumia moduli zote' : 'Start using all modules'}
-                <ArrowRight className="w-4 h-4" />
-              </button>
+              <div className="flex flex-wrap items-center gap-3 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => scrollToSection('maonyesho')}
+                  className="inline-flex items-center gap-1.5 px-4 py-2.5 rounded-xl bg-white border border-slate-200 hover:border-[#0B1D4A] text-xs font-bold text-[#0B1D4A] transition-colors whitespace-nowrap"
+                >
+                  {lang === 'sw' ? 'GUNDUA MFUMO' : 'EXPLORE PLATFORM'}
+                  <ArrowRight className="w-3.5 h-3.5" />
+                </button>
+                <button
+                  type="button"
+                  onClick={onOpenRegister}
+                  className="inline-flex items-center gap-1.5 px-4 py-2.5 rounded-xl bg-[#0B1D4A] hover:bg-[#132B67] text-xs font-bold text-white transition-colors whitespace-nowrap"
+                >
+                  {lang === 'sw' ? 'JISAJILI SASA' : 'REGISTER NOW'}
+                  <ArrowRight className="w-3.5 h-3.5" />
+                </button>
+              </div>
             </div>
 
             <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-4">
               {services.map((srv, idx) => (
                 <div
                   key={srv.id}
-                  className="rounded-2xl bg-white border border-slate-200/90 p-5 flex flex-col justify-between gap-4 erp-card-hover"
+                  className="group rounded-2xl bg-white border border-slate-200/90 p-6 flex flex-col justify-between gap-4 transition-all duration-200 hover:-translate-y-1 hover:border-[#0B1D4A]/30 hover:shadow-[0_14px_30px_-18px_rgba(11,29,74,0.28)]"
                 >
-                  <div className="space-y-3.5">
+                  <div className="space-y-4">
                     <div className="flex items-center justify-between">
-                      <div className="w-10 h-10 rounded-xl bg-[#0F265C]/8 text-[#0F265C] flex items-center justify-center">
+                      <div className="w-11 h-11 rounded-xl bg-[#0B1D4A]/8 text-[#0B1D4A] group-hover:bg-[#0B1D4A] group-hover:text-white flex items-center justify-center transition-colors duration-200">
                         {renderServiceIcon(srv.icon)}
                       </div>
                       <span className="text-xs font-mono-num font-semibold text-slate-400">
@@ -936,14 +1044,14 @@ export const PublicHomepage: React.FC<PublicHomepageProps> = ({
           </div>
         </section>
 
-        {/* 6. WHO CAN USE FERTICARE ERP? (4 Large Photography Cards) */}
-        <section className="py-16 sm:py-22 bg-white border-y border-slate-100">
+        {/* 6. WHO CAN USE FERTICARE ERP? (4 Architectural Photography Cards) */}
+        <section className="py-20 sm:py-28 bg-white border-y border-slate-100">
           <div className="max-w-7xl mx-auto px-4 sm:px-6 space-y-12">
             <div className="max-w-3xl space-y-3">
               <div className="text-xs font-semibold text-emerald-700 tracking-wide">
                 {lang === 'sw' ? 'Sekta Zinazohudumiwa' : 'Industries We Serve'}
               </div>
-              <h2 className="font-display font-extrabold text-2xl sm:text-4xl tracking-tight text-[#0F265C] [text-wrap:balance]">
+              <h2 className="font-display font-extrabold text-3xl sm:text-4xl tracking-tight text-[#0B1D4A] [text-wrap:balance]">
                 {lang === 'sw'
                   ? 'Suluhisho kwa Aina Mbalimbali za Biashara'
                   : 'Built for Multiple Business Sectors'}
@@ -955,13 +1063,13 @@ export const PublicHomepage: React.FC<PublicHomepageProps> = ({
               </p>
             </div>
 
-            <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-7">
               {targetSectors.map((sector) => (
                 <article
                   key={sector.id}
-                  className="rounded-2xl bg-white border border-slate-200/90 overflow-hidden flex flex-col erp-card-hover"
+                  className="group rounded-2xl bg-white border border-slate-200/90 overflow-hidden flex flex-col transition-all duration-200 hover:-translate-y-1 hover:shadow-[0_18px_36px_-20px_rgba(11,29,74,0.28)]"
                 >
-                  <div className="aspect-[16/10] w-full bg-gradient-to-br from-[#0F265C] to-[#14538A] relative overflow-hidden">
+                  <div className="aspect-[16/10] w-full bg-gradient-to-br from-[#0B1D4A] to-[#14538A] relative overflow-hidden">
                     {!brokenSectorImgs[sector.id] ? (
                       <img
                         src={sector.image}
@@ -971,7 +1079,7 @@ export const PublicHomepage: React.FC<PublicHomepageProps> = ({
                         onError={() =>
                           setBrokenSectorImgs((prev) => ({ ...prev, [sector.id]: true }))
                         }
-                        className="w-full h-full object-cover"
+                        className="w-full h-full object-cover transition-transform duration-500 group-hover:scale-[1.03]"
                       />
                     ) : (
                       <div className="w-full h-full flex flex-col items-center justify-center text-white/90 p-6 text-center">
@@ -981,18 +1089,22 @@ export const PublicHomepage: React.FC<PublicHomepageProps> = ({
                         </span>
                       </div>
                     )}
+                    <div
+                      className="absolute inset-x-0 bottom-0 h-16 bg-gradient-to-t from-[#071433]/45 to-transparent pointer-events-none"
+                      aria-hidden="true"
+                    />
                   </div>
-                  <div className="p-6 flex-1 flex flex-col justify-between space-y-4">
+                  <div className="p-7 flex-1 flex flex-col justify-between space-y-5">
                     <div className="space-y-2.5">
-                      <div className="text-xs font-medium text-emerald-700">{sector.subtitleSw}</div>
-                      <h3 className="font-display font-bold text-xl text-[#0F265C]">
+                      <div className="text-xs font-semibold text-emerald-700">{sector.subtitleSw}</div>
+                      <h3 className="font-display font-bold text-xl text-[#0B1D4A]">
                         {lang === 'sw' ? sector.titleSw : sector.titleEn}
                       </h3>
                       <p className="text-sm text-slate-600 leading-relaxed">
                         {lang === 'sw' ? sector.descSw : sector.descEn}
                       </p>
                     </div>
-                    <ul className="pt-3 border-t border-slate-100 space-y-1.5 text-xs text-slate-700">
+                    <ul className="pt-4 border-t border-slate-100 space-y-2 text-xs text-slate-700">
                       {sector.highlights.map((h) => (
                         <li key={h} className="flex items-center gap-2">
                           <Check className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
@@ -1080,20 +1192,29 @@ export const PublicHomepage: React.FC<PublicHomepageProps> = ({
               ))}
             </div>
 
-            <div className="flex flex-wrap items-center justify-between gap-4 pt-4 border-t border-white/15">
-              <p className="text-sm text-sky-100/85">
+            <div className="flex flex-wrap items-center justify-between gap-4 pt-5 border-t border-white/15">
+              <p className="text-sm text-sky-100/85 max-w-xl">
                 {lang === 'sw'
                   ? 'Hakuna usakinishaji mgumu — fungua akaunti yako na uanze moja kwa moja kwenye kompyuta au simu.'
                   : 'No complex installation required — create your account and start right from your browser on desktop or mobile.'}
               </p>
-              <button
-                type="button"
-                onClick={isAuthenticated && onOpenDashboard ? onOpenDashboard : onOpenRegister}
-                className="inline-flex items-center gap-2 px-6 py-3.5 rounded-xl bg-emerald-500 hover:bg-emerald-600 text-white text-sm font-bold tracking-wide transition-colors whitespace-nowrap"
-              >
-                {lang === 'sw' ? 'JISAJILI SASA' : 'REGISTER NOW'}
-                <ArrowRight className="w-4 h-4" />
-              </button>
+              <div className="flex flex-wrap items-center gap-3">
+                <button
+                  type="button"
+                  onClick={onOpenRegister}
+                  className="inline-flex items-center gap-2 px-6 py-3.5 rounded-xl bg-emerald-500 hover:bg-emerald-600 text-white text-xs sm:text-sm font-bold tracking-wide transition-colors whitespace-nowrap"
+                >
+                  {lang === 'sw' ? 'JISAJILI SASA' : 'REGISTER NOW'}
+                  <ArrowRight className="w-4 h-4" />
+                </button>
+                <button
+                  type="button"
+                  onClick={isAuthenticated && onOpenDashboard ? onOpenDashboard : onOpenLogin}
+                  className="inline-flex items-center gap-2 px-5 py-3.5 rounded-xl bg-white/10 hover:bg-white/20 border border-white/25 text-white text-xs sm:text-sm font-bold tracking-wide transition-colors whitespace-nowrap"
+                >
+                  {lang === 'sw' ? 'INGIA KWENYE MFUMO' : 'SIGN IN'}
+                </button>
+              </div>
             </div>
           </div>
         </section>
@@ -1809,22 +1930,16 @@ export const PublicHomepage: React.FC<PublicHomepageProps> = ({
               <button
                 type="button"
                 onClick={onOpenRegister}
-                className="px-4 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold transition-colors"
+                className="px-4 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold tracking-wide transition-colors whitespace-nowrap"
               >
-                {lang === 'sw' ? 'Jisajili Sasa' : 'Register Now'}
+                {lang === 'sw' ? 'JISAJILI SASA' : 'REGISTER NOW'}
               </button>
               <button
                 type="button"
                 onClick={isAuthenticated && onOpenDashboard ? onOpenDashboard : onOpenLogin}
-                className="px-4 py-2 rounded-lg bg-white/10 hover:bg-white/20 text-white text-xs font-semibold transition-colors"
+                className="px-4 py-2.5 rounded-xl bg-white/10 hover:bg-white/20 border border-white/20 text-white text-xs font-bold tracking-wide transition-colors whitespace-nowrap"
               >
-                {isAuthenticated
-                  ? lang === 'sw'
-                    ? 'Fungua Dashboard'
-                    : 'Open Dashboard'
-                  : lang === 'sw'
-                    ? 'Ingia kwenye Mfumo'
-                    : 'Sign In'}
+                {lang === 'sw' ? 'INGIA KWENYE MFUMO' : 'SIGN IN'}
               </button>
             </div>
           </div>

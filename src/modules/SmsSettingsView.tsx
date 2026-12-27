@@ -11,6 +11,7 @@ import {
 } from 'lucide-react';
 import { ErpPageHero, ErpStatCard } from '../components/ErpUi';
 import { auth } from '../lib/firebase';
+import { generateRequestId, safeFetchJson } from '../lib/apiClient';
 import { formatDateTime } from '../lib/format';
 import type { PlatformSettings, SmsConfig, Tenant } from '../types/erp';
 
@@ -60,7 +61,7 @@ export function SmsSettingsView({
     setBanner(null);
     try {
       const idToken = await user.getIdToken();
-      const resp = await fetch('/api/sms/config', {
+      const res = await safeFetchJson<{ saved?: boolean; error?: string }>('/api/sms/config', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -75,9 +76,8 @@ export function SmsSettingsView({
           usePlatformService: platformSettings.platformSmsEnabled ? usePlatformService : false,
         }),
       });
-      const data = (await resp.json()) as { saved?: boolean; error?: string };
-      if (!resp.ok) {
-        setBanner({ type: 'error', text: data.error || 'Failed to save SMS API configuration.' });
+      if (!res.ok) {
+        setBanner({ type: 'error', text: res.error || 'Failed to save SMS API configuration.' });
         return;
       }
       setApiToken('');
@@ -101,7 +101,13 @@ export function SmsSettingsView({
     setBanner(null);
     try {
       const idToken = await user.getIdToken();
-      const resp = await fetch('/api/sms/test', {
+      const res = await safeFetchJson<{
+        connected?: boolean;
+        balance?: string;
+        endpointUsed?: string;
+        authMode?: string;
+        error?: string;
+      }>('/api/sms/test', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -109,13 +115,13 @@ export function SmsSettingsView({
         },
         body: JSON.stringify({ tenantId: tenant.id }),
       });
-      const data = (await resp.json()) as { connected?: boolean; balance?: string; error?: string };
-      if (!resp.ok || !data.connected) {
-        setBanner({ type: 'error', text: data.error || 'NextSMS connection check failed.' });
+      if (!res.ok || !res.data?.connected) {
+        setBanner({ type: 'error', text: res.error || res.data?.error || 'NextSMS connection check failed.' });
       } else {
+        const meta = [res.data.endpointUsed, res.data.authMode].filter(Boolean).join(' · ');
         setBanner({
           type: 'success',
-          text: `Connected to NextSMS API v2! Live balance: ${data.balance || 'Verified'}.`,
+          text: `Connected to NextSMS! Live balance: ${res.data.balance || 'Verified'}${meta ? ` (${meta})` : ''}.`,
         });
       }
       await onRefresh();
@@ -140,7 +146,16 @@ export function SmsSettingsView({
     setBanner(null);
     try {
       const idToken = await user.getIdToken();
-      const resp = await fetch('/api/sms/send-test', {
+      const res = await safeFetchJson<{
+        success?: boolean;
+        sent?: boolean;
+        status?: string;
+        messageId?: string;
+        to?: string;
+        senderId?: string;
+        endpointUsed?: string;
+        error?: string;
+      }>('/api/sms/send-test', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -150,15 +165,21 @@ export function SmsSettingsView({
           tenantId: tenant.id,
           toPhone: testPhone.trim(),
           message: testMessage.trim(),
+          requestId: generateRequestId('shop_test'),
         }),
       });
-      const data = (await resp.json()) as { sent?: boolean; to?: string; senderId?: string; error?: string };
-      if (!resp.ok || !data.sent) {
-        setBanner({ type: 'error', text: data.error || 'Test SMS failed.' });
+      const accepted = res.ok && Boolean(res.data?.success || res.data?.sent);
+      if (!accepted) {
+        setBanner({
+          type: 'error',
+          text: res.error || res.data?.error || 'Test SMS failed.',
+        });
       } else {
+        const refPart = res.data?.messageId ? ` · Ref: ${res.data.messageId}` : '';
+        const statusLabel = res.data?.status === 'delivered' ? 'delivered' : 'submitted to NextSMS';
         setBanner({
           type: 'success',
-          text: `Real test SMS dispatched via NextSMS to ${data.to} (Sender: ${data.senderId}).`,
+          text: `Test SMS ${statusLabel} for ${res.data?.to || testPhone.trim()} (Sender: ${res.data?.senderId || senderId || 'Configured'}${refPart}).`,
         });
       }
     } catch (err) {

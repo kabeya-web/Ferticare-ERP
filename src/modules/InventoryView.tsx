@@ -1,5 +1,6 @@
 import React, { useMemo, useState } from 'react';
 import {
+  AlertTriangle,
   ArrowDownUp,
   DownloadCloud,
   Edit3,
@@ -89,6 +90,11 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
   const [stockQuantity, setStockQuantity] = useState('0');
   const [lowStockThreshold, setLowStockThreshold] = useState('5');
   const [expiryDate, setExpiryDate] = useState('');
+  const [batchNumber, setBatchNumber] = useState('');
+  const [manufacturer, setManufacturer] = useState('');
+  const [barcode, setBarcode] = useState('');
+  const [storageRequirements, setStorageRequirements] = useState('');
+  const [supplierName, setSupplierName] = useState('');
   const [unit, setUnit] = useState('pack');
   const [imageUrl, setImageUrl] = useState('');
   const [isPublic, setIsPublic] = useState(true);
@@ -210,7 +216,10 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
           p.name.toLowerCase().includes(q) ||
           p.sku.toLowerCase().includes(q) ||
           (p.brandName || '').toLowerCase().includes(q) ||
-          (p.genericName || '').toLowerCase().includes(q)
+          (p.genericName || '').toLowerCase().includes(q) ||
+          (p.batchNumber || '').toLowerCase().includes(q) ||
+          (p.barcode || '').toLowerCase().includes(q) ||
+          (p.manufacturer || '').toLowerCase().includes(q)
         );
       }
       return true;
@@ -243,6 +252,23 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
     return { totalUnits, lowCount, outCount, totalSellingValue, totalBuyingValue };
   }, [products, costMap, isOwner]);
 
+  const expiryAlerts = useMemo(() => {
+    const today = new Date();
+    today.setHours(0, 0, 0, 0);
+    const expired: Product[] = [];
+    const expiringSoon: Array<{ product: Product; daysLeft: number }> = [];
+    for (const p of products) {
+      if (!p.expiryDate || p.stockQuantity <= 0) continue;
+      const d = new Date(`${p.expiryDate}T00:00:00`);
+      if (Number.isNaN(d.getTime())) continue;
+      const daysLeft = Math.ceil((d.getTime() - today.getTime()) / (1000 * 60 * 60 * 24));
+      if (daysLeft < 0) expired.push(p);
+      else if (daysLeft <= 90) expiringSoon.push({ product: p, daysLeft });
+    }
+    expiringSoon.sort((a, b) => a.daysLeft - b.daysLeft);
+    return { expired, expiringSoon };
+  }, [products]);
+
   const openAddModal = () => {
     setEditing(null);
     setName('');
@@ -260,6 +286,11 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
     setStockQuantity('0');
     setLowStockThreshold('5');
     setExpiryDate('');
+    setBatchNumber('');
+    setManufacturer('');
+    setBarcode('');
+    setStorageRequirements('');
+    setSupplierName('');
     setUnit('pack');
     setImageUrl('');
     setIsPublic(true);
@@ -292,6 +323,11 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
     setStockQuantity(String(p.stockQuantity));
     setLowStockThreshold(String(p.lowStockThreshold));
     setExpiryDate(p.expiryDate || '');
+    setBatchNumber(p.batchNumber || '');
+    setManufacturer(p.manufacturer || '');
+    setBarcode(p.barcode || '');
+    setStorageRequirements(p.storageRequirements || '');
+    setSupplierName(p.supplierName || '');
     setUnit(p.unit || 'pack');
     setImageUrl(p.imageUrl || '');
     setIsPublic(Boolean(p.isPublic));
@@ -335,6 +371,11 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
         stockQuantity: Math.max(0, Number(stockQuantity) || 0),
         lowStockThreshold: Math.max(0, Number(lowStockThreshold) || 0),
         expiryDate,
+        batchNumber: batchNumber.trim(),
+        manufacturer: manufacturer.trim(),
+        barcode: barcode.trim(),
+        storageRequirements: storageRequirements.trim(),
+        supplierName: supplierName.trim(),
         unit: unit.trim() || 'pack',
         isPublic,
         requiresPrescription,
@@ -485,6 +526,64 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
         </div>
       )}
 
+      {(expiryAlerts.expired.length > 0 || expiryAlerts.expiringSoon.length > 0) && (
+        <div className="rounded-2xl border border-rose-200 dark:border-rose-900/60 bg-rose-50/70 dark:bg-rose-950/25 p-4 space-y-2.5">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2 text-xs font-bold text-rose-800 dark:text-rose-200">
+              <AlertTriangle className="w-4 h-4 shrink-0" />
+              <span>
+                Batch &amp; Expiry Safety Alert:{' '}
+                {expiryAlerts.expired.length > 0 && (
+                  <span>{expiryAlerts.expired.length} expired item(s) blocked from dispensing</span>
+                )}
+                {expiryAlerts.expired.length > 0 && expiryAlerts.expiringSoon.length > 0 && ' · '}
+                {expiryAlerts.expiringSoon.length > 0 && (
+                  <span>{expiryAlerts.expiringSoon.length} expiring within 90 days</span>
+                )}
+              </span>
+            </div>
+          </div>
+          <div className="flex flex-wrap gap-2">
+            {expiryAlerts.expired.slice(0, 6).map((p) => (
+              <div
+                key={`exp-${p.id}`}
+                className="flex items-center gap-2 px-2.5 py-1.5 rounded-lg bg-white dark:bg-slate-900 border border-rose-300 dark:border-rose-800 text-[11px]"
+              >
+                <span className="font-bold text-rose-700 dark:text-rose-300">EXPIRED</span>
+                <span className="font-semibold text-slate-800 dark:text-slate-100">{p.name}</span>
+                {p.batchNumber && <span className="font-mono text-slate-500">#{p.batchNumber}</span>}
+                <span className="text-rose-600 font-mono">{p.expiryDate}</span>
+                {canWrite && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setAdjProduct(p);
+                      setAdjType('out');
+                      setAdjQty(String(p.stockQuantity));
+                      setAdjReason(`Expired batch write-off (${p.expiryDate})`);
+                    }}
+                    className="ml-1 px-2 py-0.5 rounded bg-rose-600 text-white font-semibold hover:bg-rose-700"
+                  >
+                    Write-off
+                  </button>
+                )}
+              </div>
+            ))}
+            {expiryAlerts.expiringSoon.slice(0, 4).map(({ product: p, daysLeft }) => (
+              <div
+                key={`soon-${p.id}`}
+                className="flex items-center gap-2 px-2.5 py-1.5 rounded-lg bg-white dark:bg-slate-900 border border-amber-300 dark:border-amber-800 text-[11px]"
+              >
+                <span className="font-bold text-amber-700 dark:text-amber-300">{daysLeft}d</span>
+                <span className="font-semibold text-slate-800 dark:text-slate-100">{p.name}</span>
+                {p.batchNumber && <span className="font-mono text-slate-500">#{p.batchNumber}</span>}
+                <span className="text-amber-700 dark:text-amber-300 font-mono">{p.expiryDate}</span>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+
       {feedback && (
         <div
           className={`rounded-xl px-4 py-3 text-xs font-medium flex items-center justify-between ${
@@ -606,19 +705,24 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
                     key={p.id}
                     className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl overflow-hidden flex flex-col erp-card-hover"
                   >
-                    <div className="h-36 bg-slate-100 dark:bg-slate-800 relative flex items-center justify-center overflow-hidden">
+                    <div className="h-44 bg-slate-50 dark:bg-slate-800/70 border-b border-slate-100 dark:border-slate-800 relative flex items-center justify-center p-3 overflow-hidden">
                       {p.imageUrl && isSafeMediaUrl(p.imageUrl) ? (
-                        <img src={p.imageUrl} alt={p.name} className="w-full h-full object-cover" />
+                        <img
+                          src={p.imageUrl}
+                          alt={p.name}
+                          loading="lazy"
+                          className="max-w-full max-h-full w-auto h-auto object-contain rounded-lg"
+                        />
                       ) : (
                         <Package className="w-10 h-10 text-slate-300 dark:text-slate-600" />
                       )}
                       {p.requiresPrescription && (
-                        <span className="absolute top-2 left-2 px-2 py-0.5 text-[10px] font-bold bg-purple-700 text-white rounded-md">
+                        <span className="absolute top-2 left-2 px-2 py-0.5 text-[10px] font-bold bg-purple-700 text-white rounded-md shadow-xs">
                           Rx Only
                         </span>
                       )}
                       {p.isPublic && (
-                        <span className="absolute top-2 right-2 px-2 py-0.5 text-[10px] font-semibold bg-[#0F2557]/90 text-white rounded-md">
+                        <span className="absolute top-2 right-2 px-2 py-0.5 text-[10px] font-semibold bg-[#0F2557]/90 text-white rounded-md shadow-xs">
                           Shop Listed
                         </span>
                       )}
@@ -860,22 +964,29 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
             </div>
 
             <form onSubmit={handleSaveProduct} className="p-5 space-y-4">
-              {/* Product Image Upload */}
+              {/* Product Image Upload — uncropped full-frame live preview */}
               <div className="flex items-center gap-4">
-                <div className="w-20 h-20 rounded-xl bg-slate-100 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 flex items-center justify-center overflow-hidden shrink-0">
+                <div className="w-24 h-24 rounded-xl bg-slate-50 dark:bg-slate-800/80 border border-slate-200 dark:border-slate-700 flex items-center justify-center p-1.5 overflow-hidden shrink-0">
                   {imageUrl && isSafeMediaUrl(imageUrl) ? (
-                    <img src={imageUrl} alt="Product preview" className="w-full h-full object-cover" />
+                    <img
+                      src={imageUrl}
+                      alt="Product preview"
+                      className="max-w-full max-h-full w-auto h-auto object-contain rounded-md"
+                    />
                   ) : (
                     <ImagePlus className="w-6 h-6 text-slate-400" />
                   )}
                 </div>
                 <div className="space-y-1.5">
                   <div className="text-xs font-semibold text-slate-700 dark:text-slate-200">
-                    Product Picture
+                    Product Picture (Full Uncropped Display)
                   </div>
+                  <p className="text-[11px] text-slate-500">
+                    Product photos are shown in full aspect ratio so labels and bottles are never cut off.
+                  </p>
                   <div className="flex flex-wrap gap-2">
                     <label className="cursor-pointer px-3 py-1.5 text-xs font-semibold text-[#132B67] dark:text-sky-400 bg-sky-50 dark:bg-sky-950/40 rounded-lg hover:bg-sky-100">
-                      {imageUrl ? 'Change image' : 'Upload image'}
+                      {imageUrl ? 'Replace image' : 'Upload image'}
                       <input type="file" accept="image/*" onChange={handleImagePick} className="hidden" />
                     </label>
                     {imageUrl && (
@@ -884,7 +995,7 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
                         onClick={() => setImageUrl('')}
                         className="px-3 py-1.5 text-xs font-semibold text-rose-600 hover:bg-rose-50 dark:hover:bg-rose-950/40 rounded-lg"
                       >
-                        Remove
+                        Remove image
                       </button>
                     )}
                   </div>
@@ -1101,6 +1212,70 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
                     value={expiryDate}
                     onChange={(e) => setExpiryDate(e.target.value)}
                     className="w-full px-2 py-2 text-xs bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-lg"
+                  />
+                </div>
+              </div>
+
+              {/* Pharmacy Batch, Barcode & Storage Metadata */}
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 pt-2 border-t border-slate-200 dark:border-slate-800">
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                    Batch / Lot Number
+                  </label>
+                  <input
+                    type="text"
+                    value={batchNumber}
+                    onChange={(e) => setBatchNumber(e.target.value)}
+                    placeholder="e.g. BN-2026-08A"
+                    className="w-full px-3 py-2 text-xs font-mono-num bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-lg"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                    Barcode / GTIN
+                  </label>
+                  <input
+                    type="text"
+                    value={barcode}
+                    onChange={(e) => setBarcode(e.target.value)}
+                    placeholder="Scan or type barcode"
+                    className="w-full px-3 py-2 text-xs font-mono-num bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-lg"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                    Manufacturer
+                  </label>
+                  <input
+                    type="text"
+                    value={manufacturer}
+                    onChange={(e) => setManufacturer(e.target.value)}
+                    placeholder="e.g. Shelys / GSK / Cipla"
+                    className="w-full px-3 py-2 text-xs bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-lg"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                    Supplier Name
+                  </label>
+                  <input
+                    type="text"
+                    value={supplierName}
+                    onChange={(e) => setSupplierName(e.target.value)}
+                    placeholder="e.g. MSD / Medipharm Distributors"
+                    className="w-full px-3 py-2 text-xs bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-lg"
+                  />
+                </div>
+                <div className="sm:col-span-2">
+                  <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                    Storage Requirements
+                  </label>
+                  <input
+                    type="text"
+                    value={storageRequirements}
+                    onChange={(e) => setStorageRequirements(e.target.value)}
+                    placeholder="e.g. Store below 25°C, protect from light, or 2–8°C Cold Chain"
+                    className="w-full px-3 py-2 text-xs bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-lg"
                   />
                 </div>
               </div>

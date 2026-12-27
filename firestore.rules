@@ -55,21 +55,51 @@ service cloud.firestore {
         && get(/databases/$(database)/documents/tenants/$(tenantId)/employees/$(request.auth.uid)).data.isActive == true;
     }
 
+    function isActiveEmployeeAfter(tenantId) {
+      return isVerified()
+        && existsAfter(/databases/$(database)/documents/tenants/$(tenantId)/employees/$(request.auth.uid))
+        && getAfter(/databases/$(database)/documents/tenants/$(tenantId)/employees/$(request.auth.uid)).data.isActive == true;
+    }
+
     function isTenantMember(tenantId) {
       return isTenantOwner(tenantId) || isActiveEmployee(tenantId);
     }
 
+    function empHasPerm(emp, permField) {
+      return emp.isActive == true && emp.get(permField, false) == true;
+    }
+
     function hasStaffPermission(tenantId, permField) {
       return isTenantOwner(tenantId)
-        || (isActiveEmployee(tenantId)
-            && permField in get(/databases/$(database)/documents/tenants/$(tenantId)/employees/$(request.auth.uid)).data
-            && get(/databases/$(database)/documents/tenants/$(tenantId)/employees/$(request.auth.uid)).data[permField] == true);
+        || (isVerified()
+            && exists(/databases/$(database)/documents/tenants/$(tenantId)/employees/$(request.auth.uid))
+            && empHasPerm(get(/databases/$(database)/documents/tenants/$(tenantId)/employees/$(request.auth.uid)).data, permField));
+    }
+
+    function tenantSubActive(t) {
+      return t.subscriptionStatus in ['active', 'trial'] && t.subscriptionExpiresAt > request.time;
     }
 
     function hasActiveSubscription(tenantId) {
       return exists(/databases/$(database)/documents/tenants/$(tenantId))
-        && get(/databases/$(database)/documents/tenants/$(tenantId)).data.subscriptionStatus in ['active', 'trial']
-        && get(/databases/$(database)/documents/tenants/$(tenantId)).data.subscriptionExpiresAt > request.time;
+        && tenantSubActive(get(/databases/$(database)/documents/tenants/$(tenantId)).data);
+    }
+
+    function empHasAny(emp, p1, p2, p3, p4) {
+      return emp.isActive == true
+        && (emp.get(p1, false) == true
+          || (p2 != '' && emp.get(p2, false) == true)
+          || (p3 != '' && emp.get(p3, false) == true)
+          || (p4 != '' && emp.get(p4, false) == true));
+    }
+
+    function canTenantWriteAny(tenantId, p1, p2, p3, p4) {
+      return isAdmin()
+        || (hasActiveSubscription(tenantId)
+            && (isTenantOwner(tenantId)
+                || (isVerified()
+                    && exists(/databases/$(database)/documents/tenants/$(tenantId)/employees/$(request.auth.uid))
+                    && empHasAny(get(/databases/$(database)/documents/tenants/$(tenantId)/employees/$(request.auth.uid)).data, p1, p2, p3, p4))));
     }
 
     function isValidString(val, minLen, maxLen) {
@@ -101,13 +131,41 @@ service cloud.firestore {
         || (data[key] is list && data[key].size() <= maxItems && (data[key].size() == 0 || data[key][0] is string));
     }
 
+    function isOptNonNeg(data, key) {
+      return !(key in data) || isNonNegNumber(data[key]);
+    }
+
+    function isOptId(data, key) {
+      return !(key in data) || data[key] == '' || isValidId(data[key]);
+    }
+
+    function isValidStaffRole(role) {
+      return role in [
+        'manager', 'hospital_admin', 'clinic_manager', 'receptionist', 'records_officer',
+        'nurse', 'doctor', 'specialist_doctor', 'dentist', 'lab_scientist',
+        'radiology_staff', 'pharmacist', 'pharmacy_assistant', 'cashier',
+        'inventory_clerk', 'accountant', 'insurance_officer', 'ward_manager', 'custom',
+        // Legacy role identifiers preserved for backward compatibility
+        'clinical_officer', 'dental_assistant', 'lab_technician', 'radiologist',
+        'radiographer', 'ward_nurse', 'storekeeper', 'facility_admin'
+      ];
+    }
+
+    function isValidFollowUpActionCode(code) {
+      return code in [
+        'call_customer', 'send_sms', 'send_whatsapp', 'schedule_follow_up',
+        'send_payment_reminder', 'send_product_info', 'invite_to_shop',
+        'escalate_to_owner', 'mark_completed', 'no_further_action'
+      ];
+    }
+
     // =========================================================
     // VALIDATION BLUEPRINTS (ANTI-UPDATE-GAP)
     // =========================================================
 
     function isValidAdmin(data) {
       return data.keys().hasAll(['uid', 'email', 'displayName', 'createdAt'])
-        && data.keys().hasOnly(['uid', 'email', 'displayName', 'createdAt'])
+        && data.keys().size() == 4
         && isValidId(data.uid)
         && isValidString(data.email, 3, 200)
         && isValidString(data.displayName, 1, 120)
@@ -116,13 +174,14 @@ service cloud.firestore {
 
     function isValidUserProfile(data) {
       return data.keys().hasAll(['uid', 'email', 'displayName', 'phone', 'role', 'tenantId', 'createdAt', 'updatedAt'])
-        && data.keys().hasOnly(['uid', 'email', 'displayName', 'phone', 'role', 'tenantId', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'email', 'displayName', 'phone', 'role', 'tenantId', 'authorizedTenantIds', 'createdAt', 'updatedAt'])
         && isValidId(data.uid)
         && isValidString(data.email, 3, 200)
         && isValidString(data.displayName, 1, 120)
         && isValidString(data.phone, 0, 40)
         && data.role in ['super_admin', 'shop_owner', 'shop_staff', 'customer']
         && (data.tenantId == '' || isValidId(data.tenantId))
+        && isOptStringList(data, 'authorizedTenantIds', 20)
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
     }
@@ -159,7 +218,7 @@ service cloud.firestore {
 
     function isValidEncryptedSecret(data) {
       return data.keys().hasAll(['provider', 'ciphertext', 'iv', 'tag', 'updatedBy', 'updatedAt'])
-        && data.keys().hasOnly(['provider', 'ciphertext', 'iv', 'tag', 'updatedBy', 'updatedAt'])
+        && data.keys().size() == 6
         && isValidString(data.provider, 1, 40)
         && isValidString(data.ciphertext, 1, 4096)
         && isValidString(data.iv, 1, 128)
@@ -244,10 +303,7 @@ service cloud.firestore {
           'titleSw', 'titleEn', 'summarySw', 'summaryEn', 'bodySw', 'bodyEn',
           'category', 'imageUrl', 'publishedDate', 'authorName', 'published', 'createdAt', 'updatedAt'
         ])
-        && data.keys().hasOnly([
-          'titleSw', 'titleEn', 'summarySw', 'summaryEn', 'bodySw', 'bodyEn',
-          'category', 'imageUrl', 'publishedDate', 'authorName', 'published', 'createdAt', 'updatedAt'
-        ])
+        && data.keys().size() == 13
         && isValidString(data.titleSw, 1, 180)
         && isValidString(data.titleEn, 1, 180)
         && isValidString(data.summarySw, 0, 400)
@@ -267,9 +323,7 @@ service cloud.firestore {
       return data.keys().hasAll([
           'authorName', 'roleTitle', 'businessName', 'location', 'quoteSw', 'quoteEn', 'published', 'createdAt', 'updatedAt'
         ])
-        && data.keys().hasOnly([
-          'authorName', 'roleTitle', 'businessName', 'location', 'quoteSw', 'quoteEn', 'published', 'createdAt', 'updatedAt'
-        ])
+        && data.keys().size() == 9
         && isValidString(data.authorName, 1, 120)
         && isValidString(data.roleTitle, 0, 120)
         && isValidString(data.businessName, 1, 140)
@@ -285,9 +339,7 @@ service cloud.firestore {
       return data.keys().hasAll([
           'fullName', 'email', 'phone', 'businessName', 'subject', 'message', 'language', 'status', 'adminNotes', 'createdAt'
         ])
-        && data.keys().hasOnly([
-          'fullName', 'email', 'phone', 'businessName', 'subject', 'message', 'language', 'status', 'adminNotes', 'createdAt'
-        ])
+        && data.keys().size() == 10
         && isValidString(data.fullName, 2, 120)
         && isValidString(data.email, 5, 200)
         && isValidString(data.phone, 0, 40)
@@ -310,13 +362,18 @@ service cloud.firestore {
           'name', 'tagline', 'businessType', 'ownerId', 'ownerName', 'phone', 'whatsappPhone',
           'email', 'website', 'address', 'region', 'district', 'openingHours',
           'fulfilmentMethod', 'showContactPublicly', 'servicesOffered', 'isVerified',
-          'maxStaffAccounts', 'currency', 'logoUrl', 'isPublicStorefront',
+          'maxStaffAccounts', 'enabledModules', 'departments', 'branches', 'registrationNumber',
+          'currency', 'logoUrl', 'isPublicStorefront',
           'subscriptionPlanId', 'subscriptionPlanName', 'subscriptionStatus',
           'subscriptionStartAt', 'subscriptionExpiresAt', 'createdAt', 'updatedAt'
         ])
         && isValidString(data.name, 2, 120)
         && isOptString(data, 'tagline', 180)
-        && data.businessType in ['fertility_care', 'pharmacy', 'supplement_shop', 'agro_input', 'general_retail']
+        && data.businessType in [
+          'fertility_care', 'pharmacy', 'supplement_shop', 'agro_input', 'general_retail',
+          'dispensary', 'clinic', 'dental_clinic', 'hospital',
+          'pharmacy_clinic', 'pharmacy_dental_clinic', 'hospital_pharmacy'
+        ]
         && isValidId(data.ownerId)
         && isValidString(data.ownerName, 1, 120)
         && isValidString(data.phone, 0, 40)
@@ -332,6 +389,10 @@ service cloud.firestore {
         && isOptStringList(data, 'servicesOffered', 20)
         && isOptBool(data, 'isVerified')
         && isOptIntRange(data, 'maxStaffAccounts', 1, 10000)
+        && isOptStringList(data, 'enabledModules', 24)
+        && isOptStringList(data, 'departments', 30)
+        && isOptStringList(data, 'branches', 20)
+        && isOptString(data, 'registrationNumber', 80)
         && isValidString(data.currency, 3, 10)
         && isValidString(data.logoUrl, 0, 200000)
         && data.isPublicStorefront is bool
@@ -344,27 +405,8 @@ service cloud.firestore {
         && data.updatedAt is timestamp;
     }
 
-    function isValidStaffInvite(data) {
-      return data.keys().hasAll([
-          'tenantId', 'tenantName', 'email', 'fullName', 'role',
-          'canManageSales', 'canManageInventory', 'canManageExpenses',
-          'canManageCustomers', 'canManageDebts', 'canViewReports',
-          'status', 'createdBy', 'createdAt', 'updatedAt'
-        ])
-        && data.keys().hasOnly([
-          'tenantId', 'tenantName', 'email', 'fullName', 'role',
-          'canViewDashboard', 'canManageSales', 'canManageOrders', 'canManageMarketplace',
-          'canManageInventory', 'canManageExpenses', 'canManageCustomers', 'canManageSms',
-          'canManageFollowUps', 'canManageDebts', 'canManageSavings', 'canManageSuppliers',
-          'canViewReports', 'canManageTeam', 'canViewAuditTrail', 'canManageSettings',
-          'status', 'createdBy', 'createdAt', 'updatedAt'
-        ])
-        && isValidId(data.tenantId)
-        && isValidString(data.tenantName, 1, 120)
-        && isValidString(data.email, 3, 200)
-        && isValidString(data.fullName, 1, 120)
-        && data.role in ['manager', 'pharmacist', 'cashier', 'inventory_clerk', 'accountant', 'custom']
-        && isOptBool(data, 'canViewDashboard')
+    function hasValidStaffPermissions(data) {
+      return isOptBool(data, 'canViewDashboard')
         && data.canManageSales is bool
         && isOptBool(data, 'canManageOrders')
         && isOptBool(data, 'canManageMarketplace')
@@ -380,9 +422,74 @@ service cloud.firestore {
         && isOptBool(data, 'canManageTeam')
         && isOptBool(data, 'canViewAuditTrail')
         && isOptBool(data, 'canManageSettings')
+        && isOptBool(data, 'canManagePatients')
+        && isOptBool(data, 'canManageTriage')
+        && isOptBool(data, 'canManageConsultations')
+        && isOptBool(data, 'canManageLab')
+        && isOptBool(data, 'canManageDental')
+        && isOptBool(data, 'canManageRadiology')
+        && isOptBool(data, 'canManagePrescriptions')
+        && isOptBool(data, 'canManageInpatient')
+        && isOptBool(data, 'canManageInsurance')
+        && isOptBool(data, 'canManageMedicalCatalogue');
+    }
+
+    function isValidStaffInvite(data) {
+      return data.keys().hasAll([
+          'tenantId', 'tenantName', 'email', 'fullName', 'role',
+          'canManageSales', 'canManageInventory', 'canManageExpenses',
+          'canManageCustomers', 'canManageDebts', 'canViewReports',
+          'status', 'createdBy', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'tenantId', 'tenantName', 'branchName', 'email', 'fullName', 'role',
+          'canViewDashboard', 'canManageSales', 'canManageOrders', 'canManageMarketplace',
+          'canManageInventory', 'canManageExpenses', 'canManageCustomers', 'canManageSms',
+          'canManageFollowUps', 'canManageDebts', 'canManageSavings', 'canManageSuppliers',
+          'canViewReports', 'canManageTeam', 'canViewAuditTrail', 'canManageSettings',
+          'canManagePatients', 'canManageTriage', 'canManageConsultations', 'canManageLab',
+          'canManageDental', 'canManageRadiology', 'canManagePrescriptions', 'canManageInpatient',
+          'canManageInsurance', 'canManageMedicalCatalogue',
+          'status', 'expiresAt', 'expiresAtIso', 'claimedByUid', 'claimedByEmail',
+          'claimedAtIso', 'replacedByInviteId', 'createdBy', 'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.tenantId)
+        && isValidString(data.tenantName, 1, 120)
+        && isOptString(data, 'branchName', 120)
+        && isValidString(data.email, 0, 200)
+        && isValidString(data.fullName, 1, 120)
+        && isValidStaffRole(data.role)
+        && hasValidStaffPermissions(data)
         && data.status in ['pending', 'claimed', 'revoked']
+        && (!('expiresAt' in data) || data.expiresAt == null || data.expiresAt is timestamp)
+        && isOptString(data, 'expiresAtIso', 40)
+        && isOptString(data, 'claimedByUid', 128)
+        && isOptString(data, 'claimedByEmail', 200)
+        && isOptString(data, 'claimedAtIso', 40)
+        && isOptString(data, 'replacedByInviteId', 128)
         && isValidId(data.createdBy)
         && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidStaffInvitePreview(data) {
+      return data.keys().hasAll([
+          'code', 'tenantId', 'tenantName', 'role', 'status', 'emailRestricted', 'createdBy', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'code', 'tenantId', 'tenantName', 'branchName', 'role', 'status',
+          'expiresAtIso', 'emailRestricted', 'maskedEmail', 'createdBy', 'updatedAt'
+        ])
+        && isValidId(data.code)
+        && isValidId(data.tenantId)
+        && isValidString(data.tenantName, 1, 120)
+        && isOptString(data, 'branchName', 120)
+        && isValidStaffRole(data.role)
+        && data.status in ['pending', 'claimed', 'revoked']
+        && isOptString(data, 'expiresAtIso', 40)
+        && data.emailRestricted is bool
+        && isOptString(data, 'maskedEmail', 200)
+        && isValidId(data.createdBy)
         && data.updatedAt is timestamp;
     }
 
@@ -394,11 +501,14 @@ service cloud.firestore {
           'isActive', 'createdAt', 'updatedAt'
         ])
         && data.keys().hasOnly([
-          'tenantId', 'userId', 'inviteId', 'email', 'fullName', 'role',
+          'tenantId', 'userId', 'inviteId', 'email', 'fullName', 'role', 'branchName',
           'canViewDashboard', 'canManageSales', 'canManageOrders', 'canManageMarketplace',
           'canManageInventory', 'canManageExpenses', 'canManageCustomers', 'canManageSms',
           'canManageFollowUps', 'canManageDebts', 'canManageSavings', 'canManageSuppliers',
           'canViewReports', 'canManageTeam', 'canViewAuditTrail', 'canManageSettings',
+          'canManagePatients', 'canManageTriage', 'canManageConsultations', 'canManageLab',
+          'canManageDental', 'canManageRadiology', 'canManagePrescriptions', 'canManageInpatient',
+          'canManageInsurance', 'canManageMedicalCatalogue',
           'isActive', 'createdAt', 'updatedAt'
         ])
         && data.tenantId == tenantId
@@ -406,57 +516,65 @@ service cloud.firestore {
         && (data.inviteId == '' || isValidId(data.inviteId))
         && isValidString(data.email, 3, 200)
         && isValidString(data.fullName, 1, 120)
-        && data.role in ['manager', 'pharmacist', 'cashier', 'inventory_clerk', 'accountant', 'custom']
-        && isOptBool(data, 'canViewDashboard')
-        && data.canManageSales is bool
-        && isOptBool(data, 'canManageOrders')
-        && isOptBool(data, 'canManageMarketplace')
-        && data.canManageInventory is bool
-        && data.canManageExpenses is bool
-        && data.canManageCustomers is bool
-        && isOptBool(data, 'canManageSms')
-        && isOptBool(data, 'canManageFollowUps')
-        && data.canManageDebts is bool
-        && isOptBool(data, 'canManageSavings')
-        && isOptBool(data, 'canManageSuppliers')
-        && data.canViewReports is bool
-        && isOptBool(data, 'canManageTeam')
-        && isOptBool(data, 'canViewAuditTrail')
-        && isOptBool(data, 'canManageSettings')
+        && isValidStaffRole(data.role)
+        && isOptString(data, 'branchName', 120)
+        && hasValidStaffPermissions(data)
         && data.isActive is bool
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
     }
 
     function optPermMatches(data, inv, key) {
-      return (!(key in data) && !(key in inv))
-        || (key in data && key in inv && data[key] == inv[key])
-        || (key in data && !(key in inv) && data[key] == false);
+      return data.get(key, false) == inv.get(key, false);
+    }
+
+    function inviteEmailMatches(inv) {
+      return inv.email == ''
+        || (request.auth.token.email is string && inv.email.lower() == request.auth.token.email.lower());
+    }
+
+    function inviteNotExpired(inv) {
+      return !('expiresAt' in inv) || inv.expiresAt == null || inv.expiresAt > request.time;
+    }
+
+    function inviteDataMatches(data, tenantId, inv) {
+      return inv.tenantId == tenantId
+        && inviteEmailMatches(inv)
+        && inviteNotExpired(inv)
+        && inv.status == 'pending'
+        && data.role == inv.role
+        && data.canManageSales == inv.canManageSales
+        && data.canManageInventory == inv.canManageInventory
+        && data.canManageExpenses == inv.canManageExpenses
+        && data.canManageCustomers == inv.canManageCustomers
+        && data.canManageDebts == inv.canManageDebts
+        && data.canViewReports == inv.canViewReports
+        && optPermMatches(data, inv, 'canViewDashboard')
+        && optPermMatches(data, inv, 'canManageOrders')
+        && optPermMatches(data, inv, 'canManageMarketplace')
+        && optPermMatches(data, inv, 'canManageSms')
+        && optPermMatches(data, inv, 'canManageFollowUps')
+        && optPermMatches(data, inv, 'canManageSavings')
+        && optPermMatches(data, inv, 'canManageSuppliers')
+        && optPermMatches(data, inv, 'canManageTeam')
+        && optPermMatches(data, inv, 'canViewAuditTrail')
+        && optPermMatches(data, inv, 'canManageSettings')
+        && optPermMatches(data, inv, 'canManagePatients')
+        && optPermMatches(data, inv, 'canManageTriage')
+        && optPermMatches(data, inv, 'canManageConsultations')
+        && optPermMatches(data, inv, 'canManageLab')
+        && optPermMatches(data, inv, 'canManageDental')
+        && optPermMatches(data, inv, 'canManageRadiology')
+        && optPermMatches(data, inv, 'canManagePrescriptions')
+        && optPermMatches(data, inv, 'canManageInpatient')
+        && optPermMatches(data, inv, 'canManageInsurance')
+        && optPermMatches(data, inv, 'canManageMedicalCatalogue');
     }
 
     function matchesPendingInvite(data, tenantId) {
       return isValidId(data.inviteId)
         && exists(/databases/$(database)/documents/staffInvites/$(data.inviteId))
-        && get(/databases/$(database)/documents/staffInvites/$(data.inviteId)).data.tenantId == tenantId
-        && get(/databases/$(database)/documents/staffInvites/$(data.inviteId)).data.email == request.auth.token.email
-        && get(/databases/$(database)/documents/staffInvites/$(data.inviteId)).data.status == 'pending'
-        && data.role == get(/databases/$(database)/documents/staffInvites/$(data.inviteId)).data.role
-        && data.canManageSales == get(/databases/$(database)/documents/staffInvites/$(data.inviteId)).data.canManageSales
-        && data.canManageInventory == get(/databases/$(database)/documents/staffInvites/$(data.inviteId)).data.canManageInventory
-        && data.canManageExpenses == get(/databases/$(database)/documents/staffInvites/$(data.inviteId)).data.canManageExpenses
-        && data.canManageCustomers == get(/databases/$(database)/documents/staffInvites/$(data.inviteId)).data.canManageCustomers
-        && data.canManageDebts == get(/databases/$(database)/documents/staffInvites/$(data.inviteId)).data.canManageDebts
-        && data.canViewReports == get(/databases/$(database)/documents/staffInvites/$(data.inviteId)).data.canViewReports
-        && optPermMatches(data, get(/databases/$(database)/documents/staffInvites/$(data.inviteId)).data, 'canViewDashboard')
-        && optPermMatches(data, get(/databases/$(database)/documents/staffInvites/$(data.inviteId)).data, 'canManageOrders')
-        && optPermMatches(data, get(/databases/$(database)/documents/staffInvites/$(data.inviteId)).data, 'canManageMarketplace')
-        && optPermMatches(data, get(/databases/$(database)/documents/staffInvites/$(data.inviteId)).data, 'canManageSms')
-        && optPermMatches(data, get(/databases/$(database)/documents/staffInvites/$(data.inviteId)).data, 'canManageFollowUps')
-        && optPermMatches(data, get(/databases/$(database)/documents/staffInvites/$(data.inviteId)).data, 'canManageSavings')
-        && optPermMatches(data, get(/databases/$(database)/documents/staffInvites/$(data.inviteId)).data, 'canManageSuppliers')
-        && optPermMatches(data, get(/databases/$(database)/documents/staffInvites/$(data.inviteId)).data, 'canManageTeam')
-        && optPermMatches(data, get(/databases/$(database)/documents/staffInvites/$(data.inviteId)).data, 'canViewAuditTrail')
-        && optPermMatches(data, get(/databases/$(database)/documents/staffInvites/$(data.inviteId)).data, 'canManageSettings');
+        && inviteDataMatches(data, tenantId, get(/databases/$(database)/documents/staffInvites/$(data.inviteId)).data);
     }
 
     function isValidProduct(data, tenantId) {
@@ -467,7 +585,8 @@ service cloud.firestore {
         ])
         && data.keys().hasOnly([
           'tenantId', 'sku', 'name', 'brandName', 'genericName', 'strength',
-          'dosageForm', 'packaging', 'category', 'description', 'imageUrl',
+          'dosageForm', 'packaging', 'batchNumber', 'manufacturer', 'barcode',
+          'storageRequirements', 'supplierName', 'category', 'description', 'imageUrl',
           'purchasePrice', 'sellingPrice', 'stockQuantity', 'lowStockThreshold',
           'expiryDate', 'unit', 'isPublic', 'requiresPrescription', 'hideWhenOutOfStock',
           'showOutOfStock', 'sourceRecordId', 'createdBy', 'createdAt', 'updatedAt'
@@ -480,6 +599,11 @@ service cloud.firestore {
         && isOptString(data, 'strength', 80)
         && isOptString(data, 'dosageForm', 80)
         && isOptString(data, 'packaging', 100)
+        && isOptString(data, 'batchNumber', 80)
+        && isOptString(data, 'manufacturer', 120)
+        && isOptString(data, 'barcode', 80)
+        && isOptString(data, 'storageRequirements', 160)
+        && isOptString(data, 'supplierName', 120)
         && isValidString(data.category, 1, 80)
         && isValidString(data.description, 0, 800)
         && isOptString(data, 'imageUrl', 200000)
@@ -501,7 +625,7 @@ service cloud.firestore {
 
     function isValidProductCost(data, tenantId, productId) {
       return data.keys().hasAll(['tenantId', 'productId', 'buyingPrice', 'suggestedBuyingPrice', 'updatedBy', 'updatedAt'])
-        && data.keys().hasOnly(['tenantId', 'productId', 'buyingPrice', 'suggestedBuyingPrice', 'updatedBy', 'updatedAt'])
+        && data.keys().size() == 6
         && data.tenantId == tenantId
         && data.productId == productId
         && isNonNegNumber(data.buyingPrice)
@@ -517,11 +641,7 @@ service cloud.firestore {
           'strength', 'dosageForm', 'packaging', 'category', 'description', 'imageUrl',
           'sellingPrice', 'currency', 'isAvailable', 'requiresPrescription', 'unit', 'updatedAt'
         ])
-        && data.keys().hasOnly([
-          'productId', 'tenantId', 'tenantName', 'sku', 'name', 'brandName', 'genericName',
-          'strength', 'dosageForm', 'packaging', 'category', 'description', 'imageUrl',
-          'sellingPrice', 'currency', 'isAvailable', 'requiresPrescription', 'unit', 'updatedAt'
-        ])
+        && data.keys().size() == 19
         && data.productId == productId
         && data.tenantId == tenantId
         && isValidString(data.tenantName, 1, 120)
@@ -548,10 +668,7 @@ service cloud.firestore {
           'tenantId', 'productId', 'productName', 'type', 'quantityChange',
           'previousStock', 'newStock', 'reason', 'performedBy', 'performedByName', 'createdAt'
         ])
-        && data.keys().hasOnly([
-          'tenantId', 'productId', 'productName', 'type', 'quantityChange',
-          'previousStock', 'newStock', 'reason', 'performedBy', 'performedByName', 'createdAt'
-        ])
+        && data.keys().size() == 11
         && data.tenantId == tenantId
         && isValidId(data.productId)
         && isValidString(data.productName, 1, 160)
@@ -619,15 +736,17 @@ service cloud.firestore {
           'notes', 'saleDate', 'createdAt', 'updatedAt'
         ])
         && data.keys().hasOnly([
-          'tenantId', 'receiptNumber', 'orderId', 'customerId', 'customerName', 'customerPhone',
-          'customerLocation', 'items', 'itemsDescription', 'subtotal', 'discount', 'directCost',
+          'tenantId', 'receiptNumber', 'orderId', 'invoiceId', 'customerId', 'customerName', 'customerPhone',
+          'customerLocation', 'items', 'itemsDescription', 'subtotal', 'discount',
+          'vatEnabled', 'vatMode', 'vatRate', 'vatAmount', 'directCost',
           'totalAmount', 'amountPaid', 'balanceDue', 'costOfGoods', 'paymentMethod', 'payments',
           'paymentStatus', 'status', 'fulfilmentType', 'deliveryInfo', 'soldByUid', 'soldByName',
-          'notes', 'saleDate', 'sourceRecordId', 'reviewFlags', 'createdAt', 'updatedAt'
+          'notes', 'saleDate', 'lastEditedBy', 'lastEditedReason', 'sourceRecordId', 'reviewFlags', 'createdAt', 'updatedAt'
         ])
         && data.tenantId == tenantId
         && isValidString(data.receiptNumber, 1, 64)
         && (!('orderId' in data) || data.orderId == '' || isValidId(data.orderId))
+        && (!('invoiceId' in data) || data.invoiceId == '' || isValidId(data.invoiceId))
         && (data.customerId == '' || isValidId(data.customerId))
         && isValidString(data.customerName, 1, 120)
         && isOptString(data, 'customerPhone', 40)
@@ -636,12 +755,16 @@ service cloud.firestore {
         && isOptString(data, 'itemsDescription', 600)
         && isNonNegNumber(data.subtotal)
         && isNonNegNumber(data.discount)
+        && isOptBool(data, 'vatEnabled')
+        && (!('vatMode' in data) || data.vatMode in ['none', 'exclusive', 'inclusive'])
+        && (!('vatRate' in data) || (isNonNegNumber(data.vatRate) && data.vatRate <= 100))
+        && (!('vatAmount' in data) || isNonNegNumber(data.vatAmount))
         && (!('directCost' in data) || isNonNegNumber(data.directCost))
         && isNonNegNumber(data.totalAmount)
         && isNonNegNumber(data.amountPaid)
         && isNonNegNumber(data.balanceDue)
         && isNonNegNumber(data.costOfGoods)
-        && data.paymentMethod in ['cash', 'mobile_money', 'bank_transfer', 'card', 'credit', 'other']
+        && data.paymentMethod in ['cash', 'mobile_money', 'bank_transfer', 'card', 'credit', 'insurance', 'other']
         && (!('payments' in data) || isValidPaymentsList(data.payments))
         && data.paymentStatus in ['paid', 'partial', 'unpaid']
         && data.status in ['pending', 'confirmed', 'purchased', 'ready_pickup', 'ready_delivery', 'delivered', 'collected', 'completed', 'cancelled', 'unspecified']
@@ -651,6 +774,8 @@ service cloud.firestore {
         && isValidString(data.soldByName, 1, 120)
         && isValidString(data.notes, 0, 400)
         && isValidString(data.saleDate, 4, 32)
+        && isOptString(data, 'lastEditedBy', 120)
+        && isOptString(data, 'lastEditedReason', 300)
         && isOptString(data, 'sourceRecordId', 128)
         && (!('reviewFlags' in data) || (data.reviewFlags is list && data.reviewFlags.size() <= 10))
         && data.createdAt is timestamp
@@ -738,12 +863,14 @@ service cloud.firestore {
           'paymentMethod', 'reference', 'recordedByUid', 'recordedByName', 'createdAt'
         ])
         && data.keys().hasOnly([
-          'tenantId', 'debtId', 'customerId', 'customerName', 'amount',
-          'paymentMethod', 'reference', 'paidDate', 'source', 'sourceRecordId',
+          'tenantId', 'debtId', 'saleId', 'invoiceId', 'customerId', 'customerName', 'amount',
+          'paymentMethod', 'reference', 'paidDate', 'source', 'purpose', 'notes', 'status', 'sourceRecordId',
           'recordedByUid', 'recordedByName', 'createdAt'
         ])
         && data.tenantId == tenantId
         && (data.debtId == '' || isValidId(data.debtId))
+        && (!('saleId' in data) || data.saleId == '' || isValidId(data.saleId))
+        && (!('invoiceId' in data) || data.invoiceId == '' || isValidId(data.invoiceId))
         && (data.customerId == '' || isValidId(data.customerId))
         && isValidString(data.customerName, 1, 120)
         && isNonNegNumber(data.amount) && data.amount > 0
@@ -751,6 +878,9 @@ service cloud.firestore {
         && isValidString(data.reference, 0, 120)
         && isOptString(data, 'paidDate', 32)
         && (!('source' in data) || data.source in ['debt_repayment', 'sale_payment', 'advance_payment', 'imported'])
+        && (!('purpose' in data) || data.purpose in ['current_sale', 'previous_debt', 'advance_payment', 'partial_payment', 'adjustment', 'reversal'])
+        && isOptString(data, 'notes', 400)
+        && (!('status' in data) || data.status in ['active', 'reversed'])
         && isOptString(data, 'sourceRecordId', 128)
         && data.recordedByUid == request.auth.uid
         && isValidString(data.recordedByName, 1, 120)
@@ -792,11 +922,7 @@ service cloud.firestore {
           'paymentMethod', 'reference', 'transactionDate', 'itemsSummary',
           'notes', 'recordedByUid', 'recordedByName', 'createdAt'
         ])
-        && data.keys().hasOnly([
-          'tenantId', 'supplierId', 'supplierName', 'type', 'amount',
-          'paymentMethod', 'reference', 'transactionDate', 'itemsSummary',
-          'notes', 'recordedByUid', 'recordedByName', 'createdAt'
-        ])
+        && data.keys().size() == 13
         && data.tenantId == tenantId
         && isValidId(data.supplierId)
         && isValidString(data.supplierName, 1, 140)
@@ -817,10 +943,7 @@ service cloud.firestore {
           'tenantId', 'type', 'title', 'amount', 'entryDate', 'notes',
           'recordedByUid', 'createdAt', 'updatedAt'
         ])
-        && data.keys().hasOnly([
-          'tenantId', 'type', 'title', 'amount', 'entryDate', 'notes',
-          'recordedByUid', 'createdAt', 'updatedAt'
-        ])
+        && data.keys().size() == 9
         && data.tenantId == tenantId
         && data.type in ['savings', 'investment', 'capital', 'withdrawal']
         && isValidString(data.title, 1, 160)
@@ -839,12 +962,7 @@ service cloud.firestore {
           'principalReturned', 'profitReceived', 'outstandingBalance',
           'status', 'notes', 'documentUrl', 'createdBy', 'createdAt', 'updatedAt'
         ])
-        && data.keys().hasOnly([
-          'tenantId', 'name', 'description', 'account', 'contributionAmount',
-          'dateContributed', 'expectedReturnDate', 'amountExpected',
-          'principalReturned', 'profitReceived', 'outstandingBalance',
-          'status', 'notes', 'documentUrl', 'createdBy', 'createdAt', 'updatedAt'
-        ])
+        && data.keys().size() == 17
         && data.tenantId == tenantId
         && isValidString(data.name, 1, 160)
         && isValidString(data.description, 0, 400)
@@ -870,11 +988,7 @@ service cloud.firestore {
           'principalPortion', 'profitPortion', 'transactionDate', 'notes',
           'recordedByUid', 'recordedByName', 'createdAt'
         ])
-        && data.keys().hasOnly([
-          'tenantId', 'activityId', 'activityName', 'type', 'account', 'amount',
-          'principalPortion', 'profitPortion', 'transactionDate', 'notes',
-          'recordedByUid', 'recordedByName', 'createdAt'
-        ])
+        && data.keys().size() == 13
         && data.tenantId == tenantId
         && isValidId(data.activityId)
         && isValidString(data.activityName, 1, 160)
@@ -898,18 +1012,24 @@ service cloud.firestore {
         ])
         && data.keys().hasOnly([
           'tenantId', 'customerId', 'customerName', 'customerPhone', 'dueDate',
-          'status', 'reason', 'recommendedAction', 'lastVisitDate',
+          'scheduledTime', 'status', 'reason', 'recommendedAction',
+          'recommendedActionCode', 'legacyRecommendedAction', 'lastVisitDate',
           'previousPurchasesSummary', 'customerNotes', 'conversations',
-          'assignedToUid', 'assignedToName', 'createdBy', 'createdAt', 'updatedAt'
+          'assignedToUid', 'assignedToName', 'completedByUid', 'completedByName',
+          'completedAtIso', 'escalatedToOwnerAt', 'escalatedByName', 'escalationNotes',
+          'closedReason', 'createdBy', 'createdAt', 'updatedAt'
         ])
         && data.tenantId == tenantId
         && (data.customerId == '' || isValidId(data.customerId))
         && isValidString(data.customerName, 1, 120)
         && isValidString(data.customerPhone, 0, 40)
         && isValidString(data.dueDate, 4, 32)
-        && data.status in ['overdue', 'due_today', 'upcoming', 'interested', 'contacted', 'completed']
+        && isOptString(data, 'scheduledTime', 16)
+        && data.status in ['overdue', 'due_today', 'upcoming', 'interested', 'contacted', 'completed', 'no_further_action']
         && isValidString(data.reason, 1, 300)
         && isValidString(data.recommendedAction, 0, 300)
+        && (!('recommendedActionCode' in data) || isValidFollowUpActionCode(data.recommendedActionCode))
+        && isOptString(data, 'legacyRecommendedAction', 300)
         && isOptString(data, 'lastVisitDate', 32)
         && isOptString(data, 'previousPurchasesSummary', 300)
         && isOptString(data, 'customerNotes', 600)
@@ -917,6 +1037,13 @@ service cloud.firestore {
         && (data.conversations.size() == 0 || data.conversations[0] is map)
         && isOptString(data, 'assignedToUid', 128)
         && isOptString(data, 'assignedToName', 120)
+        && isOptString(data, 'completedByUid', 128)
+        && isOptString(data, 'completedByName', 120)
+        && isOptString(data, 'completedAtIso', 40)
+        && isOptString(data, 'escalatedToOwnerAt', 40)
+        && isOptString(data, 'escalatedByName', 120)
+        && isOptString(data, 'escalationNotes', 400)
+        && isOptString(data, 'closedReason', 120)
         && isValidId(data.createdBy)
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
@@ -947,7 +1074,7 @@ service cloud.firestore {
         && isNonNegNumber(data.estimatedCost)
         && data.deliveredCount is int && data.deliveredCount >= 0
         && data.failedCount is int && data.failedCount >= 0
-        && data.status in ['draft', 'scheduled', 'sent', 'partial', 'failed']
+        && data.status in ['draft', 'scheduled', 'submitted', 'sent', 'partial', 'failed']
         && isOptString(data, 'scheduledFor', 60)
         && isOptString(data, 'errorSummary', 400)
         && data.createdByUid == request.auth.uid
@@ -978,6 +1105,17 @@ service cloud.firestore {
         && data.updatedAt is timestamp;
     }
 
+    function isValidTemplateCategory(cat) {
+      return cat in [
+        'patient_follow_up', 'dosage_day_10', 'dosage_day_20', 'dosage_day_30',
+        'registered_non_purchaser', 'thank_you', 'payment_received', 'debt_reminder',
+        'outstanding_balance', 'proforma_invoice', 'invoice', 'sales_receipt',
+        'order_confirmation', 'order_status_update', 'subscription_expiry',
+        'subscription_confirmed', 'general', 'promotional',
+        'follow_up', 'check_in', 'broadcast'
+      ];
+    }
+
     function isValidCommunication(data, tenantId) {
       return data.keys().hasAll([
           'tenantId', 'customerId', 'customerName', 'customerPhone',
@@ -985,17 +1123,24 @@ service cloud.firestore {
         ])
         && data.keys().hasOnly([
           'tenantId', 'customerId', 'customerName', 'customerPhone',
-          'channel', 'category', 'message', 'status', 'sentByUid', 'createdAt'
+          'channel', 'category', 'message', 'status', 'senderId',
+          'providerMessageId', 'providerResponse', 'sentByUid',
+          'approvedByName', 'deliveryError', 'createdAt'
         ])
         && data.tenantId == tenantId
         && (data.customerId == '' || isValidId(data.customerId))
         && isValidString(data.customerName, 1, 120)
         && isValidString(data.customerPhone, 0, 40)
         && data.channel in ['whatsapp', 'sms']
-        && data.category in ['follow_up', 'debt_reminder', 'check_in', 'broadcast']
+        && isValidTemplateCategory(data.category)
         && isValidString(data.message, 1, 1200)
-        && data.status in ['sent', 'logged', 'failed']
+        && data.status in ['pending', 'processing', 'submitted', 'delivered', 'sent', 'logged', 'failed', 'rejected']
+        && isOptString(data, 'senderId', 40)
+        && isOptString(data, 'providerMessageId', 160)
+        && isOptString(data, 'providerResponse', 600)
         && data.sentByUid == request.auth.uid
+        && isOptString(data, 'approvedByName', 120)
+        && isOptString(data, 'deliveryError', 300)
         && data.createdAt is timestamp;
     }
 
@@ -1004,12 +1149,15 @@ service cloud.firestore {
           'tenantId', 'name', 'category', 'body', 'createdBy', 'createdAt', 'updatedAt'
         ])
         && data.keys().hasOnly([
-          'tenantId', 'name', 'category', 'body', 'createdBy', 'createdAt', 'updatedAt'
+          'tenantId', 'name', 'category', 'body', 'bodySw', 'bodyEn', 'isActive', 'createdBy', 'createdAt', 'updatedAt'
         ])
         && data.tenantId == tenantId
         && isValidString(data.name, 1, 100)
-        && data.category in ['follow_up', 'debt_reminder', 'check_in', 'broadcast']
+        && isValidTemplateCategory(data.category)
         && isValidString(data.body, 1, 1200)
+        && isOptString(data, 'bodySw', 1200)
+        && isOptString(data, 'bodyEn', 1200)
+        && isOptBool(data, 'isActive')
         && isValidId(data.createdBy)
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
@@ -1022,7 +1170,8 @@ service cloud.firestore {
         ])
         && data.keys().hasOnly([
           'tenantId', 'whatsappProvider', 'whatsappPhoneNumberId', 'whatsappBusinessAccountId',
-          'senderDisplayName', 'receiptFooter', 'defaultTaxRate', 'followUpDays', 'showOutOfStock', 'updatedAt'
+          'senderDisplayName', 'receiptFooter', 'defaultTaxRate', 'followUpDays',
+          'showOutOfStock', 'hiddenExpenseCategories', 'updatedAt'
         ])
         && data.tenantId == tenantId
         && data.whatsappProvider in ['whatsapp_cloud_api', 'twilio', 'wa_me_direct']
@@ -1033,6 +1182,7 @@ service cloud.firestore {
         && isNonNegNumber(data.defaultTaxRate) && data.defaultTaxRate <= 100
         && data.followUpDays is int && data.followUpDays >= 0 && data.followUpDays <= 365
         && isOptBool(data, 'showOutOfStock')
+        && isOptStringList(data, 'hiddenExpenseCategories', 50)
         && data.updatedAt is timestamp;
     }
 
@@ -1180,10 +1330,7 @@ service cloud.firestore {
           'tenantId', 'tenantName', 'submittedByUid', 'submittedByEmail', 'subject',
           'message', 'priority', 'status', 'adminReply', 'createdAt', 'updatedAt'
         ])
-        && data.keys().hasOnly([
-          'tenantId', 'tenantName', 'submittedByUid', 'submittedByEmail', 'subject',
-          'message', 'priority', 'status', 'adminReply', 'createdAt', 'updatedAt'
-        ])
+        && data.keys().size() == 11
         && isValidId(data.tenantId)
         && isValidString(data.tenantName, 1, 120)
         && isValidId(data.submittedByUid)
@@ -1199,13 +1346,802 @@ service cloud.firestore {
 
     function isValidPlatformNotification(data) {
       return data.keys().hasAll(['title', 'message', 'targetTenantId', 'severity', 'createdBy', 'createdAt'])
-        && data.keys().hasOnly(['title', 'message', 'targetTenantId', 'severity', 'createdBy', 'createdAt'])
+        && data.keys().size() == 6
         && isValidString(data.title, 1, 140)
         && isValidString(data.message, 1, 800)
         && (data.targetTenantId == 'all' || isValidId(data.targetTenantId))
         && data.severity in ['info', 'warning', 'urgent']
         && isValidId(data.createdBy)
         && data.createdAt is timestamp;
+    }
+
+    function isValidExpenseCategory(data, tenantId) {
+      return data.keys().hasAll(['tenantId', 'name', 'description', 'isActive', 'createdBy', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['tenantId', 'name', 'description', 'isActive', 'isSystem', 'createdBy', 'createdAt', 'updatedAt'])
+        && data.tenantId == tenantId
+        && isValidString(data.name, 1, 80)
+        && isValidString(data.description, 0, 300)
+        && data.isActive is bool
+        && isOptBool(data, 'isSystem')
+        && isValidId(data.createdBy)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidDosageFollowUp(data, tenantId) {
+      return data.keys().hasAll([
+          'tenantId', 'customerId', 'patientName', 'phone', 'productName', 'dosageDate',
+          'notes', 'responsibleStaffUid', 'responsibleStaffName', 'consentGiven',
+          'preferredChannel', 'milestones', 'createdBy', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'tenantId', 'customerId', 'patientName', 'phone', 'productId', 'productName', 'dosageDate',
+          'notes', 'responsibleStaffUid', 'responsibleStaffName', 'consentGiven',
+          'preferredChannel', 'milestones', 'createdBy', 'createdAt', 'updatedAt'
+        ])
+        && data.tenantId == tenantId
+        && (data.customerId == '' || isValidId(data.customerId))
+        && isValidString(data.patientName, 1, 120)
+        && isValidString(data.phone, 0, 40)
+        && (!('productId' in data) || data.productId == '' || isValidId(data.productId))
+        && isValidString(data.productName, 1, 160)
+        && isValidString(data.dosageDate, 4, 32)
+        && isValidString(data.notes, 0, 600)
+        && (data.responsibleStaffUid == '' || isValidId(data.responsibleStaffUid))
+        && isValidString(data.responsibleStaffName, 1, 120)
+        && data.consentGiven is bool
+        && data.preferredChannel in ['whatsapp', 'sms', 'call']
+        && data.milestones is map
+        && data.milestones.keys().hasAll(['day_10', 'day_20', 'day_30'])
+        && isValidId(data.createdBy)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidNoPurchaseFollowUp(data, tenantId) {
+      return data.keys().hasAll([
+          'tenantId', 'customerId', 'customerName', 'phone', 'registeredAt',
+          'dueAt', 'status', 'messageBody', 'channel', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'tenantId', 'customerId', 'customerName', 'phone', 'registeredAt',
+          'dueAt', 'status', 'messageBody', 'channel', 'approvedByUid',
+          'approvedByName', 'handledAt', 'deliveryStatus', 'createdAt', 'updatedAt'
+        ])
+        && data.tenantId == tenantId
+        && isValidId(data.customerId)
+        && isValidString(data.customerName, 1, 120)
+        && isValidString(data.phone, 0, 40)
+        && isValidString(data.registeredAt, 4, 40)
+        && isValidString(data.dueAt, 4, 40)
+        && data.status in ['pending', 'approved_sent', 'dismissed', 'auto_closed_purchased']
+        && isValidString(data.messageBody, 1, 1200)
+        && data.channel in ['whatsapp', 'sms']
+        && (!('approvedByUid' in data) || data.approvedByUid == '' || isValidId(data.approvedByUid))
+        && isOptString(data, 'approvedByName', 120)
+        && isOptString(data, 'handledAt', 40)
+        && isOptString(data, 'deliveryStatus', 40)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidBillingDocument(data, tenantId) {
+      return data.keys().hasAll([
+          'tenantId', 'docType', 'docNumber', 'customerId', 'customerName',
+          'customerPhone', 'customerAddress', 'items', 'subtotal', 'discount',
+          'vatEnabled', 'vatMode', 'vatRate', 'vatAmount', 'totalAmount',
+          'amountPaid', 'balanceDue', 'status', 'issueDate', 'dueDate',
+          'validUntil', 'paymentInstructions', 'payments', 'notes', 'isTraFiscal',
+          'createdByUid', 'createdByName', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'tenantId', 'docType', 'docNumber', 'linkedProformaId', 'linkedInvoiceId', 'linkedSaleId',
+          'customerId', 'customerName', 'customerPhone', 'customerAddress', 'items', 'subtotal',
+          'discount', 'vatEnabled', 'vatMode', 'vatRate', 'vatAmount', 'totalAmount',
+          'amountPaid', 'balanceDue', 'status', 'issueDate', 'dueDate', 'validUntil',
+          'paymentInstructions', 'payments', 'notes', 'isTraFiscal',
+          'createdByUid', 'createdByName', 'createdAt', 'updatedAt'
+        ])
+        && data.tenantId == tenantId
+        && data.docType in ['proforma', 'invoice', 'receipt']
+        && isValidString(data.docNumber, 1, 64)
+        && (!('linkedProformaId' in data) || data.linkedProformaId == '' || isValidId(data.linkedProformaId))
+        && (!('linkedInvoiceId' in data) || data.linkedInvoiceId == '' || isValidId(data.linkedInvoiceId))
+        && (!('linkedSaleId' in data) || data.linkedSaleId == '' || isValidId(data.linkedSaleId))
+        && (data.customerId == '' || isValidId(data.customerId))
+        && isValidString(data.customerName, 1, 120)
+        && isValidString(data.customerPhone, 0, 40)
+        && isValidString(data.customerAddress, 0, 240)
+        && isValidLineItemsList(data.items)
+        && isNonNegNumber(data.subtotal)
+        && isNonNegNumber(data.discount)
+        && data.vatEnabled is bool
+        && data.vatMode in ['none', 'exclusive', 'inclusive']
+        && isNonNegNumber(data.vatRate) && data.vatRate <= 100
+        && isNonNegNumber(data.vatAmount)
+        && isNonNegNumber(data.totalAmount)
+        && isNonNegNumber(data.amountPaid)
+        && isNonNegNumber(data.balanceDue)
+        && data.status in ['draft', 'issued', 'partially_paid', 'paid', 'overdue', 'cancelled']
+        && isValidString(data.issueDate, 4, 32)
+        && isValidString(data.dueDate, 0, 32)
+        && isValidString(data.validUntil, 0, 32)
+        && isValidString(data.paymentInstructions, 0, 400)
+        && isValidPaymentsList(data.payments)
+        && isValidString(data.notes, 0, 500)
+        && data.isTraFiscal == false
+        && isValidId(data.createdByUid)
+        && isValidString(data.createdByName, 1, 120)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidLoginAd(data) {
+      return data.keys().hasAll([
+          'advertiserName', 'campaignTitle', 'tagline', 'mediaType', 'mediaUrl',
+          'animationStyle', 'ctaText', 'ctaUrl', 'paymentAmount', 'currency',
+          'paymentStatus', 'approvalStatus', 'isActive', 'priority',
+          'startDate', 'expiryDate', 'createdBy', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().size() == 19
+        && isValidString(data.advertiserName, 1, 120)
+        && isValidString(data.campaignTitle, 1, 140)
+        && isValidString(data.tagline, 0, 300)
+        && data.mediaType in ['image', 'video']
+        && isValidString(data.mediaUrl, 1, 450000)
+        && data.animationStyle in ['fade', 'slide', 'zoom', 'ken_burns', 'slide_fade', 'pulse_glow']
+        && isValidString(data.ctaText, 0, 60)
+        && isValidString(data.ctaUrl, 0, 300)
+        && isNonNegNumber(data.paymentAmount)
+        && isValidString(data.currency, 3, 10)
+        && data.paymentStatus in ['paid', 'pending', 'unpaid']
+        && data.approvalStatus in ['approved', 'pending', 'rejected']
+        && data.isActive is bool
+        && data.priority is int && data.priority >= 0 && data.priority <= 1000
+        && isValidString(data.startDate, 4, 32)
+        && isValidString(data.expiryDate, 4, 32)
+        && isValidId(data.createdBy)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    // =========================================================
+    // HEALTHCARE ERP VALIDATORS (CLINIC, PHARMACY, LAB, DENTAL, RADIOLOGY, HOSPITAL, INSURANCE)
+    // =========================================================
+
+    function isValidPatient(data, tenantId) {
+      return data.keys().hasAll([
+          'tenantId', 'patientNumber', 'fullName', 'dateOfBirth', 'sex', 'phone',
+          'address', 'emergencyContactName', 'emergencyContactPhone',
+          'allergies', 'chronicConditions', 'medicalHistory', 'registrationDate',
+          'createdBy', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'tenantId', 'patientNumber', 'fullName', 'dateOfBirth', 'sex', 'phone',
+          'altPhone', 'email', 'address', 'emergencyContactName', 'emergencyContactPhone',
+          'nextOfKinName', 'nextOfKinRelation', 'bloodGroup', 'allergies',
+          'chronicConditions', 'medicalHistory', 'insurerId', 'insurerName',
+          'insuranceMembershipNo', 'insuranceMemberType', 'insuranceValidUntil',
+          'insuranceCoverageCategory', 'insuranceVerificationStatus',
+          'linkedUserUid', 'registrationDate', 'isDemo', 'createdBy', 'createdAt', 'updatedAt'
+        ])
+        && data.tenantId == tenantId
+        && isValidString(data.patientNumber, 2, 64)
+        && isValidString(data.fullName, 1, 140)
+        && isValidString(data.dateOfBirth, 0, 32)
+        && data.sex in ['male', 'female', 'other']
+        && isValidString(data.phone, 0, 40)
+        && isOptString(data, 'altPhone', 40)
+        && isOptString(data, 'email', 200)
+        && isValidString(data.address, 0, 240)
+        && isValidString(data.emergencyContactName, 0, 120)
+        && isValidString(data.emergencyContactPhone, 0, 40)
+        && isOptString(data, 'nextOfKinName', 120)
+        && isOptString(data, 'nextOfKinRelation', 60)
+        && isOptString(data, 'bloodGroup', 16)
+        && isValidString(data.allergies, 0, 600)
+        && isValidString(data.chronicConditions, 0, 600)
+        && isValidString(data.medicalHistory, 0, 1200)
+        && isOptId(data, 'insurerId')
+        && isOptString(data, 'insurerName', 120)
+        && isOptString(data, 'insuranceMembershipNo', 80)
+        && (!('insuranceMemberType' in data) || data.insuranceMemberType in ['principal', 'dependant'])
+        && isOptString(data, 'insuranceValidUntil', 32)
+        && isOptString(data, 'insuranceCoverageCategory', 80)
+        && (!('insuranceVerificationStatus' in data) || data.insuranceVerificationStatus in ['unverified', 'verified', 'expired', 'rejected'])
+        && isOptId(data, 'linkedUserUid')
+        && isValidString(data.registrationDate, 4, 32)
+        && isOptBool(data, 'isDemo')
+        && isValidId(data.createdBy)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidAppointment(data, tenantId) {
+      return data.keys().hasAll([
+          'tenantId', 'patientId', 'patientNumber', 'patientName', 'patientPhone',
+          'department', 'visitType', 'queueNumber', 'appointmentDate', 'appointmentTime',
+          'reason', 'status', 'priority', 'createdBy', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'tenantId', 'patientId', 'patientNumber', 'patientName', 'patientPhone',
+          'linkedPatientUid', 'department', 'doctorUid', 'doctorName', 'visitType',
+          'queueNumber', 'appointmentDate', 'appointmentTime', 'reason', 'status',
+          'priority', 'smsReminderSent', 'createdBy', 'createdAt', 'updatedAt'
+        ])
+        && data.tenantId == tenantId
+        && isValidId(data.patientId)
+        && isValidString(data.patientNumber, 1, 64)
+        && isValidString(data.patientName, 1, 140)
+        && isValidString(data.patientPhone, 0, 40)
+        && isOptId(data, 'linkedPatientUid')
+        && isValidString(data.department, 1, 80)
+        && isOptId(data, 'doctorUid')
+        && isOptString(data, 'doctorName', 120)
+        && data.visitType in ['appointment', 'walk_in', 'follow_up', 'emergency']
+        && isValidString(data.queueNumber, 1, 32)
+        && isValidString(data.appointmentDate, 4, 32)
+        && isValidString(data.appointmentTime, 0, 32)
+        && isValidString(data.reason, 0, 400)
+        && data.status in ['scheduled', 'waiting', 'triaged', 'in_consultation', 'completed', 'missed', 'rescheduled', 'cancelled']
+        && data.priority in ['normal', 'urgent', 'emergency']
+        && isOptBool(data, 'smsReminderSent')
+        && isValidId(data.createdBy)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidTriageRecord(data, tenantId) {
+      return data.keys().hasAll([
+          'tenantId', 'patientId', 'patientName', 'weightKg', 'heightCm', 'bmi',
+          'bpSystolic', 'bpDiastolic', 'temperatureC', 'pulseBpm', 'respiratoryRate',
+          'spo2Percent', 'chiefComplaints', 'allergiesVerified', 'criticalFlags',
+          'notes', 'recordedByUid', 'recordedByName', 'recordedAtIso', 'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'tenantId', 'patientId', 'patientName', 'appointmentId', 'weightKg', 'heightCm',
+          'bmi', 'bpSystolic', 'bpDiastolic', 'temperatureC', 'pulseBpm', 'respiratoryRate',
+          'spo2Percent', 'bloodGlucoseMmol', 'chiefComplaints', 'allergiesVerified',
+          'criticalFlags', 'notes', 'recordedByUid', 'recordedByName', 'recordedAtIso', 'createdAt'
+        ])
+        && data.tenantId == tenantId
+        && isValidId(data.patientId)
+        && isValidString(data.patientName, 1, 140)
+        && isOptId(data, 'appointmentId')
+        && isNonNegNumber(data.weightKg)
+        && isNonNegNumber(data.heightCm)
+        && isNonNegNumber(data.bmi)
+        && isNonNegNumber(data.bpSystolic)
+        && isNonNegNumber(data.bpDiastolic)
+        && isNonNegNumber(data.temperatureC)
+        && isNonNegNumber(data.pulseBpm)
+        && isNonNegNumber(data.respiratoryRate)
+        && isNonNegNumber(data.spo2Percent)
+        && isOptNonNeg(data, 'bloodGlucoseMmol')
+        && isValidString(data.chiefComplaints, 0, 600)
+        && isValidString(data.allergiesVerified, 0, 400)
+        && isOptStringList(data, 'criticalFlags', 20)
+        && isValidString(data.notes, 0, 800)
+        && data.recordedByUid == request.auth.uid
+        && isValidString(data.recordedByName, 1, 120)
+        && isValidString(data.recordedAtIso, 4, 48)
+        && data.createdAt is timestamp;
+    }
+
+    function isValidConsultation(data, tenantId) {
+      return data.keys().hasAll([
+          'tenantId', 'patientId', 'patientNumber', 'patientName', 'department',
+          'doctorUid', 'doctorName', 'chiefComplaint', 'historyOfPresentIllness',
+          'examinationFindings', 'diagnosis', 'treatmentPlan', 'status',
+          'amendments', 'consultationFee', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'tenantId', 'patientId', 'patientNumber', 'patientName', 'appointmentId',
+          'triageId', 'department', 'doctorUid', 'doctorName', 'chiefComplaint',
+          'historyOfPresentIllness', 'examinationFindings', 'diagnosis', 'icdCode',
+          'treatmentPlan', 'followUpDate', 'referralNotes', 'referredTo', 'status',
+          'finalizedAtIso', 'amendments', 'consultationFee', 'createdAt', 'updatedAt'
+        ])
+        && data.tenantId == tenantId
+        && isValidId(data.patientId)
+        && isValidString(data.patientNumber, 1, 64)
+        && isValidString(data.patientName, 1, 140)
+        && isOptId(data, 'appointmentId')
+        && isOptId(data, 'triageId')
+        && isValidString(data.department, 1, 80)
+        && isValidId(data.doctorUid)
+        && isValidString(data.doctorName, 1, 120)
+        && isValidString(data.chiefComplaint, 0, 600)
+        && isValidString(data.historyOfPresentIllness, 0, 2000)
+        && isValidString(data.examinationFindings, 0, 2000)
+        && isValidString(data.diagnosis, 0, 600)
+        && isOptString(data, 'icdCode', 40)
+        && isValidString(data.treatmentPlan, 0, 2000)
+        && isOptString(data, 'followUpDate', 32)
+        && isOptString(data, 'referralNotes', 1000)
+        && isOptString(data, 'referredTo', 160)
+        && data.status in ['draft', 'finalized']
+        && isOptString(data, 'finalizedAtIso', 48)
+        && data.amendments is list && data.amendments.size() <= 30
+        && (data.amendments.size() == 0 || data.amendments[0] is map)
+        && isNonNegNumber(data.consultationFee)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidPrescription(data, tenantId) {
+      return data.keys().hasAll([
+          'tenantId', 'prescriptionNumber', 'patientId', 'patientNumber', 'patientName',
+          'patientPhone', 'prescribedByUid', 'prescribedByName', 'department', 'items',
+          'status', 'totalAmount', 'notes', 'modifications', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'tenantId', 'prescriptionNumber', 'patientId', 'patientNumber', 'patientName',
+          'patientPhone', 'linkedPatientUid', 'consultationId', 'prescribedByUid',
+          'prescribedByName', 'department', 'items', 'status', 'dispensedByUid',
+          'dispensedByName', 'dispensedAtIso', 'linkedSaleId', 'totalAmount',
+          'notes', 'modifications', 'createdAt', 'updatedAt'
+        ])
+        && data.tenantId == tenantId
+        && isValidString(data.prescriptionNumber, 1, 64)
+        && isValidId(data.patientId)
+        && isValidString(data.patientNumber, 1, 64)
+        && isValidString(data.patientName, 1, 140)
+        && isValidString(data.patientPhone, 0, 40)
+        && isOptId(data, 'linkedPatientUid')
+        && isOptId(data, 'consultationId')
+        && isValidId(data.prescribedByUid)
+        && isValidString(data.prescribedByName, 1, 120)
+        && isValidString(data.department, 1, 80)
+        && data.items is list && data.items.size() >= 1 && data.items.size() <= 40 && data.items[0] is map
+        && data.status in ['pending', 'verified', 'partially_dispensed', 'dispensed', 'cancelled']
+        && isOptId(data, 'dispensedByUid')
+        && isOptString(data, 'dispensedByName', 120)
+        && isOptString(data, 'dispensedAtIso', 48)
+        && isOptId(data, 'linkedSaleId')
+        && isNonNegNumber(data.totalAmount)
+        && isValidString(data.notes, 0, 800)
+        && data.modifications is list && data.modifications.size() <= 30
+        && (data.modifications.size() == 0 || data.modifications[0] is map)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidLabTest(data, tenantId) {
+      return data.keys().hasAll([
+          'tenantId', 'code', 'name', 'category', 'sampleType', 'preparationInstructions',
+          'referenceRange', 'unit', 'price', 'turnaroundHours', 'isActive',
+          'createdBy', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().size() == 14
+        && data.tenantId == tenantId
+        && isValidString(data.code, 1, 40)
+        && isValidString(data.name, 1, 140)
+        && isValidString(data.category, 1, 80)
+        && isValidString(data.sampleType, 1, 80)
+        && isValidString(data.preparationInstructions, 0, 500)
+        && isValidString(data.referenceRange, 0, 200)
+        && isValidString(data.unit, 0, 40)
+        && isNonNegNumber(data.price)
+        && isNonNegNumber(data.turnaroundHours)
+        && data.isActive is bool
+        && isValidId(data.createdBy)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidLabOrder(data, tenantId) {
+      return data.keys().hasAll([
+          'tenantId', 'orderNumber', 'patientId', 'patientNumber', 'patientName',
+          'testId', 'testCode', 'testName', 'sampleType', 'referenceRange', 'unit',
+          'price', 'status', 'priority', 'requestedByUid', 'requestedByName',
+          'resultValue', 'resultInterpretation', 'isCriticalResult', 'billingStatus',
+          'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'tenantId', 'orderNumber', 'patientId', 'patientNumber', 'patientName',
+          'linkedPatientUid', 'consultationId', 'testId', 'testCode', 'testName',
+          'sampleType', 'referenceRange', 'unit', 'price', 'status', 'priority',
+          'requestedByUid', 'requestedByName', 'sampleCollectedBy', 'sampleCollectedAtIso',
+          'rejectionReason', 'resultValue', 'resultInterpretation', 'isCriticalResult',
+          'enteredByUid', 'enteredByName', 'enteredAtIso', 'verifiedByUid',
+          'verifiedByName', 'verifiedAtIso', 'billingStatus', 'createdAt', 'updatedAt'
+        ])
+        && data.tenantId == tenantId
+        && isValidString(data.orderNumber, 1, 64)
+        && isValidId(data.patientId)
+        && isValidString(data.patientNumber, 1, 64)
+        && isValidString(data.patientName, 1, 140)
+        && isOptId(data, 'linkedPatientUid')
+        && isOptId(data, 'consultationId')
+        && (data.testId == '' || isValidId(data.testId))
+        && isValidString(data.testCode, 0, 40)
+        && isValidString(data.testName, 1, 140)
+        && isValidString(data.sampleType, 0, 80)
+        && isValidString(data.referenceRange, 0, 200)
+        && isValidString(data.unit, 0, 40)
+        && isNonNegNumber(data.price)
+        && data.status in ['requested', 'sample_collected', 'in_progress', 'results_entered', 'verified', 'rejected']
+        && data.priority in ['routine', 'urgent', 'stat']
+        && isValidId(data.requestedByUid)
+        && isValidString(data.requestedByName, 1, 120)
+        && isOptString(data, 'sampleCollectedBy', 120)
+        && isOptString(data, 'sampleCollectedAtIso', 48)
+        && isOptString(data, 'rejectionReason', 400)
+        && isValidString(data.resultValue, 0, 600)
+        && isValidString(data.resultInterpretation, 0, 1200)
+        && data.isCriticalResult is bool
+        && isOptId(data, 'enteredByUid')
+        && isOptString(data, 'enteredByName', 120)
+        && isOptString(data, 'enteredAtIso', 48)
+        && isOptId(data, 'verifiedByUid')
+        && isOptString(data, 'verifiedByName', 120)
+        && isOptString(data, 'verifiedAtIso', 48)
+        && data.billingStatus in ['unbilled', 'billed', 'paid', 'insurance_claimed']
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidDentalRecord(data, tenantId) {
+      return data.keys().hasAll([
+          'tenantId', 'patientId', 'patientNumber', 'patientName', 'dentistUid',
+          'dentistName', 'visitDate', 'toothChart', 'diagnosis', 'procedureName',
+          'procedurePrice', 'treatmentPlan', 'prescriptionSummary', 'billingStatus',
+          'notes', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'tenantId', 'patientId', 'patientNumber', 'patientName', 'dentistUid',
+          'dentistName', 'visitDate', 'toothChart', 'diagnosis', 'procedureName',
+          'procedurePrice', 'treatmentPlan', 'prescriptionSummary', 'followUpDate',
+          'billingStatus', 'notes', 'createdAt', 'updatedAt'
+        ])
+        && data.tenantId == tenantId
+        && isValidId(data.patientId)
+        && isValidString(data.patientNumber, 1, 64)
+        && isValidString(data.patientName, 1, 140)
+        && isValidId(data.dentistUid)
+        && isValidString(data.dentistName, 1, 120)
+        && isValidString(data.visitDate, 4, 32)
+        && data.toothChart is list && data.toothChart.size() <= 40
+        && (data.toothChart.size() == 0 || data.toothChart[0] is map)
+        && isValidString(data.diagnosis, 0, 600)
+        && isValidString(data.procedureName, 0, 200)
+        && isNonNegNumber(data.procedurePrice)
+        && isValidString(data.treatmentPlan, 0, 1200)
+        && isValidString(data.prescriptionSummary, 0, 800)
+        && isOptString(data, 'followUpDate', 32)
+        && data.billingStatus in ['unbilled', 'billed', 'paid', 'insurance_claimed']
+        && isValidString(data.notes, 0, 1000)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidRadiologyOrder(data, tenantId) {
+      return data.keys().hasAll([
+          'tenantId', 'orderNumber', 'patientId', 'patientNumber', 'patientName',
+          'modality', 'studyName', 'clinicalIndication', 'price', 'status',
+          'requestedByUid', 'requestedByName', 'findings', 'impression',
+          'billingStatus', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'tenantId', 'orderNumber', 'patientId', 'patientNumber', 'patientName',
+          'linkedPatientUid', 'consultationId', 'modality', 'studyName',
+          'clinicalIndication', 'price', 'status', 'scheduledFor',
+          'requestedByUid', 'requestedByName', 'findings', 'impression',
+          'attachmentUrl', 'reportedByUid', 'reportedByName',
+          'verifiedByUid', 'verifiedByName', 'verifiedAtIso',
+          'billingStatus', 'createdAt', 'updatedAt'
+        ])
+        && data.tenantId == tenantId
+        && isValidString(data.orderNumber, 1, 64)
+        && isValidId(data.patientId)
+        && isValidString(data.patientNumber, 1, 64)
+        && isValidString(data.patientName, 1, 140)
+        && isOptId(data, 'linkedPatientUid')
+        && isOptId(data, 'consultationId')
+        && data.modality in ['X-Ray', 'Ultrasound', 'CT Scan', 'MRI', 'ECG', 'Dental X-Ray', 'Other']
+        && isValidString(data.studyName, 1, 160)
+        && isValidString(data.clinicalIndication, 0, 600)
+        && isNonNegNumber(data.price)
+        && data.status in ['requested', 'scheduled', 'in_progress', 'reported', 'verified', 'cancelled']
+        && isOptString(data, 'scheduledFor', 48)
+        && isValidId(data.requestedByUid)
+        && isValidString(data.requestedByName, 1, 120)
+        && isValidString(data.findings, 0, 2000)
+        && isValidString(data.impression, 0, 1200)
+        && isOptString(data, 'attachmentUrl', 350000)
+        && isOptId(data, 'reportedByUid')
+        && isOptString(data, 'reportedByName', 120)
+        && isOptId(data, 'verifiedByUid')
+        && isOptString(data, 'verifiedByName', 120)
+        && isOptString(data, 'verifiedAtIso', 48)
+        && data.billingStatus in ['unbilled', 'billed', 'paid', 'insurance_claimed']
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidHospitalWard(data, tenantId) {
+      return data.keys().hasAll([
+          'tenantId', 'name', 'wardType', 'department', 'dailyBedRate',
+          'capacity', 'isActive', 'createdBy', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().size() == 10
+        && data.tenantId == tenantId
+        && isValidString(data.name, 1, 100)
+        && data.wardType in ['general', 'private', 'maternity', 'pediatric', 'icu', 'surgical', 'emergency']
+        && isValidString(data.department, 1, 80)
+        && isNonNegNumber(data.dailyBedRate)
+        && data.capacity is int && data.capacity >= 1 && data.capacity <= 500
+        && data.isActive is bool
+        && isValidId(data.createdBy)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidHospitalBed(data, tenantId) {
+      return data.keys().hasAll([
+          'tenantId', 'wardId', 'wardName', 'bedNumber', 'roomNumber', 'dailyRate',
+          'status', 'currentAdmissionId', 'currentPatientId', 'currentPatientName', 'updatedAt'
+        ])
+        && data.keys().size() == 11
+        && data.tenantId == tenantId
+        && isValidId(data.wardId)
+        && isValidString(data.wardName, 1, 100)
+        && isValidString(data.bedNumber, 1, 32)
+        && isValidString(data.roomNumber, 0, 32)
+        && isNonNegNumber(data.dailyRate)
+        && data.status in ['available', 'occupied', 'reserved', 'cleaning', 'maintenance']
+        && (data.currentAdmissionId == '' || isValidId(data.currentAdmissionId))
+        && (data.currentPatientId == '' || isValidId(data.currentPatientId))
+        && isValidString(data.currentPatientName, 0, 140)
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidInpatientAdmission(data, tenantId) {
+      return data.keys().hasAll([
+          'tenantId', 'admissionNumber', 'patientId', 'patientNumber', 'patientName',
+          'admittingDoctorUid', 'admittingDoctorName', 'department', 'wardId', 'wardName',
+          'bedId', 'bedNumber', 'admissionDate', 'admissionReason', 'initialDiagnosis',
+          'status', 'charges', 'totalCharges', 'amountPaid', 'insuranceCovered',
+          'balanceDue', 'clinicalDischargeAuthorized', 'financialCleared',
+          'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'tenantId', 'admissionNumber', 'patientId', 'patientNumber', 'patientName',
+          'admittingDoctorUid', 'admittingDoctorName', 'department', 'wardId', 'wardName',
+          'bedId', 'bedNumber', 'admissionDate', 'admissionReason', 'initialDiagnosis',
+          'status', 'charges', 'totalCharges', 'amountPaid', 'insuranceCovered',
+          'balanceDue', 'clinicalDischargeAuthorized', 'clinicalDischargeByName',
+          'clinicalDischargeAtIso', 'dischargeSummary', 'dischargeMedications',
+          'dischargeFollowUpDate', 'financialCleared', 'financialClearedByName',
+          'financialClearedAtIso', 'createdAt', 'updatedAt'
+        ])
+        && data.tenantId == tenantId
+        && isValidString(data.admissionNumber, 1, 64)
+        && isValidId(data.patientId)
+        && isValidString(data.patientNumber, 1, 64)
+        && isValidString(data.patientName, 1, 140)
+        && isValidId(data.admittingDoctorUid)
+        && isValidString(data.admittingDoctorName, 1, 120)
+        && isValidString(data.department, 1, 80)
+        && isValidId(data.wardId)
+        && isValidString(data.wardName, 1, 100)
+        && isValidId(data.bedId)
+        && isValidString(data.bedNumber, 1, 32)
+        && isValidString(data.admissionDate, 4, 32)
+        && isValidString(data.admissionReason, 0, 600)
+        && isValidString(data.initialDiagnosis, 0, 600)
+        && data.status in ['admitted', 'transferred', 'clinically_discharged', 'discharged']
+        && data.charges is list && data.charges.size() <= 100
+        && (data.charges.size() == 0 || data.charges[0] is map)
+        && isNonNegNumber(data.totalCharges)
+        && isNonNegNumber(data.amountPaid)
+        && isNonNegNumber(data.insuranceCovered)
+        && isNonNegNumber(data.balanceDue)
+        && data.clinicalDischargeAuthorized is bool
+        && isOptString(data, 'clinicalDischargeByName', 120)
+        && isOptString(data, 'clinicalDischargeAtIso', 48)
+        && isOptString(data, 'dischargeSummary', 2000)
+        && isOptString(data, 'dischargeMedications', 1000)
+        && isOptString(data, 'dischargeFollowUpDate', 32)
+        && data.financialCleared is bool
+        && isOptString(data, 'financialClearedByName', 120)
+        && isOptString(data, 'financialClearedAtIso', 48)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidNursingCareNote(data, tenantId) {
+      return data.keys().hasAll([
+          'tenantId', 'admissionId', 'patientId', 'patientName', 'noteType',
+          'shift', 'summary', 'nurseUid', 'nurseName', 'recordedAtIso', 'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'tenantId', 'admissionId', 'patientId', 'patientName', 'noteType',
+          'shift', 'summary', 'medicationGiven', 'dosageGiven', 'fluidIntakeMl',
+          'fluidOutputMl', 'vitalsSnapshot', 'nurseUid', 'nurseName', 'recordedAtIso', 'createdAt'
+        ])
+        && data.tenantId == tenantId
+        && isValidId(data.admissionId)
+        && isValidId(data.patientId)
+        && isValidString(data.patientName, 1, 140)
+        && data.noteType in ['vitals', 'observation', 'medication_admin', 'fluid_io', 'care_plan', 'shift_handover']
+        && data.shift in ['morning', 'afternoon', 'night']
+        && isValidString(data.summary, 1, 1500)
+        && isOptString(data, 'medicationGiven', 200)
+        && isOptString(data, 'dosageGiven', 120)
+        && isOptNonNeg(data, 'fluidIntakeMl')
+        && isOptNonNeg(data, 'fluidOutputMl')
+        && isOptString(data, 'vitalsSnapshot', 400)
+        && data.nurseUid == request.auth.uid
+        && isValidString(data.nurseName, 1, 120)
+        && isValidString(data.recordedAtIso, 4, 48)
+        && data.createdAt is timestamp;
+    }
+
+    function isValidInsuranceProvider(data, tenantId) {
+      return data.keys().hasAll([
+          'tenantId', 'name', 'schemeType', 'defaultCoveragePercent', 'defaultCopayPercent',
+          'annualLimit', 'excludedCategories', 'requiresPreAuth', 'contactPhone',
+          'contactEmail', 'notes', 'isActive', 'createdBy', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().size() == 15
+        && data.tenantId == tenantId
+        && isValidString(data.name, 1, 120)
+        && data.schemeType in ['nhif', 'private', 'corporate', 'community']
+        && isNonNegNumber(data.defaultCoveragePercent) && data.defaultCoveragePercent <= 100
+        && isNonNegNumber(data.defaultCopayPercent) && data.defaultCopayPercent <= 100
+        && isNonNegNumber(data.annualLimit)
+        && isOptStringList(data, 'excludedCategories', 30)
+        && data.requiresPreAuth is bool
+        && isValidString(data.contactPhone, 0, 40)
+        && isValidString(data.contactEmail, 0, 200)
+        && isValidString(data.notes, 0, 800)
+        && data.isActive is bool
+        && isValidId(data.createdBy)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidInsuranceClaim(data, tenantId) {
+      return data.keys().hasAll([
+          'tenantId', 'claimNumber', 'insurerId', 'insurerName', 'patientId',
+          'patientNumber', 'patientName', 'membershipNumber', 'memberType',
+          'verificationStatus', 'serviceDate', 'department', 'servicesSummary',
+          'totalServiceCost', 'insurerCoveredAmount', 'patientCopayment',
+          'nonCoveredCharges', 'amountPaidByPatient', 'amountClaimedFromInsurer',
+          'approvedAmount', 'amountPaidByInsurer', 'outstandingInsurerBalance',
+          'status', 'notes', 'createdByUid', 'createdByName', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'tenantId', 'claimNumber', 'insurerId', 'insurerName', 'patientId',
+          'patientNumber', 'patientName', 'membershipNumber', 'memberType',
+          'verificationStatus', 'serviceDate', 'department', 'servicesSummary',
+          'totalServiceCost', 'insurerCoveredAmount', 'patientCopayment',
+          'nonCoveredCharges', 'amountPaidByPatient', 'amountClaimedFromInsurer',
+          'approvedAmount', 'amountPaidByInsurer', 'outstandingInsurerBalance',
+          'status', 'rejectionReason', 'submissionReference', 'notes',
+          'createdByUid', 'createdByName', 'createdAt', 'updatedAt'
+        ])
+        && data.tenantId == tenantId
+        && isValidString(data.claimNumber, 1, 64)
+        && (data.insurerId == '' || isValidId(data.insurerId))
+        && isValidString(data.insurerName, 1, 120)
+        && isValidId(data.patientId)
+        && isValidString(data.patientNumber, 1, 64)
+        && isValidString(data.patientName, 1, 140)
+        && isValidString(data.membershipNumber, 0, 80)
+        && data.memberType in ['principal', 'dependant']
+        && data.verificationStatus in ['unverified', 'verified', 'expired', 'rejected']
+        && isValidString(data.serviceDate, 4, 32)
+        && isValidString(data.department, 1, 80)
+        && isValidString(data.servicesSummary, 1, 800)
+        && isNonNegNumber(data.totalServiceCost)
+        && isNonNegNumber(data.insurerCoveredAmount)
+        && isNonNegNumber(data.patientCopayment)
+        && isNonNegNumber(data.nonCoveredCharges)
+        && isNonNegNumber(data.amountPaidByPatient)
+        && isNonNegNumber(data.amountClaimedFromInsurer)
+        && isNonNegNumber(data.approvedAmount)
+        && isNonNegNumber(data.amountPaidByInsurer)
+        && isNonNegNumber(data.outstandingInsurerBalance)
+        && data.status in ['draft', 'pending_review', 'submitted', 'approved', 'partially_approved', 'rejected', 'paid']
+        && isOptString(data, 'rejectionReason', 400)
+        && isOptString(data, 'submissionReference', 100)
+        && isValidString(data.notes, 0, 800)
+        && isValidId(data.createdByUid)
+        && isValidString(data.createdByName, 1, 120)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidMedicalServiceItem(data, tenantId) {
+      return data.keys().hasAll([
+          'tenantId', 'code', 'name', 'department', 'cashPrice', 'insuranceTariffPrice',
+          'isInsuranceCovered', 'description', 'isActive', 'createdBy', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().size() == 12
+        && data.tenantId == tenantId
+        && isValidString(data.code, 1, 40)
+        && isValidString(data.name, 1, 140)
+        && data.department in ['Consultation', 'Laboratory', 'Dental', 'Radiology', 'Inpatient', 'Pharmacy', 'Procedure', 'Other']
+        && isNonNegNumber(data.cashPrice)
+        && isNonNegNumber(data.insuranceTariffPrice)
+        && data.isInsuranceCovered is bool
+        && isValidString(data.description, 0, 600)
+        && data.isActive is bool
+        && isValidId(data.createdBy)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidPharmacyPO(data, tenantId) {
+      return data.keys().hasAll([
+          'tenantId', 'poNumber', 'supplierId', 'supplierName', 'orderDate',
+          'expectedDate', 'status', 'items', 'totalAmount', 'notes',
+          'createdByUid', 'createdByName', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'tenantId', 'poNumber', 'supplierId', 'supplierName', 'orderDate',
+          'expectedDate', 'receivedDate', 'status', 'items', 'totalAmount',
+          'notes', 'createdByUid', 'createdByName', 'createdAt', 'updatedAt'
+        ])
+        && data.tenantId == tenantId
+        && isValidString(data.poNumber, 1, 64)
+        && (data.supplierId == '' || isValidId(data.supplierId))
+        && isValidString(data.supplierName, 1, 120)
+        && isValidString(data.orderDate, 4, 32)
+        && isValidString(data.expectedDate, 0, 32)
+        && isOptString(data, 'receivedDate', 32)
+        && data.status in ['draft', 'ordered', 'partially_received', 'received', 'cancelled']
+        && data.items is list && data.items.size() >= 1 && data.items.size() <= 50 && data.items[0] is map
+        && isNonNegNumber(data.totalAmount)
+        && isValidString(data.notes, 0, 600)
+        && isValidId(data.createdByUid)
+        && isValidString(data.createdByName, 1, 120)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidPatientAccessLog(data, tenantId) {
+      return data.keys().hasAll([
+          'tenantId', 'patientId', 'patientName', 'actorUid', 'actorEmail',
+          'actorRole', 'action', 'details', 'createdAt'
+        ])
+        && data.keys().size() == 9
+        && data.tenantId == tenantId
+        && isValidId(data.patientId)
+        && isValidString(data.patientName, 1, 140)
+        && data.actorUid == request.auth.uid
+        && isValidString(data.actorEmail, 0, 200)
+        && isValidString(data.actorRole, 1, 60)
+        && data.action in [
+          'VIEW_EMR', 'CREATE_PATIENT', 'UPDATE_PATIENT', 'CREATE_CONSULTATION',
+          'AMEND_CONSULTATION', 'VIEW_LAB', 'DISPENSE_RX', 'ADMIT_PATIENT', 'DISCHARGE_PATIENT'
+        ]
+        && isValidString(data.details, 0, 400)
+        && data.createdAt is timestamp;
+    }
+
+    function isValidSupportAccessLog(data) {
+      return data.keys().hasAll([
+          'superAdminUid', 'superAdminEmail', 'tenantId', 'tenantName',
+          'reason', 'restrictedInvestigation', 'ownerNotified', 'startedAt', 'actionsSummary'
+        ])
+        && data.keys().hasOnly([
+          'superAdminUid', 'superAdminEmail', 'tenantId', 'tenantName',
+          'reason', 'restrictedInvestigation', 'ownerNotified', 'startedAt', 'endedAt', 'actionsSummary'
+        ])
+        && data.superAdminUid == request.auth.uid
+        && isValidString(data.superAdminEmail, 3, 200)
+        && isValidId(data.tenantId)
+        && isValidString(data.tenantName, 1, 120)
+        && isValidString(data.reason, 3, 400)
+        && data.restrictedInvestigation is bool
+        && data.ownerNotified is bool
+        && data.startedAt is timestamp
+        && (!('endedAt' in data) || data.endedAt is timestamp)
+        && isValidString(data.actionsSummary, 0, 600);
     }
 
     // =========================================================
@@ -1260,6 +2196,7 @@ service cloud.firestore {
         && incoming().updatedAt == request.time
         && (
           (isOwnerUid(userId) && incoming().role in ['customer', 'shop_owner', 'shop_staff'] && incoming().tenantId == '')
+          || (isOwnerUid(userId) && incoming().role == 'shop_staff' && isValidId(incoming().tenantId) && isActiveEmployeeAfter(incoming().tenantId))
           || (isOwnerUid(userId) && isBootstrappedAdmin() && incoming().role == 'super_admin')
           || isAdmin()
         );
@@ -1279,10 +2216,12 @@ service cloud.firestore {
           )
           || (
             isOwnerUid(userId)
-            && incoming().role in ['shop_owner', 'shop_staff']
             && isValidId(incoming().tenantId)
-            && (isTenantOwner(incoming().tenantId) || isActiveEmployee(incoming().tenantId))
-            && incoming().diff(existing()).affectedKeys().hasOnly(['role', 'tenantId', 'updatedAt'])
+            && (
+              (incoming().role == 'shop_owner' && isTenantOwner(incoming().tenantId))
+              || (incoming().role == 'shop_staff' && (isActiveEmployee(incoming().tenantId) || isActiveEmployeeAfter(incoming().tenantId)))
+            )
+            && incoming().diff(existing()).affectedKeys().hasOnly(['role', 'tenantId', 'authorizedTenantIds', 'updatedAt'])
           )
         );
       allow delete: if isAdmin() && isValidId(userId);
@@ -1362,13 +2301,16 @@ service cloud.firestore {
         && (
           isAdmin()
           || existing().createdBy == request.auth.uid
-          || (existing().status == 'pending' && existing().email == request.auth.token.email)
+          || isTenantOwner(existing().tenantId)
+          || (existing().status == 'pending' && inviteEmailMatches(existing()))
+          || existing().get('claimedByUid', '') == request.auth.uid
         );
       allow list: if isVerified()
         && (
           isAdmin()
           || resource.data.createdBy == request.auth.uid
-          || (resource.data.email == request.auth.token.email && resource.data.status == 'pending')
+          || isTenantOwner(resource.data.tenantId)
+          || (resource.data.status == 'pending' && inviteEmailMatches(resource.data))
         );
       allow create: if isVerified()
         && isValidId(inviteId)
@@ -1380,23 +2322,65 @@ service cloud.firestore {
         && (isAdmin() || (isTenantOwner(incoming().tenantId) && hasActiveSubscription(incoming().tenantId)));
       allow update: if isVerified()
         && isValidId(inviteId)
-        && isValidStaffInvite(incoming())
         && incoming().tenantId == existing().tenantId
         && incoming().createdBy == existing().createdBy
         && incoming().createdAt == existing().createdAt
         && incoming().updatedAt == request.time
         && (
-          isAdmin()
+          (isAdmin() && isValidStaffInvite(incoming()))
           || (
             existing().status == 'pending'
-            && existing().email == request.auth.token.email
+            && inviteEmailMatches(existing())
+            && inviteNotExpired(existing())
             && incoming().status == 'claimed'
-            && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt'])
+            && incoming().get('claimedByUid', request.auth.uid) == request.auth.uid
+            && isOptString(incoming(), 'claimedByEmail', 200)
+            && isOptString(incoming(), 'claimedAtIso', 40)
+            && existsAfter(/databases/$(database)/documents/tenants/$(existing().tenantId)/employees/$(request.auth.uid))
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'status', 'claimedByUid', 'claimedByEmail', 'claimedAtIso', 'updatedAt'
+            ])
           )
           || (
             isTenantOwner(existing().tenantId)
             && existing().status == 'pending'
             && incoming().status == 'revoked'
+            && isOptString(incoming(), 'replacedByInviteId', 128)
+            && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'replacedByInviteId', 'updatedAt'])
+          )
+        );
+      allow delete: if isValidId(inviteId) && (isAdmin() || isTenantOwner(existing().tenantId));
+    }
+
+    // 4b. Staff Invite Non-PII Previews (Get-by-exact-code ONLY — zero enumeration, zero PII)
+    match /staffInvitePreviews/{inviteId} {
+      allow get: if isValidId(inviteId);
+      allow list: if false;
+      allow create: if isVerified()
+        && isValidId(inviteId)
+        && isValidStaffInvitePreview(incoming())
+        && incoming().code == inviteId
+        && incoming().createdBy == request.auth.uid
+        && incoming().status == 'pending'
+        && incoming().updatedAt == request.time
+        && (isAdmin() || (isTenantOwner(incoming().tenantId) && hasActiveSubscription(incoming().tenantId)));
+      allow update: if isVerified()
+        && isValidId(inviteId)
+        && incoming().code == existing().code
+        && incoming().tenantId == existing().tenantId
+        && incoming().createdBy == existing().createdBy
+        && incoming().updatedAt == request.time
+        && (
+          isAdmin()
+          || (
+            isTenantOwner(existing().tenantId)
+            && incoming().status == 'revoked'
+            && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt'])
+          )
+          || (
+            existing().status == 'pending'
+            && incoming().status == 'claimed'
+            && existsAfter(/databases/$(database)/documents/tenants/$(existing().tenantId)/employees/$(request.auth.uid))
             && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt'])
           )
         );
@@ -1453,6 +2437,7 @@ service cloud.firestore {
               'name', 'tagline', 'businessType', 'ownerName', 'phone', 'whatsappPhone',
               'email', 'website', 'address', 'region', 'district', 'openingHours',
               'fulfilmentMethod', 'showContactPublicly', 'servicesOffered',
+              'enabledModules', 'departments', 'branches', 'registrationNumber',
               'currency', 'logoUrl', 'isPublicStorefront', 'updatedAt'
             ])
           )
@@ -1464,45 +2449,45 @@ service cloud.firestore {
         allow get: if isValidId(tenantId) && isValidId(employeeId)
           && (isOwnerUid(employeeId) || isTenantOwner(tenantId) || isAdmin());
         allow list: if isValidId(tenantId) && (isTenantOwner(tenantId) || isAdmin());
-        allow create: if isVerified()
+        allow create, update: if isVerified()
           && isValidId(tenantId)
           && isValidId(employeeId)
           && isValidEmployee(incoming(), tenantId)
           && incoming().userId == employeeId
-          && incoming().createdAt == request.time
           && incoming().updatedAt == request.time
           && (
-            isAdmin()
-            || (isTenantOwner(tenantId) && hasActiveSubscription(tenantId))
-            || (
-              isOwnerUid(employeeId)
-              && incoming().email == request.auth.token.email
-              && matchesPendingInvite(incoming(), tenantId)
-              && hasActiveSubscription(tenantId)
-            )
-          );
-        allow update: if isVerified()
-          && isValidId(tenantId)
-          && isValidId(employeeId)
-          && isValidEmployee(incoming(), tenantId)
-          && incoming().tenantId == existing().tenantId
-          && incoming().userId == existing().userId
-          && incoming().inviteId == existing().inviteId
-          && incoming().createdAt == existing().createdAt
-          && incoming().updatedAt == request.time
+            (resource == null && incoming().createdAt == request.time)
+            || (resource != null && incoming().tenantId == existing().tenantId && incoming().userId == existing().userId && incoming().createdAt == existing().createdAt)
+          )
           && (
             isAdmin()
             || (
               isTenantOwner(tenantId)
               && hasActiveSubscription(tenantId)
-              && incoming().diff(existing()).affectedKeys().hasOnly([
-                'fullName', 'role', 'canViewDashboard', 'canManageSales', 'canManageOrders',
-                'canManageMarketplace', 'canManageInventory', 'canManageExpenses',
-                'canManageCustomers', 'canManageSms', 'canManageFollowUps',
-                'canManageDebts', 'canManageSavings', 'canManageSuppliers', 'canViewReports',
-                'canManageTeam', 'canViewAuditTrail', 'canManageSettings',
-                'isActive', 'updatedAt'
-              ])
+              && (
+                resource == null
+                || (
+                  incoming().inviteId == existing().inviteId
+                  && incoming().diff(existing()).affectedKeys().hasOnly([
+                    'fullName', 'role', 'branchName', 'canViewDashboard', 'canManageSales', 'canManageOrders',
+                    'canManageMarketplace', 'canManageInventory', 'canManageExpenses',
+                    'canManageCustomers', 'canManageSms', 'canManageFollowUps',
+                    'canManageDebts', 'canManageSavings', 'canManageSuppliers', 'canViewReports',
+                    'canManageTeam', 'canViewAuditTrail', 'canManageSettings',
+                    'canManagePatients', 'canManageTriage', 'canManageConsultations', 'canManageLab',
+                    'canManageDental', 'canManageRadiology', 'canManagePrescriptions', 'canManageInpatient',
+                    'canManageInsurance', 'canManageMedicalCatalogue',
+                    'isActive', 'updatedAt'
+                  ])
+                )
+              )
+            )
+            || (
+              isOwnerUid(employeeId)
+              && request.auth.token.email is string
+              && incoming().email.lower() == request.auth.token.email.lower()
+              && matchesPendingInvite(incoming(), tenantId)
+              && hasActiveSubscription(tenantId)
             )
           );
         allow delete: if isValidId(tenantId) && isValidId(employeeId)
@@ -1537,13 +2522,14 @@ service cloud.firestore {
               && (isTenantOwner(tenantId) || incoming().purchasePrice == existing().purchasePrice)
               && incoming().diff(existing()).affectedKeys().hasOnly([
                 'sku', 'name', 'brandName', 'genericName', 'strength', 'dosageForm', 'packaging',
+                'batchNumber', 'manufacturer', 'barcode', 'storageRequirements', 'supplierName',
                 'category', 'description', 'imageUrl', 'purchasePrice', 'sellingPrice',
                 'stockQuantity', 'lowStockThreshold', 'expiryDate', 'unit', 'isPublic',
                 'requiresPrescription', 'hideWhenOutOfStock', 'showOutOfStock', 'updatedAt'
               ])
             )
             || (
-              (hasStaffPermission(tenantId, 'canManageSales') || hasStaffPermission(tenantId, 'canManageOrders'))
+              (hasStaffPermission(tenantId, 'canManageSales') || hasStaffPermission(tenantId, 'canManageOrders') || hasStaffPermission(tenantId, 'canManagePrescriptions'))
               && hasActiveSubscription(tenantId)
               && incoming().diff(existing()).affectedKeys().hasOnly(['stockQuantity', 'updatedAt'])
             )
@@ -1607,7 +2593,7 @@ service cloud.firestore {
           && exists(/databases/$(database)/documents/tenants/$(tenantId)/products/$(incoming().productId))
           && (
             isAdmin()
-            || ((hasStaffPermission(tenantId, 'canManageInventory') || hasStaffPermission(tenantId, 'canManageSales') || hasStaffPermission(tenantId, 'canManageOrders'))
+            || ((hasStaffPermission(tenantId, 'canManageInventory') || hasStaffPermission(tenantId, 'canManageSales') || hasStaffPermission(tenantId, 'canManageOrders') || hasStaffPermission(tenantId, 'canManagePrescriptions'))
                 && hasActiveSubscription(tenantId))
           );
         allow update, delete: if false;
@@ -1685,9 +2671,12 @@ service cloud.firestore {
                 (isTenantOwner(tenantId)
                   && incoming().diff(existing()).affectedKeys().hasOnly([
                     'status', 'amountPaid', 'balanceDue', 'paymentStatus', 'payments',
-                    'paymentMethod', 'discount', 'directCost', 'totalAmount', 'notes', 'saleDate',
-                    'customerPhone', 'customerLocation',
-                    'itemsDescription', 'fulfilmentType', 'deliveryInfo', 'reviewFlags', 'updatedAt'
+                    'paymentMethod', 'items', 'subtotal', 'discount',
+                    'vatEnabled', 'vatMode', 'vatRate', 'vatAmount', 'directCost',
+                    'totalAmount', 'costOfGoods', 'notes', 'saleDate', 'invoiceId',
+                    'customerId', 'customerName', 'customerPhone', 'customerLocation',
+                    'itemsDescription', 'fulfilmentType', 'deliveryInfo', 'reviewFlags',
+                    'lastEditedBy', 'lastEditedReason', 'updatedAt'
                   ]))
                 ||
                 (hasStaffPermission(tenantId, 'canManageSales')
@@ -1936,8 +2925,11 @@ service cloud.firestore {
           && incoming().updatedAt == request.time
           && (isAdmin() || ((hasStaffPermission(tenantId, 'canManageFollowUps') || hasStaffPermission(tenantId, 'canManageCustomers')) && hasActiveSubscription(tenantId)))
           && incoming().diff(existing()).affectedKeys().hasOnly([
-            'dueDate', 'status', 'reason', 'recommendedAction', 'customerNotes',
-            'conversations', 'assignedToUid', 'assignedToName', 'updatedAt'
+            'dueDate', 'scheduledTime', 'status', 'reason', 'recommendedAction',
+            'recommendedActionCode', 'legacyRecommendedAction', 'customerNotes',
+            'conversations', 'assignedToUid', 'assignedToName', 'completedByUid',
+            'completedByName', 'completedAtIso', 'escalatedToOwnerAt', 'escalatedByName',
+            'escalationNotes', 'closedReason', 'updatedAt'
           ]);
         allow delete: if isAdmin() && isValidId(tenantId) && isValidId(followUpId);
       }
@@ -2016,7 +3008,7 @@ service cloud.firestore {
           && incoming().createdAt == existing().createdAt
           && incoming().updatedAt == request.time
           && (isAdmin() || ((hasStaffPermission(tenantId, 'canManageCustomers') || hasStaffPermission(tenantId, 'canManageSms')) && hasActiveSubscription(tenantId)))
-          && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'category', 'body', 'updatedAt']);
+          && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'category', 'body', 'bodySw', 'bodyEn', 'isActive', 'updatedAt']);
         allow delete: if isValidId(tenantId) && isValidId(templateId)
           && (isAdmin() || ((isTenantOwner(tenantId) || hasStaffPermission(tenantId, 'canManageSms')) && hasActiveSubscription(tenantId)));
       }
@@ -2127,6 +3119,492 @@ service cloud.firestore {
           ]);
         allow delete: if false;
       }
+
+      // 5r. Tenant Custom Expense Categories
+      match /expenseCategories/{categoryId} {
+        allow get: if isValidId(tenantId) && isValidId(categoryId) && (isTenantMember(tenantId) || isAdmin());
+        allow list: if isValidId(tenantId) && (isTenantMember(tenantId) || isAdmin());
+        allow create: if isVerified()
+          && isValidId(tenantId)
+          && isValidId(categoryId)
+          && isValidExpenseCategory(incoming(), tenantId)
+          && incoming().createdBy == request.auth.uid
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && (isAdmin() || (hasStaffPermission(tenantId, 'canManageExpenses') && hasActiveSubscription(tenantId)));
+        allow update: if isVerified()
+          && isValidId(tenantId)
+          && isValidId(categoryId)
+          && isValidExpenseCategory(incoming(), tenantId)
+          && incoming().tenantId == existing().tenantId
+          && incoming().createdBy == existing().createdBy
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && (isAdmin() || ((isTenantOwner(tenantId) || hasStaffPermission(tenantId, 'canManageExpenses')) && hasActiveSubscription(tenantId)))
+          && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'description', 'isActive', 'updatedAt']);
+        allow delete: if isValidId(tenantId) && isValidId(categoryId)
+          && (isAdmin() || (isTenantOwner(tenantId) && hasActiveSubscription(tenantId)));
+      }
+
+      // 5s. Patient Dosage Follow-Ups (Day 10, Day 20, Day 30)
+      match /dosageFollowUps/{dosageId} {
+        allow get: if isValidId(tenantId) && isValidId(dosageId) && (isTenantMember(tenantId) || isAdmin());
+        allow list: if isValidId(tenantId) && (isTenantMember(tenantId) || isAdmin());
+        allow create: if isVerified()
+          && isValidId(tenantId)
+          && isValidId(dosageId)
+          && isValidDosageFollowUp(incoming(), tenantId)
+          && incoming().createdBy == request.auth.uid
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && (isAdmin() || ((hasStaffPermission(tenantId, 'canManageFollowUps') || hasStaffPermission(tenantId, 'canManageCustomers') || hasStaffPermission(tenantId, 'canManageSales')) && hasActiveSubscription(tenantId)));
+        allow update: if isVerified()
+          && isValidId(tenantId)
+          && isValidId(dosageId)
+          && isValidDosageFollowUp(incoming(), tenantId)
+          && incoming().tenantId == existing().tenantId
+          && incoming().createdBy == existing().createdBy
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && (isAdmin() || ((hasStaffPermission(tenantId, 'canManageFollowUps') || hasStaffPermission(tenantId, 'canManageCustomers')) && hasActiveSubscription(tenantId)))
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'patientName', 'phone', 'productName', 'dosageDate', 'notes',
+            'responsibleStaffUid', 'responsibleStaffName', 'consentGiven',
+            'preferredChannel', 'milestones', 'updatedAt'
+          ]);
+        allow delete: if isValidId(tenantId) && isValidId(dosageId)
+          && (isAdmin() || (isTenantOwner(tenantId) && hasActiveSubscription(tenantId)));
+      }
+
+      // 5t. 72-Hour Registered Non-Purchasing Customer Follow-Ups
+      match /noPurchaseFollowUps/{followUpId} {
+        allow get: if isValidId(tenantId) && isValidId(followUpId) && (isTenantMember(tenantId) || isAdmin());
+        allow list: if isValidId(tenantId) && (isTenantMember(tenantId) || isAdmin());
+        allow create: if isVerified()
+          && isValidId(tenantId)
+          && isValidId(followUpId)
+          && isValidNoPurchaseFollowUp(incoming(), tenantId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && (isAdmin() || ((hasStaffPermission(tenantId, 'canManageFollowUps') || hasStaffPermission(tenantId, 'canManageCustomers') || hasStaffPermission(tenantId, 'canManageSales')) && hasActiveSubscription(tenantId)));
+        allow update: if isVerified()
+          && isValidId(tenantId)
+          && isValidId(followUpId)
+          && isValidNoPurchaseFollowUp(incoming(), tenantId)
+          && incoming().tenantId == existing().tenantId
+          && incoming().customerId == existing().customerId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && (isAdmin() || ((hasStaffPermission(tenantId, 'canManageFollowUps') || hasStaffPermission(tenantId, 'canManageCustomers') || hasStaffPermission(tenantId, 'canManageSales')) && hasActiveSubscription(tenantId)))
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'status', 'messageBody', 'channel', 'approvedByUid',
+            'approvedByName', 'handledAt', 'deliveryStatus', 'updatedAt'
+          ]);
+        allow delete: if isAdmin() && isValidId(tenantId) && isValidId(followUpId);
+      }
+
+      // 5u. Billing Documents (Proforma Invoices, Invoices, Final Receipts with optional 18% VAT)
+      match /billingDocuments/{docId} {
+        allow get: if isValidId(tenantId) && isValidId(docId) && (isTenantMember(tenantId) || isAdmin());
+        allow list: if isValidId(tenantId) && (isTenantMember(tenantId) || isAdmin());
+        allow create: if isVerified()
+          && isValidId(tenantId)
+          && isValidId(docId)
+          && isValidBillingDocument(incoming(), tenantId)
+          && incoming().createdByUid == request.auth.uid
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && (isAdmin() || (hasStaffPermission(tenantId, 'canManageSales') && hasActiveSubscription(tenantId)));
+        allow update: if isVerified()
+          && isValidId(tenantId)
+          && isValidId(docId)
+          && isValidBillingDocument(incoming(), tenantId)
+          && incoming().tenantId == existing().tenantId
+          && incoming().docType == existing().docType
+          && incoming().createdByUid == existing().createdByUid
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && (isAdmin() || (hasStaffPermission(tenantId, 'canManageSales') && hasActiveSubscription(tenantId)))
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'customerId', 'customerName', 'customerPhone', 'customerAddress', 'items',
+            'subtotal', 'discount', 'vatEnabled', 'vatMode', 'vatRate', 'vatAmount',
+            'totalAmount', 'amountPaid', 'balanceDue', 'status', 'issueDate', 'dueDate',
+            'validUntil', 'paymentInstructions', 'payments', 'notes',
+            'linkedInvoiceId', 'linkedSaleId', 'updatedAt'
+          ]);
+        allow delete: if isValidId(tenantId) && isValidId(docId)
+          && (isAdmin() || (isTenantOwner(tenantId) && existing().status == 'draft' && hasActiveSubscription(tenantId)));
+      }
+
+      // =========================================================
+      // 5v - 5am. HEALTHCARE, PHARMACY, CLINIC, LAB, DENTAL, RADIOLOGY, HOSPITAL & INSURANCE SUBCOLLECTIONS
+      // =========================================================
+
+      // 5v. Master Patient Registry (Strict tenant isolation + authenticated patient self-read)
+      match /patients/{patientId} {
+        allow get: if isValidId(tenantId) && isValidId(patientId)
+          && (isTenantMember(tenantId) || isAdmin() || (isSignedIn() && existing().linkedUserUid == request.auth.uid));
+        allow list: if isValidId(tenantId)
+          && (isTenantMember(tenantId) || isAdmin() || (isSignedIn() && resource.data.linkedUserUid == request.auth.uid));
+        allow create: if isVerified()
+          && isValidId(tenantId) && isValidId(patientId)
+          && isValidPatient(incoming(), tenantId)
+          && incoming().createdBy == request.auth.uid
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && canTenantWriteAny(tenantId, 'canManagePatients', 'canManageConsultations', 'canManageDental', '');
+        allow update: if isVerified()
+          && isValidId(tenantId) && isValidId(patientId)
+          && isValidPatient(incoming(), tenantId)
+          && incoming().tenantId == existing().tenantId
+          && incoming().createdBy == existing().createdBy
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && canTenantWriteAny(tenantId, 'canManagePatients', 'canManageConsultations', 'canManageTriage', 'canManageInsurance')
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'fullName', 'dateOfBirth', 'sex', 'phone', 'altPhone', 'email', 'address',
+            'emergencyContactName', 'emergencyContactPhone', 'nextOfKinName', 'nextOfKinRelation',
+            'bloodGroup', 'allergies', 'chronicConditions', 'medicalHistory',
+            'insurerId', 'insurerName', 'insuranceMembershipNo', 'insuranceMemberType',
+            'insuranceValidUntil', 'insuranceCoverageCategory', 'insuranceVerificationStatus',
+            'linkedUserUid', 'updatedAt'
+          ]);
+        allow delete: if isAdmin() && isValidId(tenantId) && isValidId(patientId);
+      }
+
+      // 5w. Appointments & Live Outpatient Queue
+      match /appointments/{appointmentId} {
+        allow get: if isValidId(tenantId) && isValidId(appointmentId)
+          && (isTenantMember(tenantId) || isAdmin() || (isSignedIn() && existing().linkedPatientUid == request.auth.uid));
+        allow list: if isValidId(tenantId)
+          && (isTenantMember(tenantId) || isAdmin() || (isSignedIn() && resource.data.linkedPatientUid == request.auth.uid));
+        allow create: if isVerified()
+          && isValidId(tenantId) && isValidId(appointmentId)
+          && isValidAppointment(incoming(), tenantId)
+          && incoming().createdBy == request.auth.uid
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && canTenantWriteAny(tenantId, 'canManagePatients', 'canManageTriage', 'canManageConsultations', 'canManageDental');
+        allow update: if isVerified()
+          && isValidId(tenantId) && isValidId(appointmentId)
+          && isValidAppointment(incoming(), tenantId)
+          && incoming().tenantId == existing().tenantId
+          && incoming().createdBy == existing().createdBy
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && canTenantWriteAny(tenantId, 'canManagePatients', 'canManageTriage', 'canManageConsultations', 'canManageDental')
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'department', 'doctorUid', 'doctorName', 'visitType', 'appointmentDate',
+            'appointmentTime', 'reason', 'status', 'priority', 'smsReminderSent', 'updatedAt'
+          ]);
+        allow delete: if isAdmin() && isValidId(tenantId) && isValidId(appointmentId);
+      }
+
+      // 5x. Nursing Triage & Vitals (Append-only clinical vitals log)
+      match /triageRecords/{triageId} {
+        allow get: if isValidId(tenantId) && isValidId(triageId) && (isTenantMember(tenantId) || isAdmin());
+        allow list: if isValidId(tenantId) && (isTenantMember(tenantId) || isAdmin());
+        allow create: if isVerified()
+          && isValidId(tenantId) && isValidId(triageId)
+          && isValidTriageRecord(incoming(), tenantId)
+          && incoming().createdAt == request.time
+          && canTenantWriteAny(tenantId, 'canManageTriage', 'canManageConsultations', '', '');
+        allow update, delete: if false;
+      }
+
+      // 5y. Doctor Consultations & Clinical Notes (STRICT: Only authorized clinicians; finalized notes immutable except audited amendments!)
+      match /consultations/{consultationId} {
+        allow get: if isValidId(tenantId) && isValidId(consultationId) && (isTenantMember(tenantId) || isAdmin());
+        allow list: if isValidId(tenantId) && (isTenantMember(tenantId) || isAdmin());
+        allow create: if isVerified()
+          && isValidId(tenantId) && isValidId(consultationId)
+          && isValidConsultation(incoming(), tenantId)
+          && incoming().doctorUid == request.auth.uid
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && (isAdmin() || (hasStaffPermission(tenantId, 'canManageConsultations') && hasActiveSubscription(tenantId)));
+        allow update: if isVerified()
+          && isValidId(tenantId) && isValidId(consultationId)
+          && isValidConsultation(incoming(), tenantId)
+          && incoming().tenantId == existing().tenantId
+          && incoming().patientId == existing().patientId
+          && incoming().doctorUid == existing().doctorUid
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && (isAdmin() || (hasStaffPermission(tenantId, 'canManageConsultations') && hasActiveSubscription(tenantId)))
+          && (
+            (existing().status == 'draft'
+              && incoming().diff(existing()).affectedKeys().hasOnly([
+                'chiefComplaint', 'historyOfPresentIllness', 'examinationFindings',
+                'diagnosis', 'icdCode', 'treatmentPlan', 'followUpDate',
+                'referralNotes', 'referredTo', 'status', 'finalizedAtIso',
+                'amendments', 'consultationFee', 'updatedAt'
+              ]))
+            ||
+            (existing().status == 'finalized'
+              && incoming().status == 'finalized'
+              && incoming().diff(existing()).affectedKeys().hasOnly(['amendments', 'updatedAt']))
+          );
+        allow delete: if false;
+      }
+
+      // 5z. Prescriptions & Pharmacy Dispensing
+      match /prescriptions/{prescriptionId} {
+        allow get: if isValidId(tenantId) && isValidId(prescriptionId)
+          && (isTenantMember(tenantId) || isAdmin() || (isSignedIn() && existing().linkedPatientUid == request.auth.uid));
+        allow list: if isValidId(tenantId)
+          && (isTenantMember(tenantId) || isAdmin() || (isSignedIn() && resource.data.linkedPatientUid == request.auth.uid));
+        allow create: if isVerified()
+          && isValidId(tenantId) && isValidId(prescriptionId)
+          && isValidPrescription(incoming(), tenantId)
+          && incoming().prescribedByUid == request.auth.uid
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && canTenantWriteAny(tenantId, 'canManageConsultations', 'canManageDental', 'canManagePrescriptions', '');
+        allow update: if isVerified()
+          && isValidId(tenantId) && isValidId(prescriptionId)
+          && isValidPrescription(incoming(), tenantId)
+          && incoming().tenantId == existing().tenantId
+          && incoming().patientId == existing().patientId
+          && incoming().prescribedByUid == existing().prescribedByUid
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && canTenantWriteAny(tenantId, 'canManagePrescriptions', 'canManageConsultations', '', '')
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'items', 'status', 'dispensedByUid', 'dispensedByName', 'dispensedAtIso',
+            'linkedSaleId', 'totalAmount', 'notes', 'modifications', 'updatedAt'
+          ]);
+        allow delete: if isAdmin() && isValidId(tenantId) && isValidId(prescriptionId);
+      }
+
+      // 5aa. Laboratory Test Catalogue
+      match /labTests/{testId} {
+        allow get: if isValidId(tenantId) && isValidId(testId) && (isTenantMember(tenantId) || isAdmin());
+        allow list: if isValidId(tenantId) && (isTenantMember(tenantId) || isAdmin());
+        allow create, update: if isVerified()
+          && isValidId(tenantId) && isValidId(testId)
+          && isValidLabTest(incoming(), tenantId)
+          && incoming().updatedAt == request.time
+          && canTenantWriteAny(tenantId, 'canManageLab', 'canManageMedicalCatalogue', '', '')
+          && (
+            (resource == null && incoming().createdBy == request.auth.uid && incoming().createdAt == request.time)
+            || (resource != null && incoming().tenantId == existing().tenantId && incoming().createdBy == existing().createdBy && incoming().createdAt == existing().createdAt)
+          );
+        allow delete: if isValidId(tenantId) && isValidId(testId)
+          && (isAdmin() || (isTenantOwner(tenantId) && hasActiveSubscription(tenantId)));
+      }
+
+      // 5ab. Laboratory Orders & Results (Verified results readable by linked patient)
+      match /labOrders/{orderId} {
+        allow get: if isValidId(tenantId) && isValidId(orderId)
+          && (isTenantMember(tenantId) || isAdmin() || (isSignedIn() && existing().linkedPatientUid == request.auth.uid && existing().status == 'verified'));
+        allow list: if isValidId(tenantId)
+          && (isTenantMember(tenantId) || isAdmin() || (isSignedIn() && resource.data.linkedPatientUid == request.auth.uid && resource.data.status == 'verified'));
+        allow create: if isVerified()
+          && isValidId(tenantId) && isValidId(orderId)
+          && isValidLabOrder(incoming(), tenantId)
+          && incoming().requestedByUid == request.auth.uid
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && canTenantWriteAny(tenantId, 'canManageLab', 'canManageConsultations', 'canManageDental', '');
+        allow update: if isVerified()
+          && isValidId(tenantId) && isValidId(orderId)
+          && isValidLabOrder(incoming(), tenantId)
+          && incoming().tenantId == existing().tenantId
+          && incoming().patientId == existing().patientId
+          && incoming().requestedByUid == existing().requestedByUid
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && (isAdmin() || (hasStaffPermission(tenantId, 'canManageLab') && hasActiveSubscription(tenantId)))
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'status', 'priority', 'sampleCollectedBy', 'sampleCollectedAtIso', 'rejectionReason',
+            'resultValue', 'resultInterpretation', 'isCriticalResult',
+            'enteredByUid', 'enteredByName', 'enteredAtIso',
+            'verifiedByUid', 'verifiedByName', 'verifiedAtIso', 'billingStatus', 'updatedAt'
+          ]);
+        allow delete: if isAdmin() && isValidId(tenantId) && isValidId(orderId);
+      }
+
+      // 5ac. Dental Clinic Records & 32-Tooth Odontogram
+      match /dentalRecords/{recordId} {
+        allow get: if isValidId(tenantId) && isValidId(recordId) && (isTenantMember(tenantId) || isAdmin());
+        allow list: if isValidId(tenantId) && (isTenantMember(tenantId) || isAdmin());
+        allow create, update: if isVerified()
+          && isValidId(tenantId) && isValidId(recordId)
+          && isValidDentalRecord(incoming(), tenantId)
+          && incoming().updatedAt == request.time
+          && canTenantWriteAny(tenantId, 'canManageDental', 'canManageConsultations', '', '')
+          && (
+            (resource == null && incoming().dentistUid == request.auth.uid && incoming().createdAt == request.time)
+            || (resource != null && incoming().tenantId == existing().tenantId && incoming().patientId == existing().patientId && incoming().dentistUid == existing().dentistUid && incoming().createdAt == existing().createdAt)
+          );
+        allow delete: if isAdmin() && isValidId(tenantId) && isValidId(recordId);
+      }
+
+      // 5ad. Radiology & Diagnostic Imaging Orders
+      match /radiologyOrders/{orderId} {
+        allow get: if isValidId(tenantId) && isValidId(orderId)
+          && (isTenantMember(tenantId) || isAdmin() || (isSignedIn() && existing().linkedPatientUid == request.auth.uid && existing().status == 'verified'));
+        allow list: if isValidId(tenantId)
+          && (isTenantMember(tenantId) || isAdmin() || (isSignedIn() && resource.data.linkedPatientUid == request.auth.uid && resource.data.status == 'verified'));
+        allow create: if isVerified()
+          && isValidId(tenantId) && isValidId(orderId)
+          && isValidRadiologyOrder(incoming(), tenantId)
+          && incoming().requestedByUid == request.auth.uid
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && canTenantWriteAny(tenantId, 'canManageRadiology', 'canManageConsultations', 'canManageDental', '');
+        allow update: if isVerified()
+          && isValidId(tenantId) && isValidId(orderId)
+          && isValidRadiologyOrder(incoming(), tenantId)
+          && incoming().tenantId == existing().tenantId
+          && incoming().patientId == existing().patientId
+          && incoming().requestedByUid == existing().requestedByUid
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && (isAdmin() || (hasStaffPermission(tenantId, 'canManageRadiology') && hasActiveSubscription(tenantId)))
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'status', 'scheduledFor', 'findings', 'impression', 'attachmentUrl',
+            'reportedByUid', 'reportedByName', 'verifiedByUid', 'verifiedByName',
+            'verifiedAtIso', 'billingStatus', 'updatedAt'
+          ]);
+        allow delete: if isAdmin() && isValidId(tenantId) && isValidId(orderId);
+      }
+
+      // 5ae. Hospital Wards
+      match /wards/{wardId} {
+        allow get: if isValidId(tenantId) && isValidId(wardId) && (isTenantMember(tenantId) || isAdmin());
+        allow list: if isValidId(tenantId) && (isTenantMember(tenantId) || isAdmin());
+        allow create, update: if isVerified()
+          && isValidId(tenantId) && isValidId(wardId)
+          && isValidHospitalWard(incoming(), tenantId)
+          && incoming().updatedAt == request.time
+          && (isAdmin() || ((hasStaffPermission(tenantId, 'canManageInpatient') || isTenantOwner(tenantId)) && hasActiveSubscription(tenantId)))
+          && (
+            (resource == null && incoming().createdBy == request.auth.uid && incoming().createdAt == request.time)
+            || (resource != null && incoming().tenantId == existing().tenantId && incoming().createdBy == existing().createdBy && incoming().createdAt == existing().createdAt)
+          );
+        allow delete: if isAdmin() && isValidId(tenantId) && isValidId(wardId);
+      }
+
+      // 5af. Hospital Beds (Occupancy Lock)
+      match /beds/{bedId} {
+        allow get: if isValidId(tenantId) && isValidId(bedId) && (isTenantMember(tenantId) || isAdmin());
+        allow list: if isValidId(tenantId) && (isTenantMember(tenantId) || isAdmin());
+        allow create, update: if isVerified()
+          && isValidId(tenantId) && isValidId(bedId)
+          && isValidHospitalBed(incoming(), tenantId)
+          && incoming().updatedAt == request.time
+          && canTenantWriteAny(tenantId, 'canManageInpatient', 'canManageConsultations', 'canManageTriage', '');
+        allow delete: if isAdmin() && isValidId(tenantId) && isValidId(bedId);
+      }
+
+      // 5ag. Hospital Inpatient Admissions & Discharge Management
+      match /admissions/{admissionId} {
+        allow get: if isValidId(tenantId) && isValidId(admissionId) && (isTenantMember(tenantId) || isAdmin());
+        allow list: if isValidId(tenantId) && (isTenantMember(tenantId) || isAdmin());
+        allow create, update: if isVerified()
+          && isValidId(tenantId) && isValidId(admissionId)
+          && isValidInpatientAdmission(incoming(), tenantId)
+          && incoming().updatedAt == request.time
+          && (
+            (resource == null && incoming().createdAt == request.time && canTenantWriteAny(tenantId, 'canManageInpatient', 'canManageConsultations', '', ''))
+            || (resource != null && incoming().tenantId == existing().tenantId && incoming().patientId == existing().patientId && incoming().createdAt == existing().createdAt && canTenantWriteAny(tenantId, 'canManageInpatient', 'canManageConsultations', 'canManageSales', 'canManageInsurance'))
+          );
+        allow delete: if isAdmin() && isValidId(tenantId) && isValidId(admissionId);
+      }
+
+      // 5ah. Inpatient Nursing Care Notes & MAR (Append-only)
+      match /nursingNotes/{noteId} {
+        allow get: if isValidId(tenantId) && isValidId(noteId) && (isTenantMember(tenantId) || isAdmin());
+        allow list: if isValidId(tenantId) && (isTenantMember(tenantId) || isAdmin());
+        allow create: if isVerified()
+          && isValidId(tenantId) && isValidId(noteId)
+          && isValidNursingCareNote(incoming(), tenantId)
+          && incoming().createdAt == request.time
+          && canTenantWriteAny(tenantId, 'canManageInpatient', 'canManageTriage', 'canManageConsultations', '');
+        allow update, delete: if false;
+      }
+
+      // 5ai. Insurance Providers (NHIF, Private, Corporate)
+      match /insurers/{insurerId} {
+        allow get: if isValidId(tenantId) && isValidId(insurerId) && (isTenantMember(tenantId) || isAdmin());
+        allow list: if isValidId(tenantId) && (isTenantMember(tenantId) || isAdmin());
+        allow create, update: if isVerified()
+          && isValidId(tenantId) && isValidId(insurerId)
+          && isValidInsuranceProvider(incoming(), tenantId)
+          && incoming().updatedAt == request.time
+          && (isAdmin() || ((hasStaffPermission(tenantId, 'canManageInsurance') || isTenantOwner(tenantId)) && hasActiveSubscription(tenantId)))
+          && (
+            (resource == null && incoming().createdBy == request.auth.uid && incoming().createdAt == request.time)
+            || (resource != null && incoming().tenantId == existing().tenantId && incoming().createdBy == existing().createdBy && incoming().createdAt == existing().createdAt)
+          );
+        allow delete: if isValidId(tenantId) && isValidId(insurerId)
+          && (isAdmin() || (isTenantOwner(tenantId) && hasActiveSubscription(tenantId)));
+      }
+
+      // 5aj. Insurance Claims & Reconciliation
+      match /insuranceClaims/{claimId} {
+        allow get: if isValidId(tenantId) && isValidId(claimId) && (isTenantMember(tenantId) || isAdmin());
+        allow list: if isValidId(tenantId) && (isTenantMember(tenantId) || isAdmin());
+        allow create, update: if isVerified()
+          && isValidId(tenantId) && isValidId(claimId)
+          && isValidInsuranceClaim(incoming(), tenantId)
+          && incoming().updatedAt == request.time
+          && canTenantWriteAny(tenantId, 'canManageInsurance', 'canManageSales', '', '')
+          && (
+            (resource == null && incoming().createdByUid == request.auth.uid && incoming().createdAt == request.time)
+            || (resource != null && incoming().tenantId == existing().tenantId && incoming().patientId == existing().patientId && incoming().createdByUid == existing().createdByUid && incoming().createdAt == existing().createdAt)
+          );
+        allow delete: if isAdmin() && isValidId(tenantId) && isValidId(claimId);
+      }
+
+      // 5ak. Medical Service & Price Catalogue
+      match /medicalServices/{serviceId} {
+        allow get: if isValidId(tenantId) && isValidId(serviceId) && (isTenantMember(tenantId) || isAdmin());
+        allow list: if isValidId(tenantId) && (isTenantMember(tenantId) || isAdmin());
+        allow create, update: if isVerified()
+          && isValidId(tenantId) && isValidId(serviceId)
+          && isValidMedicalServiceItem(incoming(), tenantId)
+          && incoming().updatedAt == request.time
+          && (isAdmin() || ((hasStaffPermission(tenantId, 'canManageMedicalCatalogue') || isTenantOwner(tenantId)) && hasActiveSubscription(tenantId)))
+          && (
+            (resource == null && incoming().createdBy == request.auth.uid && incoming().createdAt == request.time)
+            || (resource != null && incoming().tenantId == existing().tenantId && incoming().createdBy == existing().createdBy && incoming().createdAt == existing().createdAt)
+          );
+        allow delete: if isValidId(tenantId) && isValidId(serviceId)
+          && (isAdmin() || (isTenantOwner(tenantId) && hasActiveSubscription(tenantId)));
+      }
+
+      // 5al. Pharmacy Purchase Orders & Goods Received
+      match /purchaseOrders/{poId} {
+        allow get: if isValidId(tenantId) && isValidId(poId) && (isTenantMember(tenantId) || isAdmin());
+        allow list: if isValidId(tenantId) && (isTenantMember(tenantId) || isAdmin());
+        allow create, update: if isVerified()
+          && isValidId(tenantId) && isValidId(poId)
+          && isValidPharmacyPO(incoming(), tenantId)
+          && incoming().updatedAt == request.time
+          && canTenantWriteAny(tenantId, 'canManageInventory', 'canManageSuppliers', '', '')
+          && (
+            (resource == null && incoming().createdByUid == request.auth.uid && incoming().createdAt == request.time)
+            || (resource != null && incoming().tenantId == existing().tenantId && incoming().createdByUid == existing().createdByUid && incoming().createdAt == existing().createdAt)
+          );
+        allow delete: if isAdmin() && isValidId(tenantId) && isValidId(poId);
+      }
+
+      // 5am. Patient Record Access Audit Logs (Append-only)
+      match /patientAccessLogs/{logId} {
+        allow get: if isValidId(tenantId) && isValidId(logId)
+          && (isTenantOwner(tenantId) || isAdmin() || hasStaffPermission(tenantId, 'canViewAuditTrail'));
+        allow list: if isValidId(tenantId)
+          && (isTenantOwner(tenantId) || isAdmin() || hasStaffPermission(tenantId, 'canViewAuditTrail'));
+        allow create: if isVerified()
+          && isValidId(tenantId) && isValidId(logId)
+          && isValidPatientAccessLog(incoming(), tenantId)
+          && incoming().createdAt == request.time
+          && (isAdmin() || isTenantMember(tenantId));
+        allow update, delete: if false;
+      }
     }
 
     // 6. Subscription Payments (Always allowed even when subscription is expired!)
@@ -2146,13 +3624,13 @@ service cloud.firestore {
         && (isAdmin() || isTenantOwner(incoming().tenantId));
       allow update: if isAdmin()
         && isValidId(paymentId)
-        && isValidSubscriptionPayment(incoming())
         && incoming().tenantId == existing().tenantId
         && incoming().submittedByUid == existing().submittedByUid
         && incoming().createdAt == existing().createdAt
         && incoming().updatedAt == request.time
         && existing().status == 'pending'
         && incoming().status in ['approved', 'rejected']
+        && isValidString(incoming().adminNotes, 0, 500)
         && incoming().reviewedByUid == request.auth.uid
         && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'adminNotes', 'reviewedByUid', 'updatedAt']);
       allow delete: if isAdmin() && isValidId(paymentId);
@@ -2185,11 +3663,12 @@ service cloud.firestore {
         && (isAdmin() || isTenantMember(incoming().tenantId));
       allow update: if isAdmin()
         && isValidId(ticketId)
-        && isValidSupportTicket(incoming())
         && incoming().tenantId == existing().tenantId
         && incoming().submittedByUid == existing().submittedByUid
         && incoming().createdAt == existing().createdAt
         && incoming().updatedAt == request.time
+        && incoming().status in ['open', 'in_progress', 'resolved', 'closed']
+        && isValidString(incoming().adminReply, 0, 1000)
         && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'adminReply', 'updatedAt']);
       allow delete: if isAdmin() && isValidId(ticketId);
     }
@@ -2197,7 +3676,7 @@ service cloud.firestore {
     // 9. Platform Notifications
     match /platformNotifications/{notifId} {
       allow get: if isSignedIn() && isValidId(notifId);
-      allow list: if isSignedIn() && (isAdmin() || resource.data.targetTenantId == 'all');
+      allow list: if isSignedIn() && (isAdmin() || resource.data.targetTenantId == 'all' || isTenantMember(resource.data.targetTenantId));
       allow create: if isAdmin()
         && isValidId(notifId)
         && isValidPlatformNotification(incoming())
@@ -2222,16 +3701,11 @@ service cloud.firestore {
     match /publicNews/{articleId} {
       allow get: if isValidId(articleId) && (existing().published == true || isAdmin());
       allow list: if resource.data.published == true || isAdmin();
-      allow create: if isAdmin()
+      allow create, update: if isAdmin()
         && isValidId(articleId)
         && isValidPublicNewsArticle(incoming())
-        && incoming().createdAt == request.time
-        && incoming().updatedAt == request.time;
-      allow update: if isAdmin()
-        && isValidId(articleId)
-        && isValidPublicNewsArticle(incoming())
-        && incoming().createdAt == existing().createdAt
-        && incoming().updatedAt == request.time;
+        && incoming().updatedAt == request.time
+        && ((resource == null && incoming().createdAt == request.time) || (resource != null && incoming().createdAt == existing().createdAt));
       allow delete: if isAdmin() && isValidId(articleId);
     }
 
@@ -2239,16 +3713,11 @@ service cloud.firestore {
     match /publicTestimonials/{testimonialId} {
       allow get: if isValidId(testimonialId) && (existing().published == true || isAdmin());
       allow list: if resource.data.published == true || isAdmin();
-      allow create: if isAdmin()
+      allow create, update: if isAdmin()
         && isValidId(testimonialId)
         && isValidPublicTestimonial(incoming())
-        && incoming().createdAt == request.time
-        && incoming().updatedAt == request.time;
-      allow update: if isAdmin()
-        && isValidId(testimonialId)
-        && isValidPublicTestimonial(incoming())
-        && incoming().createdAt == existing().createdAt
-        && incoming().updatedAt == request.time;
+        && incoming().updatedAt == request.time
+        && ((resource == null && incoming().createdAt == request.time) || (resource != null && incoming().createdAt == existing().createdAt));
       allow delete: if isAdmin() && isValidId(testimonialId);
     }
 
@@ -2263,10 +3732,49 @@ service cloud.firestore {
         && incoming().createdAt == request.time;
       allow update: if isAdmin()
         && isValidId(inquiryId)
-        && isValidContactInquiry(incoming())
         && incoming().createdAt == existing().createdAt
+        && incoming().status in ['new', 'reviewed', 'replied']
+        && isValidString(incoming().adminNotes, 0, 1000)
         && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'adminNotes']);
       allow delete: if isAdmin() && isValidId(inquiryId);
+    }
+
+    // 14. Paid Login Page Advertisements (Publicly readable ONLY when paid, approved, and active; Super Admin managed)
+    match /loginAds/{adId} {
+      allow get: if isValidId(adId)
+        && (
+          isAdmin()
+          || (existing().isActive == true && existing().paymentStatus == 'paid' && existing().approvalStatus == 'approved')
+        );
+      allow list: if isAdmin()
+        || (resource.data.isActive == true && resource.data.paymentStatus == 'paid' && resource.data.approvalStatus == 'approved');
+      allow create, update: if isAdmin()
+        && isValidId(adId)
+        && isValidLoginAd(incoming())
+        && incoming().updatedAt == request.time
+        && (
+          (resource == null && incoming().createdBy == request.auth.uid && incoming().createdAt == request.time)
+          || (resource != null && incoming().createdBy == existing().createdBy && incoming().createdAt == existing().createdAt)
+        );
+      allow delete: if isAdmin() && isValidId(adId);
+    }
+
+    // 15. Super Admin Support Access Logs (Immutable audit trail of tenant support sessions)
+    match /supportAccessLogs/{sessionId} {
+      allow get: if isAdmin() && isValidId(sessionId);
+      allow list: if isAdmin();
+      allow create: if isAdmin()
+        && isValidId(sessionId)
+        && isValidSupportAccessLog(incoming())
+        && incoming().startedAt == request.time;
+      allow update: if isAdmin()
+        && isValidId(sessionId)
+        && incoming().superAdminUid == existing().superAdminUid
+        && incoming().tenantId == existing().tenantId
+        && incoming().startedAt == existing().startedAt
+        && isOptString(incoming(), 'actionsSummary', 1000)
+        && incoming().diff(existing()).affectedKeys().hasOnly(['endedAt', 'actionsSummary']);
+      allow delete: if false;
     }
   }
 }

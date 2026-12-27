@@ -4,18 +4,39 @@ import {
   ArrowRight,
   Building2,
   CheckCircle2,
+  ChevronLeft,
+  ChevronRight,
+  ExternalLink,
+  Globe,
   KeyRound,
   LogOut,
   Mail,
+  Pause,
+  Play,
   ShieldCheck,
   ShoppingBag,
+  Sparkles,
   Store,
   UserPlus,
 } from 'lucide-react';
+import heroCorporateImg from '../assets/images/hero_corporate_erp_1798221237183.jpg';
 import { BrandMark } from './BrandMark';
 import { useAuth } from '../contexts/AuthContext';
-import { claimStaffInvite, createTenantShop } from '../lib/firestoreService';
-import { BUSINESS_TYPE_LABELS, type BusinessType } from '../types/erp';
+import { useLanguage } from '../contexts/LanguageContext';
+import {
+  claimStaffInvite,
+  createTenantShop,
+  listLoginAds,
+  previewStaffInvite,
+} from '../lib/firestoreService';
+import { INDUSTRY_PROFILES } from '../lib/industryModules';
+import {
+  BUSINESS_TYPE_LABELS,
+  STAFF_ROLE_LABELS,
+  type BusinessType,
+  type LoginAd,
+  type StaffInvitePreview,
+} from '../types/erp';
 
 type AuthMode = 'signin' | 'register' | 'reset';
 
@@ -23,15 +44,43 @@ interface AuthScreenProps {
   initialMode?: 'signin' | 'register';
   onChooseCustomerMode?: () => void;
   onBackToHome?: () => void;
+  onEnterDemo?: () => void;
 }
 
 export const AuthScreen: React.FC<AuthScreenProps> = ({
   initialMode = 'signin',
   onChooseCustomerMode,
   onBackToHome,
+  onEnterDemo,
 }) => {
+  const { language, setLanguage, pick } = useLanguage();
+  const [loginAds, setLoginAds] = useState<LoginAd[]>([]);
+  const [adIndex, setAdIndex] = useState(0);
+  const [adsPaused, setAdsPaused] = useState(false);
+
+  useEffect(() => {
+    let active = true;
+    listLoginAds(false)
+      .then((ads) => {
+        if (active) setLoginAds(ads);
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  useEffect(() => {
+    if (loginAds.length <= 1 || adsPaused) return;
+    const timer = window.setInterval(() => {
+      setAdIndex((prev) => (prev + 1) % loginAds.length);
+    }, 6500);
+    return () => window.clearInterval(timer);
+  }, [loginAds.length, adsPaused]);
   const {
     firebaseUser,
+    pendingInviteCode,
+    setPendingInviteCode,
     signInGoogle,
     signInEmail,
     registerEmail,
@@ -58,14 +107,51 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
   const [info, setInfo] = useState('');
 
   // Onboarding states (when authenticated & verified, without a tenant yet)
-  const [onboardTab, setOnboardTab] = useState<'create_shop' | 'join_staff' | 'customer'>('create_shop');
+  const [onboardTab, setOnboardTab] = useState<'create_shop' | 'join_staff' | 'customer'>(() =>
+    pendingInviteCode ? 'join_staff' : 'create_shop'
+  );
   const [shopName, setShopName] = useState('');
   const [businessType, setBusinessType] = useState<BusinessType>('fertility_care');
   const [shopPhone, setShopPhone] = useState('');
   const [shopAddress, setShopAddress] = useState('');
   const [currency, setCurrency] = useState('TZS');
   const [isPublicStorefront, setIsPublicStorefront] = useState(true);
-  const [inviteCode, setInviteCode] = useState('');
+  const [inviteCode, setInviteCode] = useState(pendingInviteCode || '');
+  const [showPreAuthInvite, setShowPreAuthInvite] = useState(Boolean(pendingInviteCode));
+  const [invitePreview, setInvitePreview] = useState<StaffInvitePreview | null>(null);
+  const [verifyingInvite, setVerifyingInvite] = useState(false);
+
+  const handleVerifyInviteCode = async (rawCode?: string) => {
+    const codeToCheck = (rawCode ?? inviteCode).trim();
+    setError('');
+    setInfo('');
+    if (!codeToCheck) {
+      setError('Please enter your staff invitation code.');
+      return;
+    }
+    setVerifyingInvite(true);
+    try {
+      const preview = await previewStaffInvite(codeToCheck);
+      setInvitePreview(preview);
+      if (preview.valid) {
+        setInviteCode(preview.code);
+        setPendingInviteCode(preview.code);
+        setRegRole('shop_staff');
+        setInfo(
+          `Invitation verified for ${preview.tenantName}${preview.branchName ? ` (${preview.branchName})` : ''} as ${STAFF_ROLE_LABELS[preview.role] || preview.role}. Sign in to your existing account or register a new account below to join immediately.`
+        );
+      } else {
+        setPendingInviteCode('');
+        setError(preview.reason || 'This invitation code is no longer valid.');
+      }
+    } catch (err) {
+      setInvitePreview(null);
+      setPendingInviteCode('');
+      setError(err instanceof Error ? err.message : 'Unable to validate invitation code.');
+    } finally {
+      setVerifyingInvite(false);
+    }
+  };
 
   const handleGoogleSignIn = async () => {
     setError('');
@@ -141,13 +227,16 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
   const handleClaimInvite = async (e: React.FormEvent) => {
     e.preventDefault();
     setError('');
+    setInfo('');
     if (!inviteCode.trim()) {
       setError('Enter the invite code provided by your shop owner.');
       return;
     }
     setBusy(true);
     try {
-      await claimStaffInvite(inviteCode.trim());
+      const joined = await claimStaffInvite(inviteCode.trim());
+      setPendingInviteCode('');
+      setInfo(`Welcome to ${joined.tenantName}! Opening your shop dashboard...`);
       await refreshAccount();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Could not claim staff invite.');
@@ -190,6 +279,11 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
                 <span className="font-semibold text-slate-900">{firebaseUser.email}</span>.
                 Verify your email to activate tenant-isolated ERP access.
               </p>
+              {pendingInviteCode && (
+                <div className="mt-4 p-3 rounded-xl bg-emerald-50 border border-emerald-200 text-xs text-emerald-800">
+                  Staff invitation code <strong className="font-mono-num">{pendingInviteCode}</strong> is saved and will automatically link you to the shop as soon as you verify your email.
+                </div>
+              )}
               {info && (
                 <div className="mt-4 p-3 rounded-xl bg-sky-50 border border-sky-200 text-xs text-[#0F265C]">
                   {info}
@@ -363,7 +457,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
                     </div>
                     <div>
                       <label className="block text-xs font-semibold text-slate-700 mb-1.5">
-                        Business Category *
+                        Business / Healthcare Facility Type *
                       </label>
                       <select
                         value={businessType}
@@ -377,6 +471,32 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
                         ))}
                       </select>
                     </div>
+                  </div>
+
+                  {/* Auto-activated Modules & Departments Preview */}
+                  {INDUSTRY_PROFILES[businessType] && (
+                    <div className="p-3.5 rounded-xl bg-sky-50/80 border border-sky-200/80 text-xs space-y-1.5">
+                      <div className="font-bold text-[#0F265C] flex items-center justify-between gap-2">
+                        <span>Auto-Configured Workspace: {INDUSTRY_PROFILES[businessType].label}</span>
+                        <span className="px-2 py-0.5 text-[10px] font-bold uppercase rounded-md bg-white text-[#0F265C] border border-sky-200">
+                          {INDUSTRY_PROFILES[businessType].isHealthcare ? 'Healthcare ERP' : 'Business ERP'}
+                        </span>
+                      </div>
+                      <p className="text-[11px] text-slate-600">{INDUSTRY_PROFILES[businessType].description}</p>
+                      <div className="flex flex-wrap gap-1 pt-0.5">
+                        {INDUSTRY_PROFILES[businessType].defaultDepartments.map((dept) => (
+                          <span
+                            key={dept}
+                            className="px-2 py-0.5 text-[10px] font-semibold bg-white text-slate-700 border border-slate-200 rounded-md"
+                          >
+                            {dept}
+                          </span>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                     <div>
                       <label className="block text-xs font-semibold text-slate-700 mb-1.5">
                         Business Phone / WhatsApp
@@ -450,32 +570,61 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
               )}
 
               {onboardTab === 'join_staff' && (
-                <form onSubmit={handleClaimInvite} className="space-y-4 max-w-md">
+                <form onSubmit={handleClaimInvite} className="space-y-4 max-w-lg">
                   <p className="text-sm text-slate-600 leading-relaxed">
-                    Enter the invite code issued by your Shop Owner for{' '}
+                    Enter the invitation code issued by your Shop Owner. Signed in as{' '}
                     <span className="font-semibold text-slate-900">{firebaseUser.email}</span>.
-                    Your role permissions are verified directly against the shop&apos;s invite record.
+                    You do not need a new account — accepting links your existing account directly to the shop.
                   </p>
                   <div>
                     <label className="block text-xs font-semibold text-slate-700 mb-1.5">
-                      Staff Invite Code *
+                      Staff Invitation Code *
                     </label>
-                    <input
-                      type="text"
-                      required
-                      placeholder="e.g. INV_M8K2A9_X4B1"
-                      value={inviteCode}
-                      onChange={(e) => setInviteCode(e.target.value)}
-                      className="w-full px-3.5 py-2.5 text-sm font-mono-num border border-slate-300 rounded-xl focus:outline-none focus:ring-2 focus:ring-[#162C6B]/25 focus:border-[#162C6B]"
-                    />
+                    <div className="flex gap-2">
+                      <input
+                        type="text"
+                        required
+                        placeholder="e.g. INV_M8K2A9_X4B1"
+                        value={inviteCode}
+                        onChange={(e) => {
+                          setInviteCode(e.target.value);
+                          setInvitePreview(null);
+                        }}
+                        className="flex-1 px-3.5 py-2.5 text-sm font-mono-num uppercase border border-slate-300 rounded-xl focus:outline-none focus:ring-2 focus:ring-[#162C6B]/25 focus:border-[#162C6B]"
+                      />
+                      <button
+                        type="button"
+                        disabled={verifyingInvite || !inviteCode.trim()}
+                        onClick={() => handleVerifyInviteCode()}
+                        className="px-4 py-2.5 text-xs font-semibold text-[#162C6B] bg-sky-50 hover:bg-sky-100 border border-sky-200 rounded-xl whitespace-nowrap"
+                      >
+                        {verifyingInvite ? 'Checking...' : 'Check Code'}
+                      </button>
+                    </div>
                   </div>
+                  {invitePreview && invitePreview.valid && (
+                    <div className="p-3.5 rounded-xl bg-emerald-50 border border-emerald-200 text-xs space-y-1 text-emerald-900">
+                      <div className="font-bold flex items-center gap-1.5">
+                        <CheckCircle2 className="w-4 h-4 text-emerald-600" />
+                        Valid Invitation Confirmed
+                      </div>
+                      <div>
+                        Shop: <strong>{invitePreview.tenantName}</strong>
+                        {invitePreview.branchName ? ` · Branch: ${invitePreview.branchName}` : ''}
+                      </div>
+                      <div>
+                        Assigned Role: <strong>{STAFF_ROLE_LABELS[invitePreview.role] || invitePreview.role}</strong>
+                        {invitePreview.expiresAtIso ? ` · Expires: ${invitePreview.expiresAtIso.slice(0, 10)}` : ''}
+                      </div>
+                    </div>
+                  )}
                   <button
                     type="submit"
                     disabled={busy}
                     className="inline-flex items-center gap-2 px-5 py-2.5 bg-[#162C6B] hover:bg-[#0F265C] disabled:opacity-50 text-white text-sm font-semibold rounded-xl transition-colors"
                   >
                     <KeyRound className="w-4 h-4" />
-                    {busy ? 'Verifying Invite...' : 'Join Shop Workspace'}
+                    {busy ? 'Joining Shop...' : 'Accept Invitation & Open Shop Dashboard'}
                   </button>
                 </form>
               )}
@@ -510,77 +659,197 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
         <div className="w-[42%] bg-[#DC2626]" />
       </div>
       <div className="flex-1 grid grid-cols-1 lg:grid-cols-12">
-        {/* Left enterprise navy-to-blue gradient value panel */}
-        <div className="lg:col-span-5 bg-[linear-gradient(155deg,#0A1D4D_0%,#112F74_52%,#1465A8_100%)] text-white p-8 sm:p-12 flex flex-col justify-between">
-          <div>
-            <div className="flex items-center justify-between gap-4">
-              <BrandMark size="lg" inverted showSubtitle />
-              {onBackToHome && (
-                <button
-                  type="button"
-                  onClick={onBackToHome}
-                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-white/10 hover:bg-white/20 text-xs font-semibold text-white border border-white/15 transition-colors whitespace-nowrap"
-                >
-                  <ArrowLeft className="w-3.5 h-3.5" />
-                  Mwanzo / Home
-                </button>
-              )}
-            </div>
-            <div className="mt-14 max-w-md">
-              <div className="text-[11px] font-bold uppercase tracking-[0.14em] text-sky-200/85 mb-2">
-                Multi-Tenant Healthcare &amp; Retail ERP
-              </div>
-              <h1 className="text-3xl sm:text-4xl font-display font-extrabold tracking-tight leading-tight text-white">
-                Independent multi-tenant ERP for health, wellness &amp; retail shops.
-              </h1>
-              <p className="mt-4 text-sm sm:text-base text-sky-100/85 leading-relaxed">
-                Manage POS sales, inventory &amp; expiry dates, customer debts, Akiba savings, NextSMS &amp; WhatsApp follow-ups, financial P&amp;L reports, and AI insights under strict tenant isolation.
-              </p>
-            </div>
-
-            <div className="mt-10 space-y-4 text-sm text-sky-100/90">
-              <div className="flex items-start gap-3">
-                <ShieldCheck className="w-5 h-5 text-sky-300 shrink-0 mt-0.5" />
-                <div>
-                  <div className="font-semibold text-white">Database-enforced tenant &amp; financial isolation</div>
-                  <div className="text-xs text-sky-100/75 mt-0.5">
-                    Every shop operates in its own isolated Firestore workspace with role-based staff controls, hidden admin profit/cost ledgers, and automated subscription checks.
-                  </div>
-                </div>
-              </div>
-              <div className="flex items-start gap-3">
-                <CheckCircle2 className="w-5 h-5 text-sky-300 shrink-0 mt-0.5" />
-                <div>
-                  <div className="font-semibold text-white">Complete Base44 data migration built in</div>
-                  <div className="text-xs text-sky-100/75 mt-0.5">
-                    Import existing CSV &amp; JSON records for products, customers, sales, expenses, and debts with duplicate detection and validation reports.
-                  </div>
-                </div>
-              </div>
-            </div>
+        {/* LEFT COLUMN: Paid Animated Advertisements Showcase (with FertiCare corporate fallback) */}
+        <div className="lg:col-span-6 relative overflow-hidden bg-[linear-gradient(155deg,#0A1D4D_0%,#112F74_52%,#1465A8_100%)] text-white p-8 sm:p-10 flex flex-col justify-between min-h-[380px]">
+          <div className="relative z-10 flex items-center justify-between gap-4">
+            <BrandMark size="lg" inverted showSubtitle />
+            {onBackToHome && (
+              <button
+                type="button"
+                onClick={onBackToHome}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-white/10 hover:bg-white/20 text-xs font-semibold text-white border border-white/15 transition-colors whitespace-nowrap"
+              >
+                <ArrowLeft className="w-3.5 h-3.5" />
+                {pick('Rudi Mwanzo', 'Homepage')}
+              </button>
+            )}
           </div>
 
-          <div className="mt-12 pt-6 border-t border-white/15 text-xs text-sky-200/80 flex items-center justify-between gap-4">
+          {loginAds.length > 0 ? (
+            (() => {
+              const ad = loginAds[adIndex % loginAds.length];
+              const animClass =
+                ad.animationStyle === 'pulse_glow'
+                  ? 'animate-pulse'
+                  : ad.animationStyle === 'slide_fade'
+                    ? 'transition-all duration-700'
+                    : 'scale-[1.03] transition-transform duration-[6000ms] ease-out';
+              return (
+                <div className="relative z-10 my-8 space-y-4">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="px-2.5 py-1 rounded-md bg-amber-400/20 border border-amber-300/40 text-amber-200 text-[10px] font-bold uppercase tracking-widest">
+                      {pick('Tangazo Lililolipiwa', 'Sponsored Partner')} · {ad.advertiserName}
+                    </span>
+                    {loginAds.length > 1 && (
+                      <div className="inline-flex items-center gap-1">
+                        <button
+                          type="button"
+                          onClick={() => setAdIndex((prev) => (prev - 1 + loginAds.length) % loginAds.length)}
+                          className="p-1.5 rounded-lg bg-white/10 hover:bg-white/20"
+                          aria-label="Previous ad"
+                        >
+                          <ChevronLeft className="w-3.5 h-3.5" />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setAdsPaused((p) => !p)}
+                          className="p-1.5 rounded-lg bg-white/10 hover:bg-white/20"
+                          aria-label={adsPaused ? 'Play ads' : 'Pause ads'}
+                        >
+                          {adsPaused ? <Play className="w-3.5 h-3.5" /> : <Pause className="w-3.5 h-3.5" />}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setAdIndex((prev) => (prev + 1) % loginAds.length)}
+                          className="p-1.5 rounded-lg bg-white/10 hover:bg-white/20"
+                          aria-label="Next ad"
+                        >
+                          <ChevronRight className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
+                    )}
+                  </div>
+
+                  <div className="rounded-2xl overflow-hidden border border-white/20 bg-slate-950/40 shadow-2xl aspect-[16/10] relative">
+                    {ad.mediaType === 'video' ? (
+                      <video
+                        key={ad.id}
+                        src={ad.mediaUrl}
+                        autoPlay
+                        muted
+                        loop
+                        playsInline
+                        className="w-full h-full object-cover"
+                      />
+                    ) : (
+                      <img
+                        key={ad.id}
+                        src={ad.mediaUrl}
+                        alt={ad.campaignTitle}
+                        className={`w-full h-full object-cover ${animClass}`}
+                      />
+                    )}
+                    <div className="absolute inset-0 bg-gradient-to-t from-[#0A1D4D]/90 via-transparent to-transparent" />
+                    <div className="absolute bottom-0 inset-x-0 p-5 space-y-2">
+                      <h2 className="text-xl sm:text-2xl font-display font-extrabold text-white leading-tight">
+                        {ad.campaignTitle}
+                      </h2>
+                      {ad.tagline && <p className="text-xs sm:text-sm text-sky-100/90">{ad.tagline}</p>}
+                      {ad.ctaUrl && (
+                        <a
+                          href={ad.ctaUrl}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-white text-[#0F265C] hover:bg-sky-50 text-xs font-bold shadow-sm"
+                        >
+                          {ad.ctaText || 'Learn More'}
+                          <ExternalLink className="w-3.5 h-3.5" />
+                        </a>
+                      )}
+                    </div>
+                  </div>
+                </div>
+              );
+            })()
+          ) : (
+            <div className="relative z-10 my-8 space-y-5">
+              <div className="rounded-2xl overflow-hidden border border-white/20 shadow-2xl aspect-[16/9] relative">
+                <img
+                  src={heroCorporateImg}
+                  alt="FertiCare ERP Business Operations"
+                  className="w-full h-full object-cover"
+                />
+                <div className="absolute inset-0 bg-gradient-to-t from-[#0A1D4D]/90 via-[#0A1D4D]/35 to-transparent" />
+                <div className="absolute bottom-0 inset-x-0 p-5">
+                  <div className="text-[10px] font-bold uppercase tracking-[0.14em] text-sky-300">
+                    {pick('MFUMO WA KISASA WA BIASHARA', 'MULTI-TENANT ENTERPRISE ERP')}
+                  </div>
+                  <h1 className="text-2xl sm:text-3xl font-display font-extrabold text-white mt-1 leading-tight">
+                    {pick(
+                      'Simamia mauzo, dozi za wagonjwa, madeni, Ankara na akiba sehemu moja.',
+                      'Manage sales, patient dosage follow-ups, debts, VAT invoices & inventory in one cloud.'
+                    )}
+                  </h1>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs text-sky-100/90">
+                <div className="p-3.5 rounded-xl bg-white/10 border border-white/15 flex items-start gap-2.5">
+                  <ShieldCheck className="w-4 h-4 text-sky-300 shrink-0 mt-0.5" />
+                  <div>
+                    <div className="font-bold text-white">{pick('Jaribio la Bure Siku 14', '14-Day Free Trial')}</div>
+                    <div className="text-[11px] text-sky-100/80 mt-0.5">
+                      {pick('Kila duka lina hifadhi yake binafsi na salama.', 'Strict multi-tenant isolation for every business.')}
+                    </div>
+                  </div>
+                </div>
+                <div className="p-3.5 rounded-xl bg-white/10 border border-white/15 flex items-start gap-2.5">
+                  <CheckCircle2 className="w-4 h-4 text-sky-300 shrink-0 mt-0.5" />
+                  <div>
+                    <div className="font-bold text-white">{pick('Ufuatiliaji wa Dozi & VAT 18%', 'Dosage Care & 18% VAT')}</div>
+                    <div className="text-[11px] text-sky-100/80 mt-0.5">
+                      {pick('Proforma, Ankara, Risiti na ujumbe wa SMS/WhatsApp.', 'Proforma, Invoices, Receipts & approved SMS/WhatsApp.')}
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </div>
+          )}
+
+          <div className="relative z-10 pt-4 border-t border-white/15 text-xs text-sky-200/80 flex items-center justify-between gap-4">
             <span>FertiCare ERP · Powered by KABEYA</span>
-            <span>Multi-Tenant Cloud Platform</span>
+            <span>{pick('Jaribio la Bure Siku 14', '14-Day Free Trial')}</span>
           </div>
         </div>
 
-        {/* Right auth card */}
-        <div className="lg:col-span-7 flex items-center justify-center p-6 sm:p-12">
+        {/* RIGHT COLUMN: Login / Register Form + Language Switcher + Demo Training Account */}
+        <div className="lg:col-span-6 flex items-center justify-center p-6 sm:p-10">
           <div className="w-full max-w-md bg-white border border-slate-200/90 rounded-2xl shadow-xs p-7 sm:p-8">
-            {onBackToHome && (
-              <div className="mb-4">
+            <div className="mb-4 flex items-center justify-between gap-2">
+              {onBackToHome ? (
                 <button
                   type="button"
                   onClick={onBackToHome}
                   className="inline-flex items-center gap-1.5 text-xs font-semibold text-slate-500 hover:text-[#0F265C] transition-colors"
                 >
                   <ArrowLeft className="w-3.5 h-3.5" />
-                  Rudi Mwanzo / Back to Homepage
+                  {pick('Rudi Mwanzo', 'Back to Home')}
+                </button>
+              ) : (
+                <span />
+              )}
+              <div className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-slate-50 p-0.5 text-[11px] font-bold">
+                <Globe className="w-3.5 h-3.5 text-slate-400 ml-1.5" />
+                <button
+                  type="button"
+                  onClick={() => setLanguage('sw')}
+                  className={`px-2 py-0.5 rounded-md ${
+                    language === 'sw' ? 'bg-[#0F265C] text-white' : 'text-slate-600'
+                  }`}
+                >
+                  SW
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setLanguage('en')}
+                  className={`px-2 py-0.5 rounded-md ${
+                    language === 'en' ? 'bg-[#0F265C] text-white' : 'text-slate-600'
+                  }`}
+                >
+                  EN
                 </button>
               </div>
-            )}
+            </div>
             <div className="mb-6">
               <h2 className="text-xl font-display font-bold text-[#0F265C]">
                 {mode === 'signin'
@@ -606,6 +875,87 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
             {info && (
               <div className="mb-4 p-3 rounded-xl bg-sky-50 border border-sky-200 text-xs text-[#0F265C] leading-relaxed">
                 {info}
+              </div>
+            )}
+
+            {/* Pre-auth Staff Invitation Code Entry (Works for BOTH new staff registration & existing accounts!) */}
+            {mode !== 'reset' && (
+              <div className="mb-4 rounded-xl border border-sky-200/80 bg-sky-50/60 p-3">
+                <button
+                  type="button"
+                  onClick={() => setShowPreAuthInvite((v) => !v)}
+                  className="w-full flex items-center justify-between text-xs font-bold text-[#0F265C]"
+                >
+                  <span className="inline-flex items-center gap-1.5">
+                    <KeyRound className="w-3.5 h-3.5 text-[#1465A8]" />
+                    {invitePreview?.valid
+                      ? `Staff Invite Ready: ${invitePreview.tenantName}`
+                      : 'Have a Staff Invitation Code?'}
+                  </span>
+                  <span className="text-[11px] font-semibold text-[#1465A8]">
+                    {showPreAuthInvite ? 'Hide' : 'Enter Code'}
+                  </span>
+                </button>
+                {showPreAuthInvite && (
+                  <div className="mt-2.5 space-y-2.5">
+                    <p className="text-[11px] text-slate-600 leading-relaxed">
+                      Enter the code from your shop owner to verify your shop &amp; role first, then sign in (existing account) or register below.
+                    </p>
+                    <div className="flex gap-2">
+                      <input
+                        type="text"
+                        value={inviteCode}
+                        onChange={(e) => {
+                          setInviteCode(e.target.value);
+                          if (!e.target.value.trim()) {
+                            setInvitePreview(null);
+                            setPendingInviteCode('');
+                          }
+                        }}
+                        placeholder="INV_XXXX_YYYY"
+                        className="flex-1 px-3 py-2 text-xs font-mono-num uppercase bg-white border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-[#162C6B]/25"
+                      />
+                      <button
+                        type="button"
+                        disabled={verifyingInvite || !inviteCode.trim()}
+                        onClick={() => handleVerifyInviteCode()}
+                        className="px-3 py-2 text-xs font-semibold text-white bg-[#162C6B] hover:bg-[#0F265C] disabled:opacity-50 rounded-lg whitespace-nowrap"
+                      >
+                        {verifyingInvite ? 'Checking...' : 'Verify Code'}
+                      </button>
+                    </div>
+                    {invitePreview?.valid && (
+                      <div className="p-2.5 rounded-lg bg-emerald-50 border border-emerald-200 text-[11px] text-emerald-900 space-y-0.5">
+                        <div className="font-bold flex items-center justify-between gap-2">
+                          <span className="inline-flex items-center gap-1">
+                            <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600" />
+                            {invitePreview.tenantName}
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setInviteCode('');
+                              setInvitePreview(null);
+                              setPendingInviteCode('');
+                            }}
+                            className="text-[10px] underline text-slate-500"
+                          >
+                            Clear
+                          </button>
+                        </div>
+                        <div>
+                          Role: <strong>{STAFF_ROLE_LABELS[invitePreview.role] || invitePreview.role}</strong>
+                          {invitePreview.branchName ? ` · Branch: ${invitePreview.branchName}` : ''}
+                        </div>
+                        {invitePreview.emailRestricted && invitePreview.maskedEmail && (
+                          <div className="text-[10px] text-emerald-800">
+                            Assigned to: <strong>{invitePreview.maskedEmail}</strong>
+                          </div>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                )}
               </div>
             )}
 
@@ -793,6 +1143,28 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
                 </>
               )}
             </div>
+
+            {onEnterDemo && (
+              <div className="mt-4 pt-4 border-t border-slate-100">
+                <button
+                  type="button"
+                  onClick={onEnterDemo}
+                  className="w-full inline-flex items-center justify-center gap-2 py-2.5 px-4 bg-[#DC2626] hover:bg-[#B91C1C] text-white text-xs font-bold rounded-xl transition-colors shadow-xs"
+                >
+                  <Sparkles className="w-4 h-4" />
+                  {pick(
+                    'Jaribu Akaunti ya Mafunzo (Demo) Bila Kujisajili',
+                    'Try Demo Training Account (No Registration)'
+                  )}
+                </button>
+                <p className="text-[10px] text-slate-400 text-center mt-1.5">
+                  {pick(
+                    'Mazingira salama ya kujifunzia — hayagusi data halisi za biashara yoyote.',
+                    'Isolated practice sandbox — completely separate from live business databases.'
+                  )}
+                </p>
+              </div>
+            )}
           </div>
         </div>
       </div>

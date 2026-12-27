@@ -6,6 +6,7 @@ import {
   Building2,
   CheckCircle2,
   CreditCard,
+  Database,
   Edit3,
   Eye,
   Globe,
@@ -13,18 +14,25 @@ import {
   KeyRound,
   LayoutDashboard,
   LifeBuoy,
+  LogIn,
+  Megaphone,
   Plus,
   RefreshCw,
   Save,
   Settings,
+  ShieldAlert,
   Sparkles,
   Users,
   Wallet,
   X,
 } from 'lucide-react';
 import { ErpPageHero, ErpStatCard } from '../components/ErpUi';
+import { useAuth } from '../contexts/AuthContext';
+import { BackupCenterPanel } from './BackupCenterPanel';
+import { LoginAdsPanel } from './LoginAdsPanel';
 import { WebsiteCmsPanel } from './WebsiteCmsPanel';
 import { auth } from '../lib/firebase';
+import { generateRequestId, safeFetchJson } from '../lib/apiClient';
 import {
   adminCreatePharmacy,
   adminUpdateTenantFull,
@@ -39,6 +47,7 @@ import {
   listAuditLogs,
   listPlatformNotifications,
   listSubscriptionPlans,
+  listSupportAccessLogs,
   listSupportTickets,
   replySupportTicket,
   reviewSubscriptionPayment,
@@ -64,23 +73,32 @@ import {
   type SubscriptionPayment,
   type SubscriptionPlan,
   type SubscriptionStatus,
+  type SupportAccessLog,
   type SupportTicket,
   type Tenant,
   type UserProfile,
 } from '../types/erp';
+import {
+  HEALTHCARE_MODULE_LABELS,
+  INDUSTRY_CONFIGS,
+  type HealthcareModuleKey,
+} from '../lib/industryModules';
 
 type AdminTab =
   | 'dashboard'
   | 'pharmacies'
   | 'plans'
   | 'payments'
+  | 'backups'
+  | 'ads'
   | 'website'
   | 'settings'
   | 'sms'
   | 'support'
   | 'audit';
 
-export function SuperAdminView() {
+export function SuperAdminView({ onEnteredSupportShop }: { onEnteredSupportShop?: () => void } = {}) {
+  const { enterSupportAccess } = useAuth();
   const [activeTab, setActiveTab] = useState<AdminTab>('dashboard');
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
@@ -93,6 +111,10 @@ export function SuperAdminView() {
   const [tickets, setTickets] = useState<SupportTicket[]>([]);
   const [notifications, setNotifications] = useState<PlatformNotification[]>([]);
   const [auditLogs, setAuditLogs] = useState<AuditLog[]>([]);
+  const [supportAccessLogs, setSupportAccessLogs] = useState<SupportAccessLog[]>([]);
+  const [supportModalTenant, setSupportModalTenant] = useState<Tenant | null>(null);
+  const [supportReason, setSupportReason] = useState('');
+  const [supportRestricted, setSupportRestricted] = useState(false);
   const [platformSettings, setPlatformSettings] = useState<PlatformSettings>({
     id: 'default',
     ...DEFAULT_PLATFORM_SETTINGS,
@@ -120,8 +142,9 @@ export function SuperAdminView() {
     durationDays: 14,
   });
 
-  // Edit Pharmacy Modal
+  // Edit Pharmacy / Healthcare Facility Modal
   const [editingTenant, setEditingTenant] = useState<Tenant | null>(null);
+  const [tenantTypeFilter, setTenantTypeFilter] = useState<'all' | BusinessType>('all');
   const [editShopForm, setEditShopForm] = useState({
     name: '',
     phone: '',
@@ -130,6 +153,8 @@ export function SuperAdminView() {
     isVerified: false,
     maxStaffAccounts: 5,
     isPublicStorefront: true,
+    businessType: 'pharmacy' as BusinessType,
+    enabledModules: [] as string[],
   });
 
   // Plan Create/Edit Modal
@@ -161,6 +186,9 @@ export function SuperAdminView() {
   const [platSmsSender, setPlatSmsSender] = useState('');
   const [platSmsToken, setPlatSmsToken] = useState('');
   const [testingSms, setTestingSms] = useState(false);
+  const [platTestPhone, setPlatTestPhone] = useState('');
+  const [platTestMessage, setPlatTestMessage] = useState('FertiCare ERP Platform NextSMS live diagnostic test.');
+  const [sendingPlatTestSms, setSendingPlatTestSms] = useState(false);
 
   // Support Reply & Broadcast Notice
   const [ticketReplies, setTicketReplies] = useState<Record<string, string>>({});
@@ -172,7 +200,7 @@ export function SuperAdminView() {
   const loadAll = useCallback(async () => {
     setLoading(true);
     try {
-      const [tList, uList, pList, payList, tkList, nList, logList, ps] = await Promise.all([
+      const [tList, uList, pList, payList, tkList, nList, logList, ps, saLogs] = await Promise.all([
         listAllTenantsAdmin(),
         listAllUsersAdmin(),
         listSubscriptionPlans(true),
@@ -181,6 +209,7 @@ export function SuperAdminView() {
         listPlatformNotifications(true),
         listAuditLogs(),
         fetchPlatformSettings(),
+        listSupportAccessLogs(50).catch(() => []),
       ]);
       setTenants(tList);
       setUsers(uList);
@@ -189,6 +218,7 @@ export function SuperAdminView() {
       setTickets(tkList);
       setNotifications(nList);
       setAuditLogs(logList);
+      setSupportAccessLogs(saLogs);
       setPlatformSettings(ps);
       setPsForm({
         platformName: ps.platformName,
@@ -292,9 +322,12 @@ export function SuperAdminView() {
         isVerified: editShopForm.isVerified,
         maxStaffAccounts: Number(editShopForm.maxStaffAccounts) || 5,
         isPublicStorefront: editShopForm.isPublicStorefront,
+        businessType: editShopForm.businessType,
+        enabledModules: editShopForm.enabledModules,
+        departments: INDUSTRY_CONFIGS[editShopForm.businessType]?.defaultDepartments || [],
       });
       setEditingTenant(null);
-      setBanner({ type: 'success', text: `Updated pharmacy "${editShopForm.name.trim()}".` });
+      setBanner({ type: 'success', text: `Updated facility "${editShopForm.name.trim()}" (${BUSINESS_TYPE_LABELS[editShopForm.businessType]}).` });
       await loadAll();
     } catch (err) {
       setBanner({ type: 'error', text: err instanceof Error ? err.message : 'Update failed.' });
@@ -402,7 +435,7 @@ export function SuperAdminView() {
     setBanner(null);
     try {
       const idToken = await user.getIdToken();
-      const resp = await fetch('/api/admin/sms/config', {
+      const res = await safeFetchJson<{ saved?: boolean; error?: string }>('/api/admin/sms/config', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -414,9 +447,8 @@ export function SuperAdminView() {
           apiToken: platSmsToken.trim(),
         }),
       });
-      const data = (await resp.json()) as { saved?: boolean; error?: string };
-      if (!resp.ok) {
-        setBanner({ type: 'error', text: data.error || 'Failed to save platform SMS settings.' });
+      if (!res.ok) {
+        setBanner({ type: 'error', text: res.error || 'Failed to save platform SMS settings.' });
         return;
       }
       setPlatSmsToken('');
@@ -436,7 +468,13 @@ export function SuperAdminView() {
     setBanner(null);
     try {
       const idToken = await user.getIdToken();
-      const resp = await fetch('/api/admin/sms/test', {
+      const res = await safeFetchJson<{
+        connected?: boolean;
+        balance?: string;
+        error?: string;
+        endpointUsed?: string;
+        authMode?: string;
+      }>('/api/admin/sms/test', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -444,17 +482,73 @@ export function SuperAdminView() {
         },
         body: JSON.stringify({}),
       });
-      const data = (await resp.json()) as { connected?: boolean; balance?: string; error?: string };
-      if (!resp.ok || !data.connected) {
-        setBanner({ type: 'error', text: data.error || 'Platform NextSMS connection failed.' });
+      if (!res.ok || !res.data?.connected) {
+        setBanner({ type: 'error', text: res.error || res.data?.error || 'Platform NextSMS connection failed.' });
       } else {
-        setBanner({ type: 'success', text: `Platform NextSMS connected! Balance: ${data.balance}` });
+        const meta = [res.data.endpointUsed, res.data.authMode].filter(Boolean).join(' · ');
+        setBanner({
+          type: 'success',
+          text: `Platform NextSMS connected! Balance: ${res.data.balance || 'Verified'}${meta ? ` (${meta})` : ''}`,
+        });
       }
       await loadAll();
     } catch (err) {
       setBanner({ type: 'error', text: err instanceof Error ? err.message : 'Test failed.' });
     } finally {
       setTestingSms(false);
+    }
+  };
+
+  const handleSendPlatformTestSms = async () => {
+    const user = auth.currentUser;
+    if (!user || !platTestPhone.trim()) return;
+    setSendingPlatTestSms(true);
+    setBanner(null);
+    try {
+      const idToken = await user.getIdToken();
+      const res = await safeFetchJson<{
+        success?: boolean;
+        sent?: boolean;
+        status?: string;
+        messageId?: string;
+        to?: string;
+        senderId?: string;
+        error?: string;
+        endpointUsed?: string;
+        authMode?: string;
+        httpStatus?: number;
+      }>('/api/admin/sms/send-test', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${idToken}`,
+        },
+        body: JSON.stringify({
+          toPhone: platTestPhone.trim(),
+          to: platTestPhone.trim(),
+          message: platTestMessage.trim() || 'FertiCare ERP Platform NextSMS live test.',
+          requestId: generateRequestId('plat_test'),
+        }),
+      });
+      const accepted = res.ok && Boolean(res.data?.success || res.data?.sent);
+      if (!accepted) {
+        setBanner({
+          type: 'error',
+          text: res.error || res.data?.error || `Platform test SMS failed (HTTP ${res.data?.httpStatus || res.status}).`,
+        });
+      } else {
+        const meta = [res.data?.endpointUsed, res.data?.authMode].filter(Boolean).join(' · ');
+        const refPart = res.data?.messageId ? ` · Ref: ${res.data.messageId}` : '';
+        const statusLabel = res.data?.status === 'delivered' ? 'delivered' : 'submitted to NextSMS';
+        setBanner({
+          type: 'success',
+          text: `Platform test SMS ${statusLabel}${meta ? ` (${meta})` : ''} for ${res.data?.to || platTestPhone.trim()} (Sender: ${res.data?.senderId || platSmsSender || 'Platform'}${refPart}).`,
+        });
+      }
+    } catch (err) {
+      setBanner({ type: 'error', text: err instanceof Error ? err.message : 'Test SMS dispatch failed.' });
+    } finally {
+      setSendingPlatTestSms(false);
     }
   };
 
@@ -540,6 +634,8 @@ export function SuperAdminView() {
               label: `Payments${kpis.pendingPays > 0 ? ` (${kpis.pendingPays} pending)` : ''}`,
               icon: <CheckCircle2 className="w-3.5 h-3.5" />,
             },
+            { id: 'backups', label: 'Backup & Recovery', icon: <Database className="w-3.5 h-3.5" /> },
+            { id: 'ads', label: 'Paid Login Ads', icon: <Megaphone className="w-3.5 h-3.5" /> },
             { id: 'website', label: 'Website & CMS', icon: <Globe className="w-3.5 h-3.5" /> },
             { id: 'settings', label: 'Platform Settings', icon: <Settings className="w-3.5 h-3.5" /> },
             { id: 'sms', label: 'Platform SMS', icon: <KeyRound className="w-3.5 h-3.5" /> },
@@ -646,25 +742,55 @@ export function SuperAdminView() {
       {activeTab === 'pharmacies' && (
         <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-5 shadow-xs space-y-4">
           <div className="flex flex-wrap items-center justify-between gap-3">
-            <h3 className="text-sm font-bold text-slate-900 dark:text-white">
-              Registered Shops & Pharmacies ({tenants.length})
-            </h3>
-            <button
-              type="button"
-              onClick={() => setShowCreatePharmacy(true)}
-              className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-white bg-[#132B67] hover:bg-[#0F2557] rounded-xl"
-            >
-              <Plus className="w-3.5 h-3.5" />
-              Register Pharmacy
-            </button>
+            <div>
+              <h3 className="text-sm font-bold text-slate-900 dark:text-white">
+                Registered Shops, Pharmacies, Clinics &amp; Hospitals ({tenants.length})
+              </h3>
+              <div className="flex flex-wrap gap-2 mt-1.5 text-[11px] font-semibold">
+                <span className="px-2 py-0.5 rounded bg-sky-50 dark:bg-sky-950/50 text-sky-700 dark:text-sky-300">
+                  Pharmacies: {tenants.filter((t) => ['pharmacy', 'pharmacy_clinic', 'pharmacy_dental_clinic', 'hospital_pharmacy'].includes(t.businessType)).length}
+                </span>
+                <span className="px-2 py-0.5 rounded bg-emerald-50 dark:bg-emerald-950/50 text-emerald-700 dark:text-emerald-300">
+                  Clinics &amp; Dispensaries: {tenants.filter((t) => ['clinic', 'dispensary', 'pharmacy_clinic'].includes(t.businessType)).length}
+                </span>
+                <span className="px-2 py-0.5 rounded bg-indigo-50 dark:bg-indigo-950/50 text-indigo-700 dark:text-indigo-300">
+                  Dental Clinics: {tenants.filter((t) => ['dental_clinic', 'pharmacy_dental_clinic'].includes(t.businessType)).length}
+                </span>
+                <span className="px-2 py-0.5 rounded bg-amber-50 dark:bg-amber-950/50 text-amber-700 dark:text-amber-300">
+                  Hospitals: {tenants.filter((t) => ['hospital', 'hospital_pharmacy'].includes(t.businessType)).length}
+                </span>
+              </div>
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              <select
+                value={tenantTypeFilter}
+                onChange={(e) => setTenantTypeFilter(e.target.value as 'all' | BusinessType)}
+                className="px-3 py-2 text-xs bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl"
+              >
+                <option value="all">All Industry Types</option>
+                {(Object.keys(BUSINESS_TYPE_LABELS) as BusinessType[]).map((bt) => (
+                  <option key={bt} value={bt}>
+                    {BUSINESS_TYPE_LABELS[bt]}
+                  </option>
+                ))}
+              </select>
+              <button
+                type="button"
+                onClick={() => setShowCreatePharmacy(true)}
+                className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-white bg-[#132B67] hover:bg-[#0F2557] rounded-xl"
+              >
+                <Plus className="w-3.5 h-3.5" />
+                Register Facility / Shop
+              </button>
+            </div>
           </div>
 
           <div className="overflow-x-auto">
             <table className="w-full text-left border-collapse text-xs sm:text-sm">
               <thead>
                 <tr className="border-b border-slate-200 dark:border-slate-800 text-[11px] font-bold uppercase text-slate-500">
-                  <th className="py-3 px-3">Shop</th>
-                  <th className="py-3 px-3">Plan & Expiry</th>
+                  <th className="py-3 px-3">Facility / Shop &amp; Industry</th>
+                  <th className="py-3 px-3">Plan &amp; Expiry</th>
                   <th className="py-3 px-3">Status</th>
                   <th className="py-3 px-3">Verified</th>
                   <th className="py-3 px-3">Staff Limit</th>
@@ -672,12 +798,14 @@ export function SuperAdminView() {
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
-                {tenants.map((t) => (
+                {tenants
+                  .filter((t) => tenantTypeFilter === 'all' || t.businessType === tenantTypeFilter)
+                  .map((t) => (
                   <tr key={t.id} className="hover:bg-slate-50/70 dark:hover:bg-slate-800/40">
                     <td className="py-3 px-3">
                       <div className="font-bold text-slate-900 dark:text-white">{t.name}</div>
                       <div className="text-[11px] text-slate-500">
-                        {t.ownerName} · {t.phone}
+                        {BUSINESS_TYPE_LABELS[t.businessType] || t.businessType} · {t.ownerName} · {t.phone}
                       </div>
                     </td>
                     <td className="py-3 px-3 text-xs">
@@ -721,6 +849,19 @@ export function SuperAdminView() {
                         <button
                           type="button"
                           onClick={() => {
+                            setSupportModalTenant(t);
+                            setSupportReason('');
+                            setSupportRestricted(false);
+                          }}
+                          className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-bold text-white bg-[#132B67] hover:bg-[#0F2557] rounded-lg"
+                          title="Audited Super Admin Support Access"
+                        >
+                          <LogIn className="w-3 h-3" />
+                          Support Access
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
                             setEditingTenant(t);
                             setEditShopForm({
                               name: t.name,
@@ -730,6 +871,8 @@ export function SuperAdminView() {
                               isVerified: Boolean(t.isVerified),
                               maxStaffAccounts: t.maxStaffAccounts || 5,
                               isPublicStorefront: Boolean(t.isPublicStorefront),
+                              businessType: t.businessType || 'pharmacy',
+                              enabledModules: t.enabledModules || INDUSTRY_CONFIGS[t.businessType || 'pharmacy']?.defaultModules || [],
                             });
                           }}
                           className="p-1.5 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 rounded-lg"
@@ -1180,6 +1323,41 @@ export function SuperAdminView() {
               Save Platform SMS Config
             </button>
           </div>
+
+          <div className="pt-5 border-t border-slate-200 dark:border-slate-800 space-y-3">
+            <div>
+              <h4 className="text-xs font-bold text-slate-900 dark:text-white">Send Live Platform Test SMS</h4>
+              <p className="text-[11px] text-slate-500">
+                Uses verified NextSMS endpoints (<code>GET /api/v2/balance</code> &amp; <code>POST /api/sms/v2/text/single</code>, with v1 Basic Auth auto-detection). Failed attempts return the exact provider error and are never marked as sent.
+              </p>
+            </div>
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+              <input
+                type="tel"
+                value={platTestPhone}
+                onChange={(e) => setPlatTestPhone(e.target.value)}
+                placeholder="2557XXXXXXXX"
+                className="px-3 py-2 text-xs font-mono bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl"
+              />
+              <input
+                type="text"
+                value={platTestMessage}
+                onChange={(e) => setPlatTestMessage(e.target.value)}
+                placeholder="Test SMS text"
+                className="sm:col-span-2 px-3 py-2 text-xs bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl"
+              />
+            </div>
+            <div className="flex justify-end">
+              <button
+                type="button"
+                disabled={sendingPlatTestSms || !platTestPhone.trim()}
+                onClick={handleSendPlatformTestSms}
+                className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-white bg-emerald-600 hover:bg-emerald-700 rounded-xl disabled:opacity-50"
+              >
+                {sendingPlatTestSms ? 'Sending Test SMS...' : 'Send Platform Test SMS'}
+              </button>
+            </div>
+          </div>
         </form>
       )}
 
@@ -1310,35 +1488,168 @@ export function SuperAdminView() {
         </div>
       )}
 
-      {/* TAB 8: GLOBAL AUDIT TRAIL */}
+      {/* TAB 8: GLOBAL AUDIT TRAIL & SUPPORT ACCESS LOGS */}
       {activeTab === 'audit' && (
-        <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-5 shadow-xs overflow-x-auto">
-          <table className="w-full text-left border-collapse text-xs">
-            <thead>
-              <tr className="border-b border-slate-200 dark:border-slate-800 text-[11px] font-bold uppercase text-slate-500">
-                <th className="py-2.5 px-3">When</th>
-                <th className="py-2.5 px-3">Action</th>
-                <th className="py-2.5 px-3">Summary</th>
-                <th className="py-2.5 px-3">Actor</th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
-              {auditLogs.map((l) => (
-                <tr key={l.id}>
-                  <td className="py-2.5 px-3 font-mono-num text-slate-500 whitespace-nowrap">{formatDateTime(l.createdAt)}</td>
-                  <td className="py-2.5 px-3 font-mono-num font-bold text-[#132B67] dark:text-sky-300">{l.action}</td>
-                  <td className="py-2.5 px-3 text-slate-800 dark:text-slate-200">{l.summary}</td>
-                  <td className="py-2.5 px-3 text-slate-500">{l.actorEmail}</td>
+        <div className="space-y-5">
+          {supportAccessLogs.length > 0 && (
+            <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-5 shadow-xs overflow-x-auto space-y-3">
+              <div className="text-xs font-bold uppercase text-rose-700 dark:text-rose-300 flex items-center gap-1.5">
+                <ShieldAlert className="w-4 h-4" />
+                Super Admin Support Access Audit Sessions ({supportAccessLogs.length})
+              </div>
+              <table className="w-full text-left border-collapse text-xs">
+                <thead>
+                  <tr className="border-b border-slate-200 dark:border-slate-800 text-[10px] font-bold uppercase text-slate-500">
+                    <th className="py-2 px-3">Started</th>
+                    <th className="py-2 px-3">Target Shop</th>
+                    <th className="py-2 px-3">Reason</th>
+                    <th className="py-2 px-3">Owner Notified</th>
+                    <th className="py-2 px-3">Status</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                  {supportAccessLogs.map((sa) => (
+                    <tr key={sa.id}>
+                      <td className="py-2 px-3 font-mono-num text-slate-500 whitespace-nowrap">
+                        {formatDateTime(sa.startedAt)}
+                      </td>
+                      <td className="py-2 px-3 font-bold text-slate-900 dark:text-white">{sa.tenantName}</td>
+                      <td className="py-2 px-3 text-slate-700 dark:text-slate-300">{sa.reason}</td>
+                      <td className="py-2 px-3">
+                        {sa.ownerNotified ? (
+                          <span className="text-emerald-700 font-semibold">Yes</span>
+                        ) : (
+                          <span className="text-amber-700 font-semibold">Restricted Investigation</span>
+                        )}
+                      </td>
+                      <td className="py-2 px-3 uppercase font-bold text-[10px]">
+                        {sa.endedAt ? 'closed' : 'active'}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+
+          <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-5 shadow-xs overflow-x-auto">
+            <table className="w-full text-left border-collapse text-xs">
+              <thead>
+                <tr className="border-b border-slate-200 dark:border-slate-800 text-[11px] font-bold uppercase text-slate-500">
+                  <th className="py-2.5 px-3">When</th>
+                  <th className="py-2.5 px-3">Action</th>
+                  <th className="py-2.5 px-3">Summary</th>
+                  <th className="py-2.5 px-3">Actor</th>
                 </tr>
-              ))}
-            </tbody>
-          </table>
+              </thead>
+              <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                {auditLogs.map((l) => (
+                  <tr key={l.id}>
+                    <td className="py-2.5 px-3 font-mono-num text-slate-500 whitespace-nowrap">{formatDateTime(l.createdAt)}</td>
+                    <td className="py-2.5 px-3 font-mono-num font-bold text-[#132B67] dark:text-sky-300">{l.action}</td>
+                    <td className="py-2.5 px-3 text-slate-800 dark:text-slate-200">{l.summary}</td>
+                    <td className="py-2.5 px-3 text-slate-500">{l.actorEmail}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
         </div>
       )}
 
-      {/* TAB 9: PUBLIC WEBSITE & HOMEPAGE CMS */}
+      {/* TAB 9: CENTRAL BACKUP & RECOVERY CENTER */}
+      {activeTab === 'backups' && <BackupCenterPanel tenants={tenants} />}
+
+      {/* TAB 10: PAID LOGIN PAGE ADVERTISEMENTS */}
+      {activeTab === 'ads' && <LoginAdsPanel />}
+
+      {/* TAB 11: PUBLIC WEBSITE & HOMEPAGE CMS */}
       {activeTab === 'website' && (
         <WebsiteCmsPanel onJumpToPlans={() => setActiveTab('plans')} />
+      )}
+
+      {/* Audited Super Admin Support Access Modal */}
+      {supportModalTenant && (
+        <div className="fixed inset-0 z-50 bg-slate-900/70 backdrop-blur-xs flex items-center justify-center p-4">
+          <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-2xl w-full max-w-md p-6 shadow-2xl space-y-4 animate-modal-in">
+            <div className="flex items-start justify-between">
+              <div>
+                <h3 className="text-base font-bold text-slate-900 dark:text-white flex items-center gap-2">
+                  <ShieldAlert className="w-5 h-5 text-rose-600" />
+                  Enter Audited Support Access
+                </h3>
+                <p className="text-xs text-slate-500 mt-0.5">
+                  Target shop: <strong>{supportModalTenant.name}</strong>
+                </p>
+              </div>
+              <button type="button" onClick={() => setSupportModalTenant(null)} className="text-slate-400">
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+            <p className="text-xs text-slate-600 dark:text-slate-300 leading-relaxed">
+              This session grants full administrative troubleshooting access inside <strong>{supportModalTenant.name}</strong>. Entry, reason, and exit are permanently logged in the audit trail.
+            </p>
+            <div className="space-y-3">
+              <div>
+                <label className="block text-xs font-semibold mb-1">
+                  Mandatory Support Reason *
+                </label>
+                <textarea
+                  rows={3}
+                  required
+                  value={supportReason}
+                  onChange={(e) => setSupportReason(e.target.value)}
+                  placeholder="e.g. Investigating duplicate debt balance reported on ticket #104..."
+                  className="w-full px-3 py-2 text-xs bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl"
+                />
+              </div>
+              <label className="flex items-start gap-2 text-xs text-slate-700 dark:text-slate-300 cursor-pointer p-2.5 rounded-xl bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-800">
+                <input
+                  type="checkbox"
+                  checked={supportRestricted}
+                  onChange={(e) => setSupportRestricted(e.target.checked)}
+                  className="mt-0.5 rounded text-amber-600"
+                />
+                <span>
+                  <strong>Restricted Security Investigation:</strong> Suppress automatic shop owner notification (still logged permanently in Super Admin security audit).
+                </span>
+              </label>
+            </div>
+            <div className="flex justify-end gap-2 pt-2">
+              <button
+                type="button"
+                disabled={saving}
+                onClick={() => setSupportModalTenant(null)}
+                className="px-4 py-2 text-xs font-semibold text-slate-600 rounded-xl"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={saving || supportReason.trim().length < 5}
+                onClick={async () => {
+                  setSaving(true);
+                  try {
+                    await enterSupportAccess(supportModalTenant, supportReason.trim(), supportRestricted);
+                    setSupportModalTenant(null);
+                    onEnteredSupportShop?.();
+                  } catch (err) {
+                    setBanner({
+                      type: 'error',
+                      text: err instanceof Error ? err.message : 'Failed to start support session.',
+                    });
+                  } finally {
+                    setSaving(false);
+                  }
+                }}
+                className="inline-flex items-center gap-1.5 px-5 py-2 text-xs font-bold text-white bg-rose-600 hover:bg-rose-700 disabled:opacity-40 rounded-xl"
+              >
+                <LogIn className="w-3.5 h-3.5" />
+                {saving ? 'Entering...' : 'Enter Support Session'}
+              </button>
+            </div>
+          </div>
+        </div>
       )}
 
       {/* Register Pharmacy Modal */}
@@ -1471,6 +1782,50 @@ export function SuperAdminView() {
                 className="w-full px-3 py-2 text-sm bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl"
               />
               <div>
+                <label className="block mb-1 font-semibold">Facility Industry / Business Type</label>
+                <select
+                  value={editShopForm.businessType}
+                  onChange={(e) => {
+                    const bt = e.target.value as BusinessType;
+                    setEditShopForm({
+                      ...editShopForm,
+                      businessType: bt,
+                      enabledModules: INDUSTRY_CONFIGS[bt]?.defaultModules || [],
+                    });
+                  }}
+                  className="w-full px-3 py-2 text-xs bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl"
+                >
+                  {(Object.keys(BUSINESS_TYPE_LABELS) as BusinessType[]).map((bt) => (
+                    <option key={bt} value={bt}>
+                      {BUSINESS_TYPE_LABELS[bt]}
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <div>
+                <label className="block mb-1 font-semibold">Activated Healthcare Modules (Overrides)</label>
+                <div className="grid grid-cols-2 gap-1.5 p-2.5 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 max-h-36 overflow-y-auto">
+                  {(Object.keys(HEALTHCARE_MODULE_LABELS) as HealthcareModuleKey[]).map((mk) => {
+                    const checked = editShopForm.enabledModules.includes(mk);
+                    return (
+                      <label key={mk} className="flex items-center gap-1.5 text-[11px] cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={checked}
+                          onChange={(e) => {
+                            const next = e.target.checked
+                              ? [...editShopForm.enabledModules, mk]
+                              : editShopForm.enabledModules.filter((m) => m !== mk);
+                            setEditShopForm({ ...editShopForm, enabledModules: next });
+                          }}
+                        />
+                        <span>{HEALTHCARE_MODULE_LABELS[mk]}</span>
+                      </label>
+                    );
+                  })}
+                </div>
+              </div>
+              <div>
                 <label className="block mb-1 font-semibold">Max Staff Accounts</label>
                 <input
                   type="number"
@@ -1500,7 +1855,7 @@ export function SuperAdminView() {
                   checked={editShopForm.isVerified}
                   onChange={(e) => setEditShopForm({ ...editShopForm, isVerified: e.target.checked })}
                 />
-                Verified Pharmacy Badge
+                Verified Pharmacy / Healthcare Facility Badge
               </label>
               <label className="flex items-center gap-2">
                 <input

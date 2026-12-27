@@ -7,6 +7,7 @@ import {
   limit,
   orderBy,
   query,
+  runTransaction,
   serverTimestamp,
   setDoc,
   Timestamp,
@@ -23,10 +24,22 @@ import {
   sanitizeId,
   todayIsoDate,
 } from './format';
+import { calculateVat, carryForwardVatWithoutDuplication } from './vatEngine';
+import { computeDosageMilestones } from './followUpEngine';
+import {
+  getFollowUpActionLabel,
+  isValidFollowUpActionCode,
+  matchPredefinedActionCode,
+} from './followUpActions';
+import { DEFAULT_18_MESSAGE_TEMPLATES } from './messageTemplates';
 import {
   FIELD_LIMITS,
   type AuditLog,
   type BillingCycle,
+  type BillingDocStatus,
+  type BillingDocType,
+  type BillingDocument,
+  type BillingDocumentPayment,
   type BusinessType,
   type CommunicationLog,
   type Customer,
@@ -34,10 +47,15 @@ import {
   type CustomerType,
   type Debt,
   type DebtPayment,
+  type DosageFollowUp,
+  type DosageMilestone,
+  type DosageMilestoneKey,
   type Employee,
   type Expense,
+  type ExpenseCategory,
   type ExpensePaymentMethod,
   type FinanceEntry,
+  type FollowUpActionCode,
   type FollowUpConversation,
   type FollowUpItem,
   type FollowUpStatus,
@@ -46,9 +64,13 @@ import {
   type ImportBatchSnapshot,
   type ImportTemplateType,
   type LineItem,
+  type LoginAd,
   type MessageTemplate,
+  type MessageTemplateCategory,
+  type NoPurchaseFollowUp,
   type OrderStatus,
   type PaymentMethod,
+  type PaymentPurpose,
   type PlatformNotification,
   type PlatformSettings,
   type Product,
@@ -61,9 +83,11 @@ import {
   type SavingsAccount,
   type SavingsActivity,
   type SavingsTransaction,
+  type SiteLanguage,
   type SmsCampaign,
   type SmsConfig,
   type StaffInvite,
+  type StaffInvitePreview,
   type StaffPermissions,
   type StaffRole,
   type StockMovement,
@@ -72,10 +96,12 @@ import {
   type SubscriptionStatus,
   type Supplier,
   type SupplierTransaction,
+  type SupportAccessLog,
   type SupportTicket,
   type Tenant,
   type TenantSettings,
   type UserProfile,
+  type VatMode,
 } from '../types/erp';
 
 function mapDocs<T>(snap: { docs: Array<{ id: string; data: () => Record<string, unknown> }> }): T[] {
@@ -430,6 +456,9 @@ export async function adminUpdateTenantFull(
     isVerified?: boolean;
     maxStaffAccounts?: number;
     isPublicStorefront?: boolean;
+    businessType?: BusinessType;
+    enabledModules?: string[];
+    departments?: string[];
   }
 ): Promise<void> {
   const path = `tenants/${tenantId}`;
@@ -444,6 +473,9 @@ export async function adminUpdateTenantFull(
       patch.maxStaffAccounts = Math.max(1, Math.min(10000, Math.round(updates.maxStaffAccounts)));
     }
     if (updates.isPublicStorefront !== undefined) patch.isPublicStorefront = Boolean(updates.isPublicStorefront);
+    if (updates.businessType !== undefined) patch.businessType = updates.businessType;
+    if (updates.enabledModules !== undefined) patch.enabledModules = updates.enabledModules.slice(0, 30);
+    if (updates.departments !== undefined) patch.departments = updates.departments.slice(0, 30);
 
     await updateDoc(doc(db, 'tenants', tenantId), patch);
     await logAuditEvent({
@@ -451,7 +483,7 @@ export async function adminUpdateTenantFull(
       action: 'ADMIN_UPDATE_TENANT',
       entityType: 'tenant',
       entityId: tenantId,
-      summary: `Platform admin updated shop details${updates.isVerified !== undefined ? ` (verified=${updates.isVerified})` : ''}`,
+      summary: `Platform admin updated tenant${updates.businessType ? ` (industry=${updates.businessType})` : ''}${updates.isVerified !== undefined ? ` (verified=${updates.isVerified})` : ''}`,
     });
   } catch (err) {
     handleFirestoreError(err, OperationType.UPDATE, path);
@@ -474,6 +506,9 @@ export async function saveTenantSettings(
 ): Promise<void> {
   const path = `tenants/${tenantId}/settings/default`;
   try {
+    const cleanHidden = Array.isArray(data.hiddenExpenseCategories)
+      ? Array.from(new Set(data.hiddenExpenseCategories.map((c) => clampStr(String(c || '').trim(), 80)).filter(Boolean))).slice(0, 50)
+      : [];
     await setDoc(doc(db, 'tenants', tenantId, 'settings', 'default'), {
       tenantId,
       whatsappProvider: data.whatsappProvider,
@@ -484,6 +519,7 @@ export async function saveTenantSettings(
       defaultTaxRate: Math.min(100, clampNonNeg(data.defaultTaxRate)),
       followUpDays: Math.min(365, Math.max(0, Math.round(Number(data.followUpDays) || 0))),
       showOutOfStock: Boolean(data.showOutOfStock),
+      hiddenExpenseCategories: cleanHidden,
       updatedAt: serverTimestamp(),
     });
   } catch (err) {
@@ -633,6 +669,11 @@ export async function createProduct(
     requiresPrescription?: boolean;
     hideWhenOutOfStock?: boolean;
     showOutOfStock?: boolean;
+    batchNumber?: string;
+    manufacturer?: string;
+    barcode?: string;
+    storageRequirements?: string;
+    supplierName?: string;
   },
   options?: { isOwnerOrAdmin?: boolean; tenantMeta?: Pick<Tenant, 'id' | 'name' | 'currency'> }
 ): Promise<string> {
@@ -667,6 +708,11 @@ export async function createProduct(
       requiresPrescription: Boolean(input.requiresPrescription),
       hideWhenOutOfStock: Boolean(input.hideWhenOutOfStock),
       showOutOfStock: input.showOutOfStock !== undefined ? Boolean(input.showOutOfStock) : false,
+      batchNumber: clampStr(input.batchNumber || '', 80),
+      manufacturer: clampStr(input.manufacturer || '', 140),
+      barcode: clampStr(input.barcode || '', 80),
+      storageRequirements: clampStr(input.storageRequirements || '', 160),
+      supplierName: clampStr(input.supplierName || '', 140),
       createdBy: user.uid,
       createdAt: serverTimestamp(),
       updatedAt: serverTimestamp(),
@@ -759,6 +805,11 @@ export async function updateProduct(
     requiresPrescription?: boolean;
     hideWhenOutOfStock?: boolean;
     showOutOfStock?: boolean;
+    batchNumber?: string;
+    manufacturer?: string;
+    barcode?: string;
+    storageRequirements?: string;
+    supplierName?: string;
   },
   options?: {
     isOwnerOrAdmin?: boolean;
@@ -789,6 +840,11 @@ export async function updateProduct(
       requiresPrescription: Boolean(updates.requiresPrescription),
       hideWhenOutOfStock: Boolean(updates.hideWhenOutOfStock),
       showOutOfStock: updates.showOutOfStock !== undefined ? Boolean(updates.showOutOfStock) : false,
+      batchNumber: clampStr(updates.batchNumber || '', 80),
+      manufacturer: clampStr(updates.manufacturer || '', 140),
+      barcode: clampStr(updates.barcode || '', 80),
+      storageRequirements: clampStr(updates.storageRequirements || '', 160),
+      supplierName: clampStr(updates.supplierName || '', 140),
       updatedAt: serverTimestamp(),
     };
     if (isOwnerOrAdmin) {
@@ -1131,6 +1187,7 @@ export async function recordSale(
     id?: string;
     receiptNumber?: string;
     orderId?: string;
+    invoiceId?: string;
     customer?: Customer | null;
     customerNameFallback?: string;
     customerPhone?: string;
@@ -1142,6 +1199,8 @@ export async function recordSale(
     useTransactionItemCosts?: boolean;
     tenantMeta?: Pick<Tenant, 'id' | 'name' | 'currency'>;
     discount: number;
+    vatMode?: VatMode;
+    vatRate?: number;
     directCost?: number;
     amountPaid: number;
     paymentMethod: PaymentMethod;
@@ -1176,7 +1235,9 @@ export async function recordSale(
   const subtotal = clampNonNeg(params.items.reduce((acc, i) => acc + i.total, 0));
   const discount = Math.min(subtotal, clampNonNeg(params.discount));
   const directCost = clampNonNeg(params.directCost ?? 0);
-  const totalAmount = clampNonNeg(subtotal - discount);
+  const vatMode: VatMode = params.vatMode || 'none';
+  const vatCalc = calculateVat(subtotal - discount, vatMode, params.vatRate ?? 18);
+  const totalAmount = clampNonNeg(vatCalc.grandTotal);
   const amountPaid = Math.min(totalAmount, clampNonNeg(params.amountPaid));
   const balanceDue = clampNonNeg(totalAmount - amountPaid);
   const paymentStatus: 'paid' | 'partial' | 'unpaid' =
@@ -1241,10 +1302,17 @@ export async function recordSale(
       createdAt: serverTimestamp(),
       updatedAt: serverTimestamp(),
     };
+    if (vatCalc.vatEnabled) {
+      salePayload.vatEnabled = true;
+      salePayload.vatMode = vatCalc.vatMode;
+      salePayload.vatRate = vatCalc.vatRate;
+      salePayload.vatAmount = vatCalc.vatAmount;
+    }
     if (customerPhone) salePayload.customerPhone = customerPhone;
     if (customerLocation) salePayload.customerLocation = customerLocation;
     if (directCost > 0) salePayload.directCost = directCost;
     if (params.orderId) salePayload.orderId = sanitizeId(params.orderId, 'ord');
+    if (params.invoiceId) salePayload.invoiceId = sanitizeId(params.invoiceId, 'inv');
     if (params.itemsDescription) {
       salePayload.itemsDescription = clampStr(params.itemsDescription, 600);
     }
@@ -1376,12 +1444,16 @@ export async function recordSale(
       );
     }
 
+    if (customerId) {
+      autoCloseNoPurchaseFollowUpForCustomer(tenantId, customerId).catch(() => {});
+    }
+
     await logAuditEvent({
       tenantId,
       action: 'RECORD_SALE',
       entityType: 'sale',
       entityId: saleId,
-      summary: `Sale ${receiptNumber} for ${customerName} (Total: ${totalAmount}, Paid: ${amountPaid})`,
+      summary: `Sale ${receiptNumber} for ${customerName} (Total: ${totalAmount}, Paid: ${amountPaid}${vatCalc.vatEnabled ? `, VAT ${vatCalc.vatRate}%: ${vatCalc.vatAmount}` : ''})`,
     });
 
     const savedSale: Sale = {
@@ -1389,6 +1461,7 @@ export async function recordSale(
       tenantId,
       receiptNumber,
       orderId: params.orderId,
+      invoiceId: params.invoiceId,
       customerId,
       customerName,
       customerPhone: customerPhone || undefined,
@@ -1397,6 +1470,10 @@ export async function recordSale(
       itemsDescription: params.itemsDescription,
       subtotal,
       discount,
+      vatEnabled: vatCalc.vatEnabled || undefined,
+      vatMode: vatCalc.vatEnabled ? vatCalc.vatMode : undefined,
+      vatRate: vatCalc.vatEnabled ? vatCalc.vatRate : undefined,
+      vatAmount: vatCalc.vatEnabled ? vatCalc.vatAmount : undefined,
       directCost: directCost > 0 ? directCost : undefined,
       totalAmount,
       amountPaid,
@@ -1591,7 +1668,12 @@ export async function addSalePayment(
           updatedAt: serverTimestamp(),
         });
         const dPayId = generateSafeId('dpay');
-        const debtMethod: ExpensePaymentMethod = payment.method === 'credit' ? 'cash' : payment.method;
+        const debtMethod: ExpensePaymentMethod =
+          payment.method === 'credit'
+            ? 'cash'
+            : payment.method === 'insurance'
+            ? 'other'
+            : payment.method;
         batch.set(doc(db, 'tenants', tenantId, 'debtPayments', dPayId), {
           tenantId,
           debtId: linkedDebt.id,
@@ -1771,10 +1853,23 @@ export async function voidExpense(tenantId: string, expense: Expense): Promise<v
   }
 }
 
-export async function deleteExpense(tenantId: string, expenseId: string): Promise<void> {
+export async function deleteExpense(
+  tenantId: string,
+  expenseId: string,
+  expenseSummary?: { title?: string; category?: string; amount?: number }
+): Promise<void> {
   const path = `tenants/${tenantId}/expenses/${expenseId}`;
   try {
     await deleteDoc(doc(db, 'tenants', tenantId, 'expenses', expenseId));
+    await logAuditEvent({
+      tenantId,
+      action: 'DELETE_EXPENSE',
+      entityType: 'expense',
+      entityId: expenseId,
+      summary: `Deleted expense "${expenseSummary?.title || expenseId}" (${expenseSummary?.category || 'General'}, ${expenseSummary?.amount ?? 0})`,
+      previousValue: JSON.stringify(expenseSummary || { id: expenseId }).slice(0, 380),
+      newValue: 'deleted',
+    });
   } catch (err) {
     handleFirestoreError(err, OperationType.DELETE, path);
   }
@@ -2494,9 +2589,11 @@ export async function createFollowUp(
     customerName: string;
     customerPhone: string;
     dueDate: string;
+    scheduledTime?: string;
     status?: FollowUpStatus;
     reason: string;
     recommendedAction: string;
+    recommendedActionCode?: FollowUpActionCode;
     lastVisitDate?: string;
     previousPurchasesSummary?: string;
     customerNotes?: string;
@@ -2509,10 +2606,15 @@ export async function createFollowUp(
   const computedStatus: FollowUpStatus =
     input.status ||
     (input.dueDate < today ? 'overdue' : input.dueDate === today ? 'due_today' : 'upcoming');
+  const resolvedCode: FollowUpActionCode =
+    input.recommendedActionCode && isValidFollowUpActionCode(input.recommendedActionCode)
+      ? input.recommendedActionCode
+      : matchPredefinedActionCode(input.recommendedAction) || 'call_customer';
+  const actionLabel = getFollowUpActionLabel(resolvedCode);
   const path = `tenants/${tenantId}/followUps/${followUpId}`;
 
   try {
-    await setDoc(doc(db, 'tenants', tenantId, 'followUps', followUpId), {
+    const payload: Record<string, unknown> = {
       tenantId,
       customerId: input.customerId || '',
       customerName: clampStr(input.customerName, FIELD_LIMITS.NAME_MAX),
@@ -2520,7 +2622,8 @@ export async function createFollowUp(
       dueDate: clampStr(input.dueDate || today, 32),
       status: computedStatus,
       reason: clampStr(input.reason, 300),
-      recommendedAction: clampStr(input.recommendedAction || '', 300),
+      recommendedAction: actionLabel,
+      recommendedActionCode: resolvedCode,
       lastVisitDate: clampStr(input.lastVisitDate || '', 32),
       previousPurchasesSummary: clampStr(input.previousPurchasesSummary || '', 300),
       customerNotes: clampStr(input.customerNotes || '', 600),
@@ -2530,7 +2633,11 @@ export async function createFollowUp(
       createdBy: user.uid,
       createdAt: serverTimestamp(),
       updatedAt: serverTimestamp(),
-    });
+    };
+    if (input.scheduledTime) {
+      payload.scheduledTime = clampStr(input.scheduledTime, 16);
+    }
+    await setDoc(doc(db, 'tenants', tenantId, 'followUps', followUpId), payload);
     return followUpId;
   } catch (err) {
     handleFirestoreError(err, OperationType.CREATE, path);
@@ -2546,6 +2653,7 @@ export async function logFollowUpContact(
     outcome: string;
     nextFollowUpDate?: string;
     nextStatus: FollowUpStatus;
+    recommendedActionCode?: FollowUpActionCode;
   }
 ): Promise<void> {
   const user = auth.currentUser;
@@ -2563,12 +2671,22 @@ export async function logFollowUpContact(
   const path = `tenants/${tenantId}/followUps/${item.id}`;
   try {
     const batch = writeBatch(db);
-    batch.update(doc(db, 'tenants', tenantId, 'followUps', item.id), {
+    const updatePatch: Record<string, unknown> = {
       conversations: nextConversations,
       status: entry.nextStatus,
       dueDate: entry.nextFollowUpDate ? clampStr(entry.nextFollowUpDate, 32) : item.dueDate,
       updatedAt: serverTimestamp(),
-    });
+    };
+    if (entry.recommendedActionCode && isValidFollowUpActionCode(entry.recommendedActionCode)) {
+      updatePatch.recommendedActionCode = entry.recommendedActionCode;
+      updatePatch.recommendedAction = getFollowUpActionLabel(entry.recommendedActionCode);
+    }
+    if (entry.nextStatus === 'completed' || entry.nextStatus === 'no_further_action') {
+      updatePatch.completedByUid = user.uid;
+      updatePatch.completedByName = staffName;
+      updatePatch.completedAtIso = new Date().toISOString();
+    }
+    batch.update(doc(db, 'tenants', tenantId, 'followUps', item.id), updatePatch);
     if (item.customerId) {
       batch.update(doc(db, 'tenants', tenantId, 'customers', item.customerId), {
         lastFollowUpDate: todayIsoDate(),
@@ -2584,15 +2702,56 @@ export async function logFollowUpContact(
 export async function updateFollowUpStatus(
   tenantId: string,
   itemId: string,
-  updates: { status?: FollowUpStatus; dueDate?: string; customerNotes?: string }
+  updates: {
+    status?: FollowUpStatus;
+    dueDate?: string;
+    scheduledTime?: string;
+    customerNotes?: string;
+    recommendedActionCode?: FollowUpActionCode;
+    preserveLegacyAction?: string;
+    closedReason?: string;
+    escalationNotes?: string;
+  }
 ): Promise<void> {
+  const user = auth.currentUser;
+  const staffName = clampStr(user?.displayName || user?.email || 'Staff', FIELD_LIMITS.NAME_MAX);
   const path = `tenants/${tenantId}/followUps/${itemId}`;
   try {
     const patch: Record<string, unknown> = { updatedAt: serverTimestamp() };
-    if (updates.status) patch.status = updates.status;
+    if (updates.status) {
+      patch.status = updates.status;
+      if (updates.status === 'completed' || updates.status === 'no_further_action') {
+        if (user?.uid) patch.completedByUid = user.uid;
+        patch.completedByName = staffName;
+        patch.completedAtIso = new Date().toISOString();
+      }
+    }
     if (updates.dueDate) patch.dueDate = clampStr(updates.dueDate, 32);
+    if (updates.scheduledTime !== undefined) patch.scheduledTime = clampStr(updates.scheduledTime, 16);
     if (updates.customerNotes !== undefined) patch.customerNotes = clampStr(updates.customerNotes, 600);
+    if (updates.recommendedActionCode && isValidFollowUpActionCode(updates.recommendedActionCode)) {
+      patch.recommendedActionCode = updates.recommendedActionCode;
+      patch.recommendedAction = getFollowUpActionLabel(updates.recommendedActionCode);
+      if (updates.preserveLegacyAction) {
+        patch.legacyRecommendedAction = clampStr(updates.preserveLegacyAction, 300);
+      }
+    }
+    if (updates.closedReason !== undefined) patch.closedReason = clampStr(updates.closedReason, 120);
+    if (updates.escalationNotes !== undefined) {
+      patch.escalatedToOwnerAt = new Date().toISOString();
+      patch.escalatedByName = staffName;
+      patch.escalationNotes = clampStr(updates.escalationNotes, 400);
+    }
     await updateDoc(doc(db, 'tenants', tenantId, 'followUps', itemId), patch);
+    if (updates.escalationNotes !== undefined) {
+      await logAuditEvent({
+        tenantId,
+        action: 'ESCALATE_FOLLOW_UP_TO_OWNER',
+        entityType: 'followUp',
+        entityId: itemId,
+        summary: `Escalated follow-up ${itemId} to Shop Owner: ${clampStr(updates.escalationNotes, 200)}`,
+      });
+    }
   } catch (err) {
     handleFirestoreError(err, OperationType.UPDATE, path);
   }
@@ -2673,13 +2832,54 @@ export async function listEmployees(tenantId: string): Promise<Employee[]> {
   }
 }
 
-export async function listStaffInvitesForOwner(uid: string): Promise<StaffInvite[]> {
+function maskInviteEmail(email: string): string {
+  const trimmed = (email || '').trim().toLowerCase();
+  if (!trimmed || !trimmed.includes('@')) return '';
+  const [local, domain] = trimmed.split('@');
+  if (local.length <= 2) return `${local[0] || '*'}*@${domain}`;
+  return `${local.slice(0, 2)}***@${domain}`;
+}
+
+export function isStaffInviteExpired(invite: {
+  expiresAt?: Timestamp | null;
+  expiresAtIso?: string;
+}): boolean {
+  const nowMs = Date.now();
+  if (invite.expiresAt && typeof invite.expiresAt.toMillis === 'function') {
+    return invite.expiresAt.toMillis() <= nowMs;
+  }
+  if (invite.expiresAtIso) {
+    const parsed = Date.parse(invite.expiresAtIso);
+    if (Number.isFinite(parsed)) {
+      return parsed <= nowMs;
+    }
+  }
+  return false;
+}
+
+export async function listStaffInvitesForOwner(uid: string, tenantId?: string): Promise<StaffInvite[]> {
   const path = 'staffInvites';
   try {
-    const q = query(collection(db, 'staffInvites'), where('createdBy', '==', uid), limit(100));
+    const q = tenantId
+      ? query(collection(db, 'staffInvites'), where('tenantId', '==', tenantId), limit(150))
+      : query(collection(db, 'staffInvites'), where('createdBy', '==', uid), limit(150));
     const snap = await getDocs(q);
-    return mapDocs<StaffInvite>(snap);
+    return mapDocs<StaffInvite>(snap).sort((a, b) => {
+      const aMs = a.createdAt?.toMillis?.() ?? 0;
+      const bMs = b.createdAt?.toMillis?.() ?? 0;
+      return bMs - aMs;
+    });
   } catch (err) {
+    // Fallback to createdBy filter if tenantId query fails due to rules/index
+    if (tenantId) {
+      try {
+        const fallbackQ = query(collection(db, 'staffInvites'), where('createdBy', '==', uid), limit(150));
+        const snap = await getDocs(fallbackQ);
+        return mapDocs<StaffInvite>(snap).filter((i) => i.tenantId === tenantId);
+      } catch {
+        // fall through to standard handler
+      }
+    }
     handleFirestoreError(err, OperationType.LIST, path);
   }
 }
@@ -2690,6 +2890,8 @@ export async function createStaffInvite(
     email: string;
     fullName: string;
     role: StaffRole;
+    branchName?: string;
+    expiresAtDate?: string;
     permissions: StaffPermissions;
   }
 ): Promise<string> {
@@ -2697,12 +2899,30 @@ export async function createStaffInvite(
   if (!user) throw new Error('Not signed in');
   const inviteId = generateSafeId('INV').toUpperCase();
   const path = `staffInvites/${inviteId}`;
+  const cleanEmail = clampStr((input.email || '').trim().toLowerCase(), FIELD_LIMITS.EMAIL_MAX);
+  const cleanBranch = clampStr((input.branchName || '').trim() || 'Main Shop', FIELD_LIMITS.NAME_MAX);
+
+  // Default expiry: +7 days if not explicitly chosen; selected date expires at 23:59:59 UTC of that date
+  let expiryDateObj: Date;
+  if (input.expiresAtDate && /^\d{4}-\d{2}-\d{2}$/.test(input.expiresAtDate.trim())) {
+    expiryDateObj = new Date(`${input.expiresAtDate.trim()}T23:59:59.000Z`);
+  } else {
+    expiryDateObj = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000);
+  }
+  if (Number.isNaN(expiryDateObj.getTime()) || expiryDateObj.getTime() <= Date.now()) {
+    throw new Error('Expiration date must be in the future.');
+  }
+  const expiresAtTs = Timestamp.fromDate(expiryDateObj);
+  const expiresAtIso = expiryDateObj.toISOString();
+
   try {
-    await setDoc(doc(db, 'staffInvites', inviteId), {
+    const batch = writeBatch(db);
+    batch.set(doc(db, 'staffInvites', inviteId), {
       tenantId: tenant.id,
       tenantName: clampStr(tenant.name, FIELD_LIMITS.NAME_MAX),
-      email: clampStr(input.email.toLowerCase(), FIELD_LIMITS.EMAIL_MAX),
-      fullName: clampStr(input.fullName, FIELD_LIMITS.NAME_MAX),
+      branchName: cleanBranch,
+      email: cleanEmail,
+      fullName: clampStr(input.fullName || 'Invited Staff', FIELD_LIMITS.NAME_MAX),
       role: input.role,
       canViewDashboard: Boolean(input.permissions.canViewDashboard ?? true),
       canManageSales: Boolean(input.permissions.canManageSales),
@@ -2720,17 +2940,47 @@ export async function createStaffInvite(
       canManageTeam: Boolean(input.permissions.canManageTeam),
       canViewAuditTrail: Boolean(input.permissions.canViewAuditTrail),
       canManageSettings: Boolean(input.permissions.canManageSettings),
+      canManagePatients: Boolean(input.permissions.canManagePatients),
+      canManageTriage: Boolean(input.permissions.canManageTriage),
+      canManageConsultations: Boolean(input.permissions.canManageConsultations),
+      canManageLab: Boolean(input.permissions.canManageLab),
+      canManageDental: Boolean(input.permissions.canManageDental),
+      canManageRadiology: Boolean(input.permissions.canManageRadiology),
+      canManagePrescriptions: Boolean(input.permissions.canManagePrescriptions),
+      canManageInpatient: Boolean(input.permissions.canManageInpatient),
+      canManageInsurance: Boolean(input.permissions.canManageInsurance),
+      canManageMedicalCatalogue: Boolean(input.permissions.canManageMedicalCatalogue),
       status: 'pending',
+      expiresAt: expiresAtTs,
+      expiresAtIso,
       createdBy: user.uid,
       createdAt: serverTimestamp(),
       updatedAt: serverTimestamp(),
     });
+
+    // Non-PII preview record so invited staff can verify Shop Name, Branch & Role before signing up/in
+    batch.set(doc(db, 'staffInvitePreviews', inviteId), {
+      code: inviteId,
+      tenantId: tenant.id,
+      tenantName: clampStr(tenant.name, FIELD_LIMITS.NAME_MAX),
+      branchName: cleanBranch,
+      role: input.role,
+      status: 'pending',
+      expiresAtIso,
+      emailRestricted: cleanEmail.length > 0,
+      maskedEmail: maskInviteEmail(cleanEmail),
+      createdBy: user.uid,
+      updatedAt: serverTimestamp(),
+    });
+
+    await batch.commit();
+
     await logAuditEvent({
       tenantId: tenant.id,
       action: 'CREATE_STAFF_INVITE',
       entityType: 'staffInvite',
       entityId: inviteId,
-      summary: `Invited ${input.fullName} (${input.email}) as ${input.role}`,
+      summary: `Invited ${input.fullName || 'Staff'} (${cleanEmail || 'code-only'}) as ${input.role} @ ${cleanBranch}, expires ${expiresAtIso.slice(0, 10)}`,
     });
     return inviteId;
   } catch (err) {
@@ -2738,92 +2988,513 @@ export async function createStaffInvite(
   }
 }
 
-export async function revokeStaffInvite(inviteId: string, tenantId = ''): Promise<void> {
+export async function revokeStaffInvite(
+  inviteId: string,
+  tenantId = '',
+  replacedByInviteId?: string
+): Promise<void> {
   const path = `staffInvites/${inviteId}`;
   try {
-    await updateDoc(doc(db, 'staffInvites', inviteId), {
+    const patch: Record<string, unknown> = {
       status: 'revoked',
       updatedAt: serverTimestamp(),
-    });
+    };
+    if (replacedByInviteId) {
+      patch.replacedByInviteId = clampStr(replacedByInviteId, FIELD_LIMITS.ID_MAX);
+    }
+    await updateDoc(doc(db, 'staffInvites', inviteId), patch);
+    try {
+      const previewSnap = await getDoc(doc(db, 'staffInvitePreviews', inviteId));
+      if (previewSnap.exists()) {
+        await updateDoc(doc(db, 'staffInvitePreviews', inviteId), {
+          status: 'revoked',
+          updatedAt: serverTimestamp(),
+        });
+      }
+    } catch {
+      // Legacy invitations created before staffInvitePreviews won't have a preview doc — safe to ignore
+    }
     await logAuditEvent({
       tenantId,
       action: 'REVOKE_STAFF_INVITE',
       entityType: 'staffInvite',
       entityId: inviteId,
-      summary: `Revoked staff invite ${inviteId}`,
+      summary: replacedByInviteId
+        ? `Revoked staff invite ${inviteId} (replaced by ${replacedByInviteId})`
+        : `Revoked staff invite ${inviteId}`,
     });
   } catch (err) {
     handleFirestoreError(err, OperationType.UPDATE, path);
   }
 }
 
-export async function claimStaffInvite(inviteId: string): Promise<string> {
+export async function replaceStaffInvite(
+  tenant: Tenant,
+  previousInvite: StaffInvite,
+  expiresAtDate?: string
+): Promise<string> {
+  const newCode = await createStaffInvite(tenant, {
+    email: previousInvite.email,
+    fullName: previousInvite.fullName,
+    role: previousInvite.role,
+    branchName: previousInvite.branchName || 'Main Shop',
+    expiresAtDate,
+    permissions: {
+      canViewDashboard: previousInvite.canViewDashboard ?? true,
+      canManageSales: Boolean(previousInvite.canManageSales),
+      canManageOrders: Boolean(previousInvite.canManageOrders),
+      canManageMarketplace: Boolean(previousInvite.canManageMarketplace),
+      canManageInventory: Boolean(previousInvite.canManageInventory),
+      canManageExpenses: Boolean(previousInvite.canManageExpenses),
+      canManageCustomers: Boolean(previousInvite.canManageCustomers),
+      canManageSms: Boolean(previousInvite.canManageSms),
+      canManageFollowUps: Boolean(previousInvite.canManageFollowUps),
+      canManageDebts: Boolean(previousInvite.canManageDebts),
+      canManageSavings: Boolean(previousInvite.canManageSavings),
+      canManageSuppliers: Boolean(previousInvite.canManageSuppliers),
+      canViewReports: Boolean(previousInvite.canViewReports),
+      canManageTeam: Boolean(previousInvite.canManageTeam),
+      canViewAuditTrail: Boolean(previousInvite.canViewAuditTrail),
+      canManageSettings: Boolean(previousInvite.canManageSettings),
+      canManagePatients: Boolean(previousInvite.canManagePatients),
+      canManageTriage: Boolean(previousInvite.canManageTriage),
+      canManageConsultations: Boolean(previousInvite.canManageConsultations),
+      canManageLab: Boolean(previousInvite.canManageLab),
+      canManageDental: Boolean(previousInvite.canManageDental),
+      canManageRadiology: Boolean(previousInvite.canManageRadiology),
+      canManagePrescriptions: Boolean(previousInvite.canManagePrescriptions),
+      canManageInpatient: Boolean(previousInvite.canManageInpatient),
+      canManageInsurance: Boolean(previousInvite.canManageInsurance),
+      canManageMedicalCatalogue: Boolean(previousInvite.canManageMedicalCatalogue),
+    },
+  });
+  if (previousInvite.status === 'pending') {
+    await revokeStaffInvite(previousInvite.id, tenant.id, newCode);
+  }
+  return newCode;
+}
+
+/**
+ * Validates and previews a staff invitation code BEFORE registration or login.
+ * Reads non-PII staffInvitePreviews/{code} (and falls back to staffInvites/{code} for legacy invites when signed in).
+ */
+export async function previewStaffInvite(rawCode: string): Promise<StaffInvitePreview> {
+  const trimmed = rawCode.trim();
+  if (!trimmed || trimmed.length < 4 || !/^[A-Za-z0-9_-]{4,128}$/.test(trimmed)) {
+    throw new Error('Invalid invitation code format. Please double-check the code from your shop owner.');
+  }
+  const candidates = Array.from(new Set([trimmed.toUpperCase(), trimmed]));
+
+  for (const candidate of candidates) {
+    try {
+      const previewSnap = await getDoc(doc(db, 'staffInvitePreviews', candidate));
+      if (previewSnap.exists()) {
+        const d = previewSnap.data() as Record<string, unknown>;
+        const rawStatus = (d.status as 'pending' | 'claimed' | 'revoked') || 'pending';
+        const expiresAtIso = typeof d.expiresAtIso === 'string' ? d.expiresAtIso : undefined;
+        const expired = rawStatus === 'pending' && isStaffInviteExpired({ expiresAtIso });
+        const effectiveStatus = expired ? 'expired' : rawStatus;
+        let reason: string | undefined;
+        if (effectiveStatus === 'claimed') {
+          reason = 'This invitation code has already been used.';
+        } else if (effectiveStatus === 'revoked') {
+          reason = 'This invitation code was revoked by the shop owner.';
+        } else if (effectiveStatus === 'expired') {
+          reason = 'This invitation code has expired. Ask the shop owner for a replacement code.';
+        }
+        return {
+          code: candidate,
+          tenantId: String(d.tenantId || ''),
+          tenantName: String(d.tenantName || 'Registered Shop'),
+          branchName: typeof d.branchName === 'string' ? d.branchName : undefined,
+          role: (d.role as StaffRole) || 'cashier',
+          status: effectiveStatus,
+          expiresAtIso,
+          emailRestricted: Boolean(d.emailRestricted),
+          maskedEmail: typeof d.maskedEmail === 'string' ? d.maskedEmail : undefined,
+          valid: effectiveStatus === 'pending',
+          reason,
+        };
+      }
+    } catch {
+      // Try next candidate / fallback
+    }
+  }
+
+  // Fallback for legacy pre-existing staffInvites created before staffInvitePreviews existed
+  if (auth.currentUser?.emailVerified) {
+    for (const candidate of candidates) {
+      try {
+        const invSnap = await getDoc(doc(db, 'staffInvites', candidate));
+        if (invSnap.exists()) {
+          const inv = { id: invSnap.id, ...invSnap.data() } as StaffInvite;
+          const expired = inv.status === 'pending' && isStaffInviteExpired(inv);
+          const effectiveStatus = expired ? 'expired' : inv.status;
+          return {
+            code: inv.id,
+            tenantId: inv.tenantId,
+            tenantName: inv.tenantName,
+            branchName: inv.branchName,
+            role: inv.role,
+            status: effectiveStatus,
+            expiresAtIso: inv.expiresAtIso,
+            emailRestricted: Boolean(inv.email && inv.email.trim().length > 0),
+            maskedEmail: maskInviteEmail(inv.email),
+            valid: effectiveStatus === 'pending',
+            reason:
+              effectiveStatus === 'claimed'
+                ? 'This invitation code has already been used.'
+                : effectiveStatus === 'revoked'
+                  ? 'This invitation code was revoked by the shop owner.'
+                  : effectiveStatus === 'expired'
+                    ? 'This invitation code has expired.'
+                    : undefined,
+          };
+        }
+      } catch {
+        // Unauthorized or not found for this candidate
+      }
+    }
+  }
+
+  throw new Error(
+    'Invitation code not found. Please verify the exact code with your shop owner (or sign in first if using an older invitation code).'
+  );
+}
+
+/**
+ * Atomically claims a staff invitation using a Firestore transaction.
+ * Works for BOTH newly registered accounts AND existing users (including users who already belong to another shop).
+ * Prevents double-use race conditions and enforces expiration, revocation, and case-insensitive email binding.
+ */
+export async function claimStaffInvite(inviteId: string): Promise<{
+  tenantId: string;
+  tenantName: string;
+  role: StaffRole;
+  branchName?: string;
+}> {
   const user = auth.currentUser;
-  if (!user || !user.email) throw new Error('Must be signed in with a verified email.');
-  const cleanId = inviteId.trim();
-  const invPath = `staffInvites/${cleanId}`;
+  if (!user || !user.email) {
+    throw new Error('You must be signed in with a verified email to accept a staff invitation.');
+  }
+  if (!user.emailVerified) {
+    throw new Error('Please verify your email address first before accepting this staff invitation.');
+  }
+
+  const trimmed = inviteId.trim();
+  if (!trimmed || !/^[A-Za-z0-9_-]{4,128}$/.test(trimmed)) {
+    throw new Error('Invalid invitation code format. Please check the code from your shop owner.');
+  }
+
+  // Resolve exact document ID (uppercase for newly generated codes, exact fallback for legacy codes)
+  const candidates = Array.from(new Set([trimmed.toUpperCase(), trimmed]));
+  let resolvedCode: string | null = null;
+  for (const candidate of candidates) {
+    try {
+      const probe = await getDoc(doc(db, 'staffInvites', candidate));
+      if (probe.exists()) {
+        resolvedCode = candidate;
+        break;
+      }
+    } catch {
+      // May fail permission check if email doesn't match or already claimed/revoked — check preview next
+    }
+  }
+
+  if (!resolvedCode) {
+    // Check preview doc so we can give the exact reason (expired, revoked, already used, or wrong email!)
+    for (const candidate of candidates) {
+      try {
+        const previewSnap = await getDoc(doc(db, 'staffInvitePreviews', candidate));
+        if (previewSnap.exists()) {
+          const p = previewSnap.data() as Record<string, unknown>;
+          if (p.status === 'claimed') {
+            throw new Error('This invitation code has already been used.');
+          }
+          if (p.status === 'revoked') {
+            throw new Error('This invitation code was revoked by the shop owner.');
+          }
+          if (typeof p.expiresAtIso === 'string' && isStaffInviteExpired({ expiresAtIso: p.expiresAtIso })) {
+            throw new Error('This invitation code has expired. Ask your shop owner for a replacement code.');
+          }
+          if (p.emailRestricted) {
+            throw new Error(
+              `This invitation code is restricted to ${String(p.maskedEmail || 'another email address')}. Please sign in with that invited email or ask the shop owner for an open code.`
+            );
+          }
+        }
+      } catch (innerErr) {
+        if (
+          innerErr instanceof Error &&
+          (innerErr.message.includes('already been used') ||
+            innerErr.message.includes('revoked') ||
+            innerErr.message.includes('expired') ||
+            innerErr.message.includes('restricted'))
+        ) {
+          throw innerErr;
+        }
+      }
+    }
+    throw new Error(
+      'Invitation code not found or not authorized for your signed-in email address. Verify the code and email with your shop owner.'
+    );
+  }
+
+  const invRef = doc(db, 'staffInvites', resolvedCode);
+  const previewRef = doc(db, 'staffInvitePreviews', resolvedCode);
+  const userRef = doc(db, 'users', user.uid);
+  const nowIso = new Date().toISOString();
+
   try {
-    const invSnap = await getDoc(doc(db, 'staffInvites', cleanId));
-    if (!invSnap.exists()) throw new Error('Invite code not found or unauthorized for your email.');
-    const invite = { id: invSnap.id, ...invSnap.data() } as StaffInvite;
-    if (invite.status !== 'pending') throw new Error('This invite has already been claimed or revoked.');
-    if (invite.email.toLowerCase() !== user.email.toLowerCase()) {
-      throw new Error(`This invite is assigned to ${invite.email}. Sign in with that account.`);
-    }
+    const result = await runTransaction(db, async (tx) => {
+      const invSnap = await tx.get(invRef);
+      if (!invSnap.exists()) {
+        throw new Error('Invitation code not found.');
+      }
+      const invite = { id: invSnap.id, ...invSnap.data() } as StaffInvite;
 
-    const empPayload: Record<string, unknown> = {
-      tenantId: invite.tenantId,
-      userId: user.uid,
-      inviteId: invite.id,
-      email: user.email,
-      fullName: clampStr(invite.fullName || user.displayName || 'Staff Member', FIELD_LIMITS.NAME_MAX),
-      role: invite.role,
-      canManageSales: Boolean(invite.canManageSales),
-      canManageInventory: Boolean(invite.canManageInventory),
-      canManageExpenses: Boolean(invite.canManageExpenses),
-      canManageCustomers: Boolean(invite.canManageCustomers),
-      canManageDebts: Boolean(invite.canManageDebts),
-      canViewReports: Boolean(invite.canViewReports),
-      isActive: true,
-      createdAt: serverTimestamp(),
-      updatedAt: serverTimestamp(),
-    };
-    const optKeys: Array<keyof StaffPermissions> = [
-      'canViewDashboard',
-      'canManageOrders',
-      'canManageMarketplace',
-      'canManageSms',
-      'canManageFollowUps',
-      'canManageSuppliers',
-      'canManageSavings',
-      'canManageTeam',
-      'canViewAuditTrail',
-      'canManageSettings',
-    ];
-    for (const k of optKeys) {
-      if (typeof invite[k] === 'boolean') empPayload[k] = invite[k];
-    }
+      if (invite.status === 'claimed') {
+        throw new Error('This invitation code has already been used.');
+      }
+      if (invite.status === 'revoked') {
+        throw new Error('This invitation code was revoked by the shop owner.');
+      }
+      if (invite.status !== 'pending') {
+        throw new Error('This invitation code is no longer valid.');
+      }
+      if (isStaffInviteExpired(invite)) {
+        throw new Error('This invitation code has expired. Ask your shop owner for a replacement code.');
+      }
+      if (invite.email && invite.email.trim().length > 0) {
+        if (invite.email.trim().toLowerCase() !== user.email!.trim().toLowerCase()) {
+          throw new Error(
+            `This invitation is assigned to ${invite.email}. Sign in with that email address or request a new code.`
+          );
+        }
+      }
 
-    await setDoc(doc(db, 'tenants', invite.tenantId, 'employees', user.uid), empPayload);
+      const empRef = doc(db, 'tenants', invite.tenantId, 'employees', user.uid);
+      const [empSnap, userSnap, previewSnap] = await Promise.all([
+        tx.get(empRef),
+        tx.get(userRef),
+        tx.get(previewRef),
+      ]);
 
-    await updateDoc(doc(db, 'staffInvites', invite.id), {
-      status: 'claimed',
-      updatedAt: serverTimestamp(),
+      const empPayload: Record<string, unknown> = {
+        tenantId: invite.tenantId,
+        userId: user.uid,
+        inviteId: invite.id,
+        email: user.email!.toLowerCase(),
+        fullName: clampStr(
+          invite.fullName && invite.fullName !== 'Invited Staff'
+            ? invite.fullName
+            : user.displayName || invite.fullName || 'Staff Member',
+          FIELD_LIMITS.NAME_MAX
+        ),
+        role: invite.role,
+        branchName: clampStr(invite.branchName || 'Main Shop', FIELD_LIMITS.NAME_MAX),
+        canManageSales: Boolean(invite.canManageSales),
+        canManageInventory: Boolean(invite.canManageInventory),
+        canManageExpenses: Boolean(invite.canManageExpenses),
+        canManageCustomers: Boolean(invite.canManageCustomers),
+        canManageDebts: Boolean(invite.canManageDebts),
+        canViewReports: Boolean(invite.canViewReports),
+        isActive: true,
+        createdAt: empSnap.exists() ? empSnap.data().createdAt : serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      };
+      const optKeys: Array<keyof StaffPermissions> = [
+        'canViewDashboard',
+        'canManageOrders',
+        'canManageMarketplace',
+        'canManageSms',
+        'canManageFollowUps',
+        'canManageSuppliers',
+        'canManageSavings',
+        'canManageTeam',
+        'canViewAuditTrail',
+        'canManageSettings',
+        'canManagePatients',
+        'canManageTriage',
+        'canManageConsultations',
+        'canManageLab',
+        'canManageDental',
+        'canManageRadiology',
+        'canManagePrescriptions',
+        'canManageInpatient',
+        'canManageInsurance',
+        'canManageMedicalCatalogue',
+      ];
+      for (const k of optKeys) {
+        if (typeof invite[k] === 'boolean') empPayload[k] = invite[k];
+      }
+
+      // 1. Atomically create or re-activate employee record
+      tx.set(empRef, empPayload);
+
+      // 2. Atomically mark invitation as claimed (prevents double-use race conditions)
+      tx.update(invRef, {
+        status: 'claimed',
+        claimedByUid: user.uid,
+        claimedByEmail: clampStr(user.email!.toLowerCase(), FIELD_LIMITS.EMAIL_MAX),
+        claimedAtIso: nowIso,
+        updatedAt: serverTimestamp(),
+      });
+
+      // 3. Update non-PII preview if present
+      if (previewSnap.exists()) {
+        tx.update(previewRef, {
+          status: 'claimed',
+          updatedAt: serverTimestamp(),
+        });
+      }
+
+      // 4. Create or update users/{uid} cleanly (works for both brand-new & existing multi-shop accounts)
+      if (!userSnap.exists()) {
+        tx.set(userRef, {
+          uid: user.uid,
+          email: clampStr(user.email!.toLowerCase(), FIELD_LIMITS.EMAIL_MAX),
+          displayName: clampStr(user.displayName || invite.fullName || 'Staff Member', FIELD_LIMITS.NAME_MAX),
+          phone: '',
+          role: 'shop_staff',
+          tenantId: invite.tenantId,
+          authorizedTenantIds: [invite.tenantId],
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+      } else {
+        const existingUser = userSnap.data() as Record<string, unknown>;
+        const prevList = Array.isArray(existingUser.authorizedTenantIds)
+          ? (existingUser.authorizedTenantIds.filter((x) => typeof x === 'string' && x.length > 0) as string[])
+          : [];
+        const prevTenant = typeof existingUser.tenantId === 'string' ? existingUser.tenantId : '';
+        const mergedTenants = Array.from(
+          new Set([invite.tenantId, ...(prevTenant ? [prevTenant] : []), ...prevList])
+        ).slice(0, 20);
+        tx.update(userRef, {
+          role: 'shop_staff',
+          tenantId: invite.tenantId,
+          authorizedTenantIds: mergedTenants,
+          updatedAt: serverTimestamp(),
+        });
+      }
+
+      return {
+        tenantId: invite.tenantId,
+        tenantName: invite.tenantName,
+        role: invite.role,
+        branchName: invite.branchName,
+      };
     });
 
-    await updateDoc(doc(db, 'users', user.uid), {
-      role: 'shop_staff',
-      tenantId: invite.tenantId,
-      updatedAt: serverTimestamp(),
+    await logAuditEvent({
+      tenantId: result.tenantId,
+      action: 'ACCEPT_STAFF_INVITE',
+      entityType: 'staffInvite',
+      entityId: resolvedCode,
+      summary: `${user.email} accepted invitation ${resolvedCode} as ${result.role}${result.branchName ? ` (${result.branchName})` : ''}`,
     });
 
-    return invite.tenantId;
+    return result;
   } catch (err) {
-    if (err instanceof Error && (err.message.includes('Invite') || err.message.includes('assigned'))) {
+    if (
+      err instanceof Error &&
+      (err.message.includes('Invitation') ||
+        err.message.includes('invitation') ||
+        err.message.includes('assigned') ||
+        err.message.includes('expired') ||
+        err.message.includes('revoked') ||
+        err.message.includes('already been used') ||
+        err.message.includes('verify your email'))
+    ) {
       throw err;
     }
-    handleFirestoreError(err, OperationType.WRITE, invPath);
+    handleFirestoreError(err, OperationType.WRITE, `staffInvites/${resolvedCode}`);
   }
+}
+
+export interface AuthorizedShopSummary {
+  tenantId: string;
+  tenantName: string;
+  accessRole: 'shop_owner' | 'shop_staff';
+  staffRole?: StaffRole;
+  branchName?: string;
+}
+
+/**
+ * Lists all shops where the signed-in user is either the owner or an active employee.
+ * Supports clean multi-shop switching without ever exposing unauthorized tenants.
+ */
+export async function listAuthorizedShopsForUser(
+  uid: string,
+  profile: UserProfile | null
+): Promise<AuthorizedShopSummary[]> {
+  const results: AuthorizedShopSummary[] = [];
+  const seen = new Set<string>();
+
+  // 1. Shops owned by this user
+  try {
+    const ownedSnap = await getDocs(query(collection(db, 'tenants'), where('ownerId', '==', uid), limit(20)));
+    for (const d of ownedSnap.docs) {
+      const t = d.data() as Tenant;
+      seen.add(d.id);
+      results.push({
+        tenantId: d.id,
+        tenantName: t.name || 'My Shop',
+        accessRole: 'shop_owner',
+      });
+    }
+  } catch {
+    // Ignore
+  }
+
+  // 2. Shops from profile.tenantId + profile.authorizedTenantIds where user is an active employee
+  const candidateIds = Array.from(
+    new Set([
+      ...(profile?.tenantId ? [profile.tenantId] : []),
+      ...(Array.isArray(profile?.authorizedTenantIds) ? profile!.authorizedTenantIds : []),
+    ])
+  ).filter((id) => id && !seen.has(id));
+
+  for (const tid of candidateIds) {
+    try {
+      const empSnap = await getDoc(doc(db, 'tenants', tid, 'employees', uid));
+      if (!empSnap.exists()) continue;
+      const emp = empSnap.data() as Employee;
+      if (!emp.isActive) continue;
+      const tSnap = await getDoc(doc(db, 'tenants', tid));
+      if (!tSnap.exists()) continue;
+      const t = tSnap.data() as Tenant;
+      seen.add(tid);
+      results.push({
+        tenantId: tid,
+        tenantName: t.name || tid,
+        accessRole: 'shop_staff',
+        staffRole: emp.role,
+        branchName: emp.branchName,
+      });
+    } catch {
+      // Skip revoked or inaccessible tenants cleanly
+    }
+  }
+
+  return results;
+}
+
+export async function switchUserActiveTenant(
+  targetTenantId: string,
+  accessRole: 'shop_owner' | 'shop_staff',
+  existingAuthorizedIds: string[] = []
+): Promise<void> {
+  const user = auth.currentUser;
+  if (!user) throw new Error('Not signed in');
+  const merged = Array.from(new Set([targetTenantId, ...existingAuthorizedIds])).slice(0, 20);
+  await updateDoc(doc(db, 'users', user.uid), {
+    role: accessRole,
+    tenantId: targetTenantId,
+    authorizedTenantIds: merged,
+    updatedAt: serverTimestamp(),
+  });
 }
 
 export async function updateEmployeePermissions(
@@ -2832,12 +3503,13 @@ export async function updateEmployeePermissions(
   updates: {
     fullName: string;
     role: StaffRole;
+    branchName?: string;
     isActive: boolean;
   } & StaffPermissions
 ): Promise<void> {
   const path = `tenants/${tenantId}/employees/${employeeId}`;
   try {
-    await updateDoc(doc(db, 'tenants', tenantId, 'employees', employeeId), {
+    const patch: Record<string, unknown> = {
       fullName: clampStr(updates.fullName, FIELD_LIMITS.NAME_MAX),
       role: updates.role,
       canViewDashboard: Boolean(updates.canViewDashboard ?? true),
@@ -2856,9 +3528,23 @@ export async function updateEmployeePermissions(
       canManageTeam: Boolean(updates.canManageTeam),
       canViewAuditTrail: Boolean(updates.canViewAuditTrail),
       canManageSettings: Boolean(updates.canManageSettings),
+      canManagePatients: Boolean(updates.canManagePatients),
+      canManageTriage: Boolean(updates.canManageTriage),
+      canManageConsultations: Boolean(updates.canManageConsultations),
+      canManageLab: Boolean(updates.canManageLab),
+      canManageDental: Boolean(updates.canManageDental),
+      canManageRadiology: Boolean(updates.canManageRadiology),
+      canManagePrescriptions: Boolean(updates.canManagePrescriptions),
+      canManageInpatient: Boolean(updates.canManageInpatient),
+      canManageInsurance: Boolean(updates.canManageInsurance),
+      canManageMedicalCatalogue: Boolean(updates.canManageMedicalCatalogue),
       isActive: Boolean(updates.isActive),
       updatedAt: serverTimestamp(),
-    });
+    };
+    if (updates.branchName !== undefined) {
+      patch.branchName = clampStr(updates.branchName, FIELD_LIMITS.NAME_MAX);
+    }
+    await updateDoc(doc(db, 'tenants', tenantId, 'employees', employeeId), patch);
     await logAuditEvent({
       tenantId,
       action: 'UPDATE_STAFF_PERMISSIONS',
@@ -2909,9 +3595,14 @@ export async function logCommunication(
     customerName: string;
     customerPhone: string;
     channel: 'whatsapp' | 'sms';
-    category: 'follow_up' | 'debt_reminder' | 'check_in' | 'broadcast';
+    category: MessageTemplateCategory;
     message: string;
-    status: 'sent' | 'logged' | 'failed';
+    status: CommunicationLog['status'];
+    approvedByName?: string;
+    deliveryError?: string;
+    senderId?: string;
+    providerMessageId?: string;
+    providerResponse?: string;
   }
 ): Promise<string> {
   const user = auth.currentUser;
@@ -2919,7 +3610,7 @@ export async function logCommunication(
   const commId = generateSafeId('msg');
   const path = `tenants/${tenantId}/communications/${commId}`;
   try {
-    await setDoc(doc(db, 'tenants', tenantId, 'communications', commId), {
+    const payload: Record<string, unknown> = {
       tenantId,
       customerId: input.customerId || '',
       customerName: clampStr(input.customerName, FIELD_LIMITS.NAME_MAX),
@@ -2930,7 +3621,13 @@ export async function logCommunication(
       status: input.status,
       sentByUid: user.uid,
       createdAt: serverTimestamp(),
-    });
+    };
+    if (input.approvedByName) payload.approvedByName = clampStr(input.approvedByName, FIELD_LIMITS.NAME_MAX);
+    if (input.deliveryError) payload.deliveryError = clampStr(input.deliveryError, 300);
+    if (input.senderId) payload.senderId = clampStr(input.senderId, 40);
+    if (input.providerMessageId) payload.providerMessageId = clampStr(input.providerMessageId, 120);
+    if (input.providerResponse) payload.providerResponse = clampStr(input.providerResponse, 500);
+    await setDoc(doc(db, 'tenants', tenantId, 'communications', commId), payload);
     return commId;
   } catch (err) {
     handleFirestoreError(err, OperationType.CREATE, path);
@@ -2952,8 +3649,11 @@ export async function createMessageTemplate(
   tenantId: string,
   input: {
     name: string;
-    category: 'follow_up' | 'debt_reminder' | 'check_in' | 'broadcast';
+    category: MessageTemplateCategory;
     body: string;
+    bodySw?: string;
+    bodyEn?: string;
+    isActive?: boolean;
   }
 ): Promise<string> {
   const user = auth.currentUser;
@@ -2961,19 +3661,83 @@ export async function createMessageTemplate(
   const tplId = generateSafeId('tpl');
   const path = `tenants/${tenantId}/messageTemplates/${tplId}`;
   try {
-    await setDoc(doc(db, 'tenants', tenantId, 'messageTemplates', tplId), {
+    const payload: Record<string, unknown> = {
       tenantId,
       name: clampStr(input.name, 100),
       category: input.category,
       body: clampStr(input.body, FIELD_LIMITS.MESSAGE_MAX),
+      isActive: input.isActive !== false,
       createdBy: user.uid,
       createdAt: serverTimestamp(),
       updatedAt: serverTimestamp(),
-    });
+    };
+    if (input.bodySw) payload.bodySw = clampStr(input.bodySw, FIELD_LIMITS.MESSAGE_MAX);
+    if (input.bodyEn) payload.bodyEn = clampStr(input.bodyEn, FIELD_LIMITS.MESSAGE_MAX);
+    await setDoc(doc(db, 'tenants', tenantId, 'messageTemplates', tplId), payload);
     return tplId;
   } catch (err) {
     handleFirestoreError(err, OperationType.CREATE, path);
   }
+}
+
+export async function updateMessageTemplate(
+  tenantId: string,
+  tplId: string,
+  updates: {
+    name?: string;
+    category?: MessageTemplateCategory;
+    body?: string;
+    bodySw?: string;
+    bodyEn?: string;
+    isActive?: boolean;
+  }
+): Promise<void> {
+  const path = `tenants/${tenantId}/messageTemplates/${tplId}`;
+  try {
+    const patch: Record<string, unknown> = { updatedAt: serverTimestamp() };
+    if (updates.name !== undefined) patch.name = clampStr(updates.name, 100);
+    if (updates.category !== undefined) patch.category = updates.category;
+    if (updates.body !== undefined) patch.body = clampStr(updates.body, FIELD_LIMITS.MESSAGE_MAX);
+    if (updates.bodySw !== undefined) patch.bodySw = clampStr(updates.bodySw, FIELD_LIMITS.MESSAGE_MAX);
+    if (updates.bodyEn !== undefined) patch.bodyEn = clampStr(updates.bodyEn, FIELD_LIMITS.MESSAGE_MAX);
+    if (updates.isActive !== undefined) patch.isActive = updates.isActive;
+    await updateDoc(doc(db, 'tenants', tenantId, 'messageTemplates', tplId), patch);
+  } catch (err) {
+    handleFirestoreError(err, OperationType.UPDATE, path);
+  }
+}
+
+export async function seedDefault18Templates(tenantId: string, lang: SiteLanguage = 'sw'): Promise<number> {
+  const user = auth.currentUser;
+  if (!user) throw new Error('Not signed in');
+  const existing = await listMessageTemplates(tenantId);
+  const existingCats = new Set(existing.map((t) => `${t.category}::${t.name.toLowerCase()}`));
+  const batch = writeBatch(db);
+  let created = 0;
+  for (const def of DEFAULT_18_MESSAGE_TEMPLATES) {
+    const title = lang === 'sw' ? def.nameSw : def.nameEn;
+    if (existingCats.has(`${def.category}::${title.toLowerCase()}`) || existing.some((e) => e.category === def.category)) {
+      continue;
+    }
+    const id = sanitizeId(def.key, 'tpl');
+    batch.set(doc(db, 'tenants', tenantId, 'messageTemplates', id), {
+      tenantId,
+      name: clampStr(title, 100),
+      category: def.category,
+      body: clampStr(lang === 'sw' ? def.bodySw : def.bodyEn, FIELD_LIMITS.MESSAGE_MAX),
+      bodySw: clampStr(def.bodySw, FIELD_LIMITS.MESSAGE_MAX),
+      bodyEn: clampStr(def.bodyEn, FIELD_LIMITS.MESSAGE_MAX),
+      isActive: true,
+      createdBy: user.uid,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+    created += 1;
+  }
+  if (created > 0) {
+    await batch.commit();
+  }
+  return created;
 }
 
 export async function deleteMessageTemplate(tenantId: string, tplId: string): Promise<void> {
@@ -3592,11 +4356,15 @@ export async function reviewSubscriptionPayment(
 
     if (decision === 'approved') {
       const tenantSnap = await getDoc(doc(db, 'tenants', payment.tenantId));
-      const existingExp = tenantSnap.exists()
-        ? (tenantSnap.data().subscriptionExpiresAt as Timestamp | undefined)?.toDate()?.getTime() ?? Date.now()
-        : Date.now();
+      const existingData = tenantSnap.exists() ? tenantSnap.data() : {};
+      const existingStatus = existingData.subscriptionStatus as SubscriptionStatus | undefined;
+      const existingExp =
+        existingStatus === 'active'
+          ? (existingData.subscriptionExpiresAt as Timestamp | undefined)?.toDate()?.getTime() ?? Date.now()
+          : Date.now();
       const baseMs = Math.max(Date.now(), existingExp);
-      const nextExpiry = Timestamp.fromMillis(baseMs + planDurationDays * 86_400_000);
+      const nextExpiryDate = new Date(baseMs + planDurationDays * 86_400_000);
+      const nextExpiry = Timestamp.fromDate(nextExpiryDate);
       const tenantPatch: Record<string, unknown> = {
         subscriptionPlanId: payment.planId,
         subscriptionPlanName: payment.planName,
@@ -3609,6 +4377,34 @@ export async function reviewSubscriptionPayment(
         tenantPatch.maxStaffAccounts = planMaxEmployees;
       }
       batch.update(doc(db, 'tenants', payment.tenantId), tenantPatch);
+
+      // Notify shop owner of approved subscription activation
+      const notifId = generateSafeId('ntf');
+      batch.set(doc(db, 'platformNotifications', notifId), {
+        title: clampStr(`Subscription Activated: ${payment.planName}`, 140),
+        message: clampStr(
+          `Your payment (${payment.transactionReference}, ${payment.currency} ${payment.amount.toLocaleString()}) was approved. Your ${payment.planName} package is active until ${nextExpiryDate.toISOString().slice(0, 10)}.`,
+          800
+        ),
+        targetTenantId: payment.tenantId,
+        severity: 'info',
+        createdBy: user.uid,
+        createdAt: serverTimestamp(),
+      });
+    } else {
+      // Notify shop owner of rejection with clear reason
+      const notifId = generateSafeId('ntf');
+      batch.set(doc(db, 'platformNotifications', notifId), {
+        title: clampStr(`Subscription Payment Needs Attention`, 140),
+        message: clampStr(
+          `Your payment submission (${payment.transactionReference}) was rejected by Super Admin. Note: ${adminNotes || 'Please verify payment proof and resubmit.'}`,
+          800
+        ),
+        targetTenantId: payment.tenantId,
+        severity: 'warning',
+        createdBy: user.uid,
+        createdAt: serverTimestamp(),
+      });
     }
     await batch.commit();
     await logAuditEvent({
@@ -3755,14 +4551,39 @@ export async function replySupportTicket(
   }
 }
 
-export async function listPlatformNotifications(adminMode = false): Promise<PlatformNotification[]> {
+export async function listPlatformNotifications(
+  adminMode = false,
+  tenantId?: string
+): Promise<PlatformNotification[]> {
   const path = 'platformNotifications';
   try {
-    const q = adminMode
-      ? query(collection(db, 'platformNotifications'), orderBy('createdAt', 'desc'), limit(50))
-      : query(collection(db, 'platformNotifications'), where('targetTenantId', '==', 'all'), limit(20));
-    const snap = await getDocs(q);
-    return mapDocs<PlatformNotification>(snap);
+    if (adminMode) {
+      const q = query(collection(db, 'platformNotifications'), orderBy('createdAt', 'desc'), limit(50));
+      const snap = await getDocs(q);
+      return mapDocs<PlatformNotification>(snap);
+    }
+    const allQ = query(collection(db, 'platformNotifications'), where('targetTenantId', '==', 'all'), limit(20));
+    const queries = [getDocs(allQ)];
+    if (tenantId) {
+      const tenantQ = query(
+        collection(db, 'platformNotifications'),
+        where('targetTenantId', '==', tenantId),
+        limit(20)
+      );
+      queries.push(getDocs(tenantQ));
+    }
+    const snaps = await Promise.all(queries);
+    const mergedMap = new Map<string, PlatformNotification>();
+    for (const s of snaps) {
+      for (const item of mapDocs<PlatformNotification>(s)) {
+        mergedMap.set(item.id, item);
+      }
+    }
+    return Array.from(mergedMap.values()).sort((a, b) => {
+      const aMs = a.createdAt?.toMillis?.() ?? 0;
+      const bMs = b.createdAt?.toMillis?.() ?? 0;
+      return bMs - aMs;
+    });
   } catch (err) {
     handleFirestoreError(err, OperationType.LIST, path);
   }
@@ -4007,4 +4828,1241 @@ export async function rollbackImportBatch(
 
   return { revertedCount, errors };
 }
+
+// =========================================================
+// AUTHORIZED FULL SALE EDITING WITH IMMUTABLE AUDIT TRAIL
+// =========================================================
+
+export async function updateSaleFull(
+  tenantId: string,
+  sale: Sale,
+  updates: {
+    customerId: string;
+    customerName: string;
+    customerPhone: string;
+    customerLocation: string;
+    saleDate: string;
+    items: LineItem[];
+    discount: number;
+    vatMode: VatMode;
+    vatRate: number;
+    directCost: number;
+    amountPaid: number;
+    paymentMethod: PaymentMethod;
+    status: SaleStatus;
+    fulfilmentType?: 'collection' | 'delivery';
+    deliveryInfo?: string;
+    notes: string;
+    editReason: string;
+  },
+  context: {
+    productsMap: Record<string, Product>;
+    saleFinancial?: SaleFinancial | null;
+    linkedDebt?: Debt | null;
+    isOwnerOrAdmin: boolean;
+  }
+): Promise<{ totalAmount: number; balanceDue: number; paymentStatus: 'paid' | 'partial' | 'unpaid' }> {
+  const user = auth.currentUser;
+  if (!user) throw new Error('Not signed in');
+  const reason = updates.editReason.trim();
+  if (reason.length < 3) {
+    throw new Error('Please provide a clear reason for editing this sale (minimum 3 characters).');
+  }
+  if (updates.items.length === 0 || updates.items.length > FIELD_LIMITS.MAX_LINE_ITEMS) {
+    throw new Error('Sale must contain at least 1 item.');
+  }
+
+  const editorName = clampStr(user.displayName || user.email || 'Owner', FIELD_LIMITS.NAME_MAX);
+  const subtotal = clampNonNeg(updates.items.reduce((s, i) => s + clampNonNeg(i.unitPrice * i.qty), 0));
+  const discount = Math.min(subtotal, clampNonNeg(updates.discount));
+  const directCost = clampNonNeg(updates.directCost);
+  const vatCalc = calculateVat(subtotal - discount, updates.vatMode, updates.vatRate);
+  const totalAmount = clampNonNeg(vatCalc.grandTotal);
+  const amountPaid = Math.min(totalAmount, clampNonNeg(updates.amountPaid));
+  const balanceDue = clampNonNeg(totalAmount - amountPaid);
+  const paymentStatus: 'paid' | 'partial' | 'unpaid' =
+    balanceDue <= 0 ? 'paid' : amountPaid > 0 ? 'partial' : 'unpaid';
+
+  const sanitizedItems: LineItem[] = updates.items.map((i) => ({
+    ...i,
+    qty: Math.max(1, Number(i.qty) || 1),
+    unitPrice: clampNonNeg(i.unitPrice),
+    total: clampNonNeg((Number(i.qty) || 1) * clampNonNeg(i.unitPrice)),
+    costPrice: 0,
+  }));
+
+  const path = `tenants/${tenantId}/sales/${sale.id}`;
+  try {
+    const batch = writeBatch(db);
+    const salePatch: Record<string, unknown> = {
+      customerId: updates.customerId || '',
+      customerName: clampStr(updates.customerName || 'Walk-in Customer', FIELD_LIMITS.NAME_MAX),
+      customerPhone: clampStr(updates.customerPhone || '', FIELD_LIMITS.PHONE_MAX),
+      customerLocation: clampStr(updates.customerLocation || '', FIELD_LIMITS.ADDRESS_MAX),
+      saleDate: clampStr(updates.saleDate || sale.saleDate, 32),
+      items: sanitizedItems,
+      subtotal,
+      discount,
+      vatEnabled: vatCalc.vatEnabled,
+      vatMode: vatCalc.vatMode,
+      vatRate: vatCalc.vatRate,
+      vatAmount: vatCalc.vatAmount,
+      directCost,
+      totalAmount,
+      amountPaid,
+      balanceDue,
+      paymentMethod: updates.paymentMethod,
+      paymentStatus,
+      status: updates.status,
+      notes: clampStr(updates.notes, FIELD_LIMITS.NOTES_MAX),
+      lastEditedBy: editorName,
+      lastEditedReason: clampStr(reason, 300),
+      updatedAt: serverTimestamp(),
+    };
+    if (updates.fulfilmentType) salePatch.fulfilmentType = updates.fulfilmentType;
+    if (updates.deliveryInfo !== undefined) {
+      salePatch.deliveryInfo = clampStr(updates.deliveryInfo, FIELD_LIMITS.ADDRESS_MAX);
+    }
+
+    batch.update(doc(db, 'tenants', tenantId, 'sales', sale.id), salePatch);
+
+    // Adjust inventory stock deltas for matching productIds
+    const oldQtyByProd = new Map<string, number>();
+    for (const item of sale.items || []) {
+      if (item.productId) {
+        oldQtyByProd.set(item.productId, (oldQtyByProd.get(item.productId) || 0) + (Number(item.qty) || 0));
+      }
+    }
+    const newQtyByProd = new Map<string, number>();
+    for (const item of updates.items) {
+      if (item.productId) {
+        newQtyByProd.set(item.productId, (newQtyByProd.get(item.productId) || 0) + (Number(item.qty) || 0));
+      }
+    }
+    const allProdIds = new Set([...oldQtyByProd.keys(), ...newQtyByProd.keys()]);
+    for (const pid of allProdIds) {
+      const prod = context.productsMap[pid];
+      if (!prod) continue;
+      const oldQ = oldQtyByProd.get(pid) || 0;
+      const newQ = newQtyByProd.get(pid) || 0;
+      const deltaSold = newQ - oldQ;
+      if (deltaSold !== 0) {
+        const nextStock = Math.max(0, prod.stockQuantity - deltaSold);
+        batch.update(doc(db, 'tenants', tenantId, 'products', pid), {
+          stockQuantity: nextStock,
+          updatedAt: serverTimestamp(),
+        });
+        const movId = generateSafeId('mov');
+        batch.set(doc(db, 'tenants', tenantId, 'stockMovements', movId), {
+          tenantId,
+          productId: pid,
+          productName: clampStr(prod.name, FIELD_LIMITS.PRODUCT_NAME_MAX),
+          type: 'adjustment',
+          quantityChange: -deltaSold,
+          previousStock: prod.stockQuantity,
+          newStock: nextStock,
+          reason: clampStr(`Sale edit ${sale.receiptNumber}: ${reason}`, 240),
+          performedBy: user.uid,
+          performedByName: editorName,
+          createdAt: serverTimestamp(),
+        });
+      }
+    }
+
+    // Sync admin-only SaleFinancial snapshot
+    if (context.isOwnerOrAdmin) {
+      const itemCosts = updates.items.map((item) => {
+        const unitCost = clampNonNeg(item.costPrice ?? context.productsMap[item.productId]?.purchasePrice ?? 0);
+        const qty = Math.max(1, Number(item.qty) || 1);
+        return {
+          productId: item.productId || 'custom',
+          unitCost,
+          qty,
+          totalCost: clampNonNeg(unitCost * qty),
+        };
+      });
+      const totalCost = clampNonNeg(itemCosts.reduce((s, c) => s + c.totalCost, 0));
+      const profit = totalAmount - totalCost - directCost;
+      if (context.saleFinancial) {
+        batch.update(doc(db, 'tenants', tenantId, 'saleFinancials', sale.id), {
+          totalCost,
+          directCost,
+          totalSales: totalAmount,
+          profit,
+          itemCosts,
+          updatedAt: serverTimestamp(),
+        });
+      } else {
+        batch.set(doc(db, 'tenants', tenantId, 'saleFinancials', sale.id), {
+          tenantId,
+          saleId: sale.id,
+          receiptNumber: sale.receiptNumber,
+          totalCost,
+          directCost,
+          totalSales: totalAmount,
+          profit,
+          itemCosts,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+      }
+    }
+
+    // Sync linked Debt if one exists, or create one if edited sale now carries balanceDue
+    if (context.linkedDebt && context.linkedDebt.status !== 'settled') {
+      const debtPaid = clampNonNeg(context.linkedDebt.amountPaid);
+      const nextDebtBal = clampNonNeg(balanceDue);
+      const nextDebtStatus: 'open' | 'partial' | 'settled' =
+        nextDebtBal <= 0 ? 'settled' : debtPaid > 0 ? 'partial' : 'open';
+      batch.update(doc(db, 'tenants', tenantId, 'debts', context.linkedDebt.id), {
+        balance: nextDebtBal,
+        status: nextDebtStatus,
+        notes: clampStr(`Synced after sale edit (${reason})`, FIELD_LIMITS.NOTES_MAX),
+        updatedAt: serverTimestamp(),
+      });
+    } else if (!context.linkedDebt && balanceDue > 0) {
+      const debtId = generateSafeId('debt');
+      batch.set(doc(db, 'tenants', tenantId, 'debts', debtId), {
+        tenantId,
+        customerId: updates.customerId || '',
+        customerName: clampStr(updates.customerName || 'Walk-in Customer', FIELD_LIMITS.NAME_MAX),
+        customerPhone: clampStr(updates.customerPhone || '', FIELD_LIMITS.PHONE_MAX),
+        saleId: sale.id,
+        originalAmount: balanceDue,
+        amountPaid: 0,
+        balance: balanceDue,
+        dueDate: new Date(Date.now() + 14 * 86_400_000).toISOString().slice(0, 10),
+        status: 'open',
+        notes: clampStr(`Balance after editing receipt ${sale.receiptNumber}`, FIELD_LIMITS.NOTES_MAX),
+        createdBy: user.uid,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    }
+
+    await batch.commit();
+    await logAuditEvent({
+      tenantId,
+      action: 'EDIT_SALE_FULL',
+      entityType: 'sale',
+      entityId: sale.id,
+      summary: `Edited sale ${sale.receiptNumber} (${updates.customerName}) — Reason: ${reason}`,
+      previousValue: JSON.stringify({
+        customer: sale.customerName,
+        date: sale.saleDate,
+        total: sale.totalAmount,
+        paid: sale.amountPaid,
+        bal: sale.balanceDue,
+        items: sale.items.length,
+      }).slice(0, 390),
+      newValue: JSON.stringify({
+        customer: updates.customerName,
+        date: updates.saleDate,
+        total: totalAmount,
+        paid: amountPaid,
+        bal: balanceDue,
+        vat: vatCalc.vatAmount,
+        items: sanitizedItems.length,
+      }).slice(0, 390),
+    });
+
+    return { totalAmount, balanceDue, paymentStatus };
+  } catch (err) {
+    handleFirestoreError(err, OperationType.UPDATE, path);
+  }
+}
+
+// =========================================================
+// ALLOCATED CUSTOMER PAYMENTS (PURPOSE-AWARE DEBT LEDGER)
+// =========================================================
+
+export async function recordAllocatedPayment(
+  tenantId: string,
+  input: {
+    customerId: string;
+    customerName: string;
+    amount: number;
+    paymentMethod: ExpensePaymentMethod;
+    purpose: PaymentPurpose;
+    debtId?: string;
+    saleId?: string;
+    invoiceId?: string;
+    reference: string;
+    paidDate: string;
+    notes: string;
+  },
+  linkedDebt?: Debt | null,
+  linkedCustomer?: Customer | null
+): Promise<string> {
+  const user = auth.currentUser;
+  if (!user) throw new Error('Not signed in');
+  const amt = clampNonNeg(input.amount);
+  if (amt <= 0) throw new Error('Payment amount must be greater than 0.');
+
+  const paymentId = generateSafeId('pay');
+  const recordedByName = clampStr(user.displayName || user.email || 'Staff', FIELD_LIMITS.NAME_MAX);
+  const path = `tenants/${tenantId}/debtPayments/${paymentId}`;
+
+  const mappedSource: 'debt_repayment' | 'sale_payment' | 'advance_payment' =
+    input.purpose === 'advance_payment'
+      ? 'advance_payment'
+      : input.purpose === 'current_sale'
+        ? 'sale_payment'
+        : 'debt_repayment';
+
+  try {
+    const batch = writeBatch(db);
+    const payload: Record<string, unknown> = {
+      tenantId,
+      debtId: linkedDebt ? linkedDebt.id : input.debtId || '',
+      customerId: input.customerId || '',
+      customerName: clampStr(input.customerName, FIELD_LIMITS.NAME_MAX),
+      amount: amt,
+      paymentMethod: input.paymentMethod,
+      reference: clampStr(input.reference || `PAY-${Date.now().toString().slice(-6)}`, 120),
+      paidDate: clampStr(input.paidDate || todayIsoDate(), 32),
+      source: mappedSource,
+      purpose: input.purpose,
+      notes: clampStr(input.notes, FIELD_LIMITS.NOTES_MAX),
+      status: input.purpose === 'reversal' ? 'reversed' : 'active',
+      recordedByUid: user.uid,
+      recordedByName,
+      createdAt: serverTimestamp(),
+    };
+    if (input.saleId) payload.saleId = sanitizeId(input.saleId, 'sale');
+    if (input.invoiceId) payload.invoiceId = sanitizeId(input.invoiceId, 'inv');
+
+    batch.set(doc(db, 'tenants', tenantId, 'debtPayments', paymentId), payload);
+
+    // Only reduce linkedDebt balance for genuine debt repayments / partial payments / adjustments
+    if (
+      linkedDebt &&
+      linkedDebt.status !== 'settled' &&
+      (input.purpose === 'previous_debt' || input.purpose === 'partial_payment' || input.purpose === 'adjustment')
+    ) {
+      const applied = Math.min(linkedDebt.balance, amt);
+      const nextPaid = clampNonNeg(linkedDebt.amountPaid + applied);
+      const nextBal = clampNonNeg(linkedDebt.balance - applied);
+      const nextStatus: 'open' | 'partial' | 'settled' =
+        nextBal <= 0 ? 'settled' : nextPaid > 0 ? 'partial' : 'open';
+      batch.update(doc(db, 'tenants', tenantId, 'debts', linkedDebt.id), {
+        amountPaid: nextPaid,
+        balance: nextBal,
+        status: nextStatus,
+        updatedAt: serverTimestamp(),
+      });
+      if (linkedCustomer) {
+        batch.update(doc(db, 'tenants', tenantId, 'customers', linkedCustomer.id), {
+          totalDebt: clampNonNeg(linkedCustomer.totalDebt - applied),
+          updatedAt: serverTimestamp(),
+        });
+      }
+    }
+
+    await batch.commit();
+    await logAuditEvent({
+      tenantId,
+      action: 'RECORD_ALLOCATED_PAYMENT',
+      entityType: 'debtPayment',
+      entityId: paymentId,
+      summary: `${input.purpose} payment of ${amt} for ${input.customerName} (${input.paymentMethod})`,
+    });
+    return paymentId;
+  } catch (err) {
+    handleFirestoreError(err, OperationType.CREATE, path);
+  }
+}
+
+// =========================================================
+// CUSTOM EXPENSE CATEGORIES CRUD
+// =========================================================
+
+export async function listExpenseCategories(tenantId: string): Promise<ExpenseCategory[]> {
+  const path = `tenants/${tenantId}/expenseCategories`;
+  try {
+    const q = query(collection(db, 'tenants', tenantId, 'expenseCategories'), limit(150));
+    const snap = await getDocs(q);
+    return mapDocs<ExpenseCategory>(snap).sort((a, b) => a.name.localeCompare(b.name));
+  } catch (err) {
+    handleFirestoreError(err, OperationType.LIST, path);
+  }
+}
+
+export async function createExpenseCategory(
+  tenantId: string,
+  input: { name: string; description?: string; isSystem?: boolean }
+): Promise<string> {
+  const user = auth.currentUser;
+  if (!user) throw new Error('Not signed in');
+  const cleanName = clampStr(input.name.trim(), 80);
+  if (!cleanName) throw new Error('Category name is required.');
+  const catId = generateSafeId('ecat');
+  const path = `tenants/${tenantId}/expenseCategories/${catId}`;
+  try {
+    await setDoc(doc(db, 'tenants', tenantId, 'expenseCategories', catId), {
+      tenantId,
+      name: cleanName,
+      description: clampStr(input.description || '', 300),
+      isActive: true,
+      isSystem: Boolean(input.isSystem),
+      createdBy: user.uid,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+    await logAuditEvent({
+      tenantId,
+      action: 'CREATE_EXPENSE_CATEGORY',
+      entityType: 'expenseCategory',
+      entityId: catId,
+      summary: `Created expense category "${cleanName}"`,
+    });
+    return catId;
+  } catch (err) {
+    handleFirestoreError(err, OperationType.CREATE, path);
+  }
+}
+
+export async function updateExpenseCategory(
+  tenantId: string,
+  catId: string,
+  updates: { name?: string; description?: string; isActive?: boolean },
+  previousName?: string,
+  relatedExpenses?: Expense[]
+): Promise<void> {
+  const path = `tenants/${tenantId}/expenseCategories/${catId}`;
+  try {
+    const batch = writeBatch(db);
+    const patch: Record<string, unknown> = { updatedAt: serverTimestamp() };
+    if (updates.name !== undefined) patch.name = clampStr(updates.name.trim(), 80);
+    if (updates.description !== undefined) patch.description = clampStr(updates.description, 300);
+    if (updates.isActive !== undefined) patch.isActive = updates.isActive;
+    batch.update(doc(db, 'tenants', tenantId, 'expenseCategories', catId), patch);
+
+    // If renamed, safely update historical expenses referencing the old name so reports stay consistent
+    if (updates.name && previousName && updates.name.trim() !== previousName && relatedExpenses?.length) {
+      const nextName = clampStr(updates.name.trim(), 80);
+      for (const exp of relatedExpenses.filter((e) => e.category === previousName).slice(0, 400)) {
+        batch.update(doc(db, 'tenants', tenantId, 'expenses', exp.id), {
+          category: nextName,
+          updatedAt: serverTimestamp(),
+        });
+      }
+    }
+
+    await batch.commit();
+    await logAuditEvent({
+      tenantId,
+      action: 'UPDATE_EXPENSE_CATEGORY',
+      entityType: 'expenseCategory',
+      entityId: catId,
+      summary: `Updated expense category "${updates.name || previousName || catId}" (active=${updates.isActive ?? true})`,
+      previousValue: previousName || '',
+      newValue: updates.name || '',
+    });
+  } catch (err) {
+    handleFirestoreError(err, OperationType.UPDATE, path);
+  }
+}
+
+export async function deleteOrReassignExpenseCategory(
+  tenantId: string,
+  category: ExpenseCategory,
+  expensesInCategory: Expense[],
+  reassignToCategoryName?: string,
+  allowDirectDeleteWithHistory = true
+): Promise<{ mode: 'deleted' | 'deactivated' | 'reassigned_and_deleted'; reassignedCount: number }> {
+  const path = `tenants/${tenantId}/expenseCategories/${category.id}`;
+  try {
+    if (expensesInCategory.length > 0 && !reassignToCategoryName && !allowDirectDeleteWithHistory) {
+      await updateDoc(doc(db, 'tenants', tenantId, 'expenseCategories', category.id), {
+        isActive: false,
+        updatedAt: serverTimestamp(),
+      });
+      await logAuditEvent({
+        tenantId,
+        action: 'DEACTIVATE_EXPENSE_CATEGORY',
+        entityType: 'expenseCategory',
+        entityId: category.id,
+        summary: `Deactivated expense category "${category.name}" (referenced by ${expensesInCategory.length} expenses)`,
+      });
+      return { mode: 'deactivated', reassignedCount: 0 };
+    }
+
+    const batch = writeBatch(db);
+    let reassignedCount = 0;
+    if (expensesInCategory.length > 0 && reassignToCategoryName) {
+      const targetName = clampStr(reassignToCategoryName.trim(), 80);
+      for (const exp of expensesInCategory.slice(0, 400)) {
+        batch.update(doc(db, 'tenants', tenantId, 'expenses', exp.id), {
+          category: targetName,
+          updatedAt: serverTimestamp(),
+        });
+        reassignedCount += 1;
+      }
+    }
+    batch.delete(doc(db, 'tenants', tenantId, 'expenseCategories', category.id));
+    await batch.commit();
+
+    await logAuditEvent({
+      tenantId,
+      action: 'DELETE_EXPENSE_CATEGORY',
+      entityType: 'expenseCategory',
+      entityId: category.id,
+      summary: `Deleted expense category "${category.name}"${
+        reassignedCount > 0
+          ? ` (reassigned ${reassignedCount} expenses to "${reassignToCategoryName}")`
+          : expensesInCategory.length > 0
+            ? ` (${expensesInCategory.length} historical expense records preserved intact)`
+            : ''
+      }`,
+    });
+    return {
+      mode: reassignedCount > 0 ? 'reassigned_and_deleted' : 'deleted',
+      reassignedCount,
+    };
+  } catch (err) {
+    handleFirestoreError(err, OperationType.DELETE, path);
+  }
+}
+
+// =========================================================
+// PATIENT DOSAGE FOLLOW-UP SYSTEM (DAY 10, DAY 20, DAY 30)
+// =========================================================
+
+export async function listDosageFollowUps(tenantId: string, maxRows = 300): Promise<DosageFollowUp[]> {
+  const path = `tenants/${tenantId}/dosageFollowUps`;
+  try {
+    const q = query(
+      collection(db, 'tenants', tenantId, 'dosageFollowUps'),
+      orderBy('createdAt', 'desc'),
+      limit(maxRows)
+    );
+    const snap = await getDocs(q);
+    return mapDocs<DosageFollowUp>(snap);
+  } catch (err) {
+    handleFirestoreError(err, OperationType.LIST, path);
+  }
+}
+
+export async function createDosageFollowUp(
+  tenantId: string,
+  shopName: string,
+  input: {
+    customerId?: string;
+    patientName: string;
+    phone: string;
+    productId?: string;
+    productName: string;
+    dosageDate: string;
+    notes: string;
+    responsibleStaffUid?: string;
+    responsibleStaffName?: string;
+    consentGiven: boolean;
+    preferredChannel: 'whatsapp' | 'sms' | 'call';
+    lang?: SiteLanguage;
+  }
+): Promise<string> {
+  const user = auth.currentUser;
+  if (!user) throw new Error('Not signed in');
+  const dosageId = generateSafeId('dos');
+  const path = `tenants/${tenantId}/dosageFollowUps/${dosageId}`;
+  const cleanDate = clampStr(input.dosageDate || todayIsoDate(), 32);
+  const staffName = clampStr(input.responsibleStaffName || user.displayName || user.email || 'Staff', FIELD_LIMITS.NAME_MAX);
+  const milestones = computeDosageMilestones(
+    cleanDate,
+    input.patientName,
+    input.productName,
+    shopName,
+    input.lang || 'sw'
+  );
+
+  try {
+    const payload: Record<string, unknown> = {
+      tenantId,
+      customerId: input.customerId || '',
+      patientName: clampStr(input.patientName, FIELD_LIMITS.NAME_MAX),
+      phone: clampStr(input.phone, FIELD_LIMITS.PHONE_MAX),
+      productName: clampStr(input.productName, FIELD_LIMITS.PRODUCT_NAME_MAX),
+      dosageDate: cleanDate,
+      notes: clampStr(input.notes, 600),
+      responsibleStaffUid: input.responsibleStaffUid || user.uid,
+      responsibleStaffName: staffName,
+      consentGiven: Boolean(input.consentGiven),
+      preferredChannel: input.preferredChannel,
+      milestones,
+      createdBy: user.uid,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    };
+    if (input.productId) payload.productId = sanitizeId(input.productId, 'prod');
+
+    await setDoc(doc(db, 'tenants', tenantId, 'dosageFollowUps', dosageId), payload);
+    await logAuditEvent({
+      tenantId,
+      action: 'CREATE_DOSAGE_FOLLOWUP',
+      entityType: 'dosageFollowUp',
+      entityId: dosageId,
+      summary: `Created 30-day dosage schedule for ${input.patientName} (${input.productName}, start ${cleanDate})`,
+    });
+    return dosageId;
+  } catch (err) {
+    handleFirestoreError(err, OperationType.CREATE, path);
+  }
+}
+
+export async function updateDosageMilestone(
+  tenantId: string,
+  dosage: DosageFollowUp,
+  milestoneKey: DosageMilestoneKey,
+  patch: Partial<DosageMilestone>
+): Promise<void> {
+  const user = auth.currentUser;
+  if (!user) throw new Error('Not signed in');
+  const path = `tenants/${tenantId}/dosageFollowUps/${dosage.id}`;
+  const nextMilestones: Record<DosageMilestoneKey, DosageMilestone> = {
+    ...dosage.milestones,
+    [milestoneKey]: {
+      ...dosage.milestones[milestoneKey],
+      ...patch,
+    },
+  };
+  try {
+    await updateDoc(doc(db, 'tenants', tenantId, 'dosageFollowUps', dosage.id), {
+      milestones: nextMilestones,
+      updatedAt: serverTimestamp(),
+    });
+    await logAuditEvent({
+      tenantId,
+      action: 'UPDATE_DOSAGE_MILESTONE',
+      entityType: 'dosageFollowUp',
+      entityId: dosage.id,
+      summary: `Dosage ${milestoneKey} for ${dosage.patientName}: status=${patch.status || dosage.milestones[milestoneKey].status}, delivery=${patch.deliveryStatus || 'n/a'}`,
+    });
+  } catch (err) {
+    handleFirestoreError(err, OperationType.UPDATE, path);
+  }
+}
+
+export async function deleteDosageFollowUp(tenantId: string, dosageId: string): Promise<void> {
+  const path = `tenants/${tenantId}/dosageFollowUps/${dosageId}`;
+  try {
+    await deleteDoc(doc(db, 'tenants', tenantId, 'dosageFollowUps', dosageId));
+  } catch (err) {
+    handleFirestoreError(err, OperationType.DELETE, path);
+  }
+}
+
+// =========================================================
+// 72-HOUR NON-PURCHASING CUSTOMER FOLLOW-UPS
+// =========================================================
+
+export async function listNoPurchaseFollowUps(tenantId: string, maxRows = 300): Promise<NoPurchaseFollowUp[]> {
+  const path = `tenants/${tenantId}/noPurchaseFollowUps`;
+  try {
+    const q = query(collection(db, 'tenants', tenantId, 'noPurchaseFollowUps'), limit(maxRows));
+    const snap = await getDocs(q);
+    return mapDocs<NoPurchaseFollowUp>(snap);
+  } catch (err) {
+    handleFirestoreError(err, OperationType.LIST, path);
+  }
+}
+
+export async function upsertNoPurchaseFollowUp(
+  tenantId: string,
+  input: {
+    customerId: string;
+    customerName: string;
+    phone: string;
+    registeredAt: string;
+    dueAt: string;
+    status: NoPurchaseFollowUp['status'];
+    messageBody: string;
+    channel: 'whatsapp' | 'sms';
+    approvedByUid?: string;
+    approvedByName?: string;
+    handledAt?: string;
+    deliveryStatus?: NoPurchaseFollowUp['deliveryStatus'];
+  }
+): Promise<string> {
+  const followUpId = sanitizeId(`np72_${input.customerId}`, 'np72');
+  const ref = doc(db, 'tenants', tenantId, 'noPurchaseFollowUps', followUpId);
+  const path = `tenants/${tenantId}/noPurchaseFollowUps/${followUpId}`;
+  try {
+    const existingSnap = await getDoc(ref);
+    if (existingSnap.exists()) {
+      const updatePatch: Record<string, unknown> = {
+        status: input.status,
+        messageBody: clampStr(input.messageBody, FIELD_LIMITS.MESSAGE_MAX),
+        channel: input.channel,
+        updatedAt: serverTimestamp(),
+      };
+      if (input.approvedByUid) updatePatch.approvedByUid = input.approvedByUid;
+      if (input.approvedByName) updatePatch.approvedByName = clampStr(input.approvedByName, FIELD_LIMITS.NAME_MAX);
+      if (input.handledAt) updatePatch.handledAt = clampStr(input.handledAt, 40);
+      if (input.deliveryStatus) updatePatch.deliveryStatus = input.deliveryStatus;
+      await updateDoc(ref, updatePatch);
+    } else {
+      const createPayload: Record<string, unknown> = {
+        tenantId,
+        customerId: input.customerId,
+        customerName: clampStr(input.customerName, FIELD_LIMITS.NAME_MAX),
+        phone: clampStr(input.phone, FIELD_LIMITS.PHONE_MAX),
+        registeredAt: clampStr(input.registeredAt, 40),
+        dueAt: clampStr(input.dueAt, 40),
+        status: input.status,
+        messageBody: clampStr(input.messageBody, FIELD_LIMITS.MESSAGE_MAX),
+        channel: input.channel,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      };
+      if (input.approvedByUid) createPayload.approvedByUid = input.approvedByUid;
+      if (input.approvedByName) createPayload.approvedByName = clampStr(input.approvedByName, FIELD_LIMITS.NAME_MAX);
+      if (input.handledAt) createPayload.handledAt = clampStr(input.handledAt, 40);
+      if (input.deliveryStatus) createPayload.deliveryStatus = input.deliveryStatus;
+      await setDoc(ref, createPayload);
+    }
+    return followUpId;
+  } catch (err) {
+    handleFirestoreError(err, OperationType.WRITE, path);
+  }
+}
+
+export async function autoCloseNoPurchaseFollowUpForCustomer(tenantId: string, customerId: string): Promise<void> {
+  if (!customerId) return;
+  const followUpId = sanitizeId(`np72_${customerId}`, 'np72');
+  const ref = doc(db, 'tenants', tenantId, 'noPurchaseFollowUps', followUpId);
+  try {
+    const snap = await getDoc(ref);
+    if (snap.exists() && snap.data().status === 'pending') {
+      await updateDoc(ref, {
+        status: 'auto_closed_purchased',
+        handledAt: new Date().toISOString(),
+        updatedAt: serverTimestamp(),
+      });
+    }
+  } catch {
+    // non-fatal background auto-close
+  }
+}
+
+// =========================================================
+// PROFORMA INVOICES, INVOICES & FINAL RECEIPTS (OPTIONAL 18% VAT)
+// =========================================================
+
+export async function listBillingDocuments(tenantId: string, maxRows = 300): Promise<BillingDocument[]> {
+  const path = `tenants/${tenantId}/billingDocuments`;
+  try {
+    const q = query(
+      collection(db, 'tenants', tenantId, 'billingDocuments'),
+      orderBy('createdAt', 'desc'),
+      limit(maxRows)
+    );
+    const snap = await getDocs(q);
+    return mapDocs<BillingDocument>(snap);
+  } catch (err) {
+    handleFirestoreError(err, OperationType.LIST, path);
+  }
+}
+
+export async function createBillingDocument(
+  tenantId: string,
+  input: {
+    docType: BillingDocType;
+    docNumber?: string;
+    linkedProformaId?: string;
+    linkedInvoiceId?: string;
+    linkedSaleId?: string;
+    customerId: string;
+    customerName: string;
+    customerPhone: string;
+    customerAddress: string;
+    items: LineItem[];
+    discount: number;
+    vatMode: VatMode;
+    vatRate?: number;
+    amountPaid?: number;
+    status?: BillingDocStatus;
+    issueDate: string;
+    dueDate: string;
+    validUntil: string;
+    paymentInstructions: string;
+    payments?: BillingDocumentPayment[];
+    notes: string;
+  }
+): Promise<BillingDocument> {
+  const user = auth.currentUser;
+  if (!user) throw new Error('Not signed in');
+  if (!input.items.length) throw new Error('Document must contain at least 1 line item.');
+
+  const prefix = input.docType === 'proforma' ? 'PRO' : input.docType === 'invoice' ? 'INV' : 'RCT';
+  const docId = generateSafeId(prefix.toLowerCase());
+  const docNumber = clampStr(
+    input.docNumber || `${prefix}-${new Date().getFullYear()}-${Date.now().toString().slice(-5)}`,
+    64
+  );
+  const sanitizedItems: LineItem[] = input.items.map((i) => ({
+    ...i,
+    qty: Math.max(1, Number(i.qty) || 1),
+    unitPrice: clampNonNeg(i.unitPrice),
+    total: clampNonNeg((Number(i.qty) || 1) * clampNonNeg(i.unitPrice)),
+    costPrice: 0,
+  }));
+  const subtotal = clampNonNeg(sanitizedItems.reduce((s, i) => s + i.total, 0));
+  const discount = Math.min(subtotal, clampNonNeg(input.discount));
+  const vatCalc = calculateVat(subtotal - discount, input.vatMode, input.vatRate ?? 18);
+  const totalAmount = vatCalc.grandTotal;
+  const amountPaid = input.docType === 'proforma' ? 0 : Math.min(totalAmount, clampNonNeg(input.amountPaid ?? 0));
+  const balanceDue = clampNonNeg(totalAmount - amountPaid);
+  const defaultStatus: BillingDocStatus =
+    input.status ||
+    (input.docType === 'proforma'
+      ? 'issued'
+      : balanceDue <= 0
+        ? 'paid'
+        : amountPaid > 0
+          ? 'partially_paid'
+          : 'issued');
+
+  const createdByName = clampStr(user.displayName || user.email || 'Staff', FIELD_LIMITS.NAME_MAX);
+  const path = `tenants/${tenantId}/billingDocuments/${docId}`;
+
+  const payload: Record<string, unknown> = {
+    tenantId,
+    docType: input.docType,
+    docNumber,
+    customerId: input.customerId || '',
+    customerName: clampStr(input.customerName || 'Walk-in Customer', FIELD_LIMITS.NAME_MAX),
+    customerPhone: clampStr(input.customerPhone || '', FIELD_LIMITS.PHONE_MAX),
+    customerAddress: clampStr(input.customerAddress || '', FIELD_LIMITS.ADDRESS_MAX),
+    items: sanitizedItems,
+    subtotal,
+    discount,
+    vatEnabled: vatCalc.vatEnabled,
+    vatMode: vatCalc.vatMode,
+    vatRate: vatCalc.vatRate,
+    vatAmount: vatCalc.vatAmount,
+    totalAmount,
+    amountPaid,
+    balanceDue,
+    status: defaultStatus,
+    issueDate: clampStr(input.issueDate || todayIsoDate(), 32),
+    dueDate: clampStr(input.dueDate || '', 32),
+    validUntil: clampStr(input.validUntil || '', 32),
+    paymentInstructions: clampStr(input.paymentInstructions || '', 400),
+    payments: input.payments || [],
+    notes: clampStr(input.notes || '', 500),
+    isTraFiscal: false,
+    createdByUid: user.uid,
+    createdByName,
+    createdAt: serverTimestamp(),
+    updatedAt: serverTimestamp(),
+  };
+  if (input.linkedProformaId) payload.linkedProformaId = sanitizeId(input.linkedProformaId, 'pro');
+  if (input.linkedInvoiceId) payload.linkedInvoiceId = sanitizeId(input.linkedInvoiceId, 'inv');
+  if (input.linkedSaleId) payload.linkedSaleId = sanitizeId(input.linkedSaleId, 'sale');
+
+  try {
+    await setDoc(doc(db, 'tenants', tenantId, 'billingDocuments', docId), payload);
+    await logAuditEvent({
+      tenantId,
+      action: `CREATE_${input.docType.toUpperCase()}`,
+      entityType: 'billingDocument',
+      entityId: docId,
+      summary: `Created ${input.docType} ${docNumber} for ${input.customerName} (Total: ${totalAmount}, VAT: ${vatCalc.vatAmount})`,
+    });
+    return {
+      ...(payload as unknown as BillingDocument),
+      id: docId,
+      createdAt: null,
+      updatedAt: null,
+    };
+  } catch (err) {
+    handleFirestoreError(err, OperationType.CREATE, path);
+  }
+}
+
+export async function convertProformaToInvoice(
+  tenantId: string,
+  proforma: BillingDocument,
+  dueDate?: string
+): Promise<BillingDocument> {
+  if (proforma.docType !== 'proforma') {
+    throw new Error('Only Proforma Invoices can be converted to Invoices.');
+  }
+  // Safeguard: recalculate from pre-VAT subtotal & discount so VAT is NEVER applied twice
+  const vatCheck = carryForwardVatWithoutDuplication({
+    subtotal: proforma.subtotal,
+    discount: proforma.discount,
+    vatMode: proforma.vatMode,
+    vatRate: proforma.vatRate,
+  });
+
+  const invoice = await createBillingDocument(tenantId, {
+    docType: 'invoice',
+    linkedProformaId: proforma.id,
+    customerId: proforma.customerId,
+    customerName: proforma.customerName,
+    customerPhone: proforma.customerPhone,
+    customerAddress: proforma.customerAddress,
+    items: proforma.items,
+    discount: proforma.discount,
+    vatMode: vatCheck.vatMode,
+    vatRate: vatCheck.vatRate,
+    amountPaid: 0,
+    status: 'issued',
+    issueDate: todayIsoDate(),
+    dueDate: dueDate || new Date(Date.now() + 14 * 86_400_000).toISOString().slice(0, 10),
+    validUntil: '',
+    paymentInstructions: proforma.paymentInstructions,
+    payments: [],
+    notes: proforma.notes
+      ? `${proforma.notes} (Converted from ${proforma.docNumber})`
+      : `Converted from Proforma ${proforma.docNumber}`,
+  });
+
+  await updateDoc(doc(db, 'tenants', tenantId, 'billingDocuments', proforma.id), {
+    linkedInvoiceId: invoice.id,
+    updatedAt: serverTimestamp(),
+  });
+  return invoice;
+}
+
+export async function recordBillingDocumentPayment(
+  tenantId: string,
+  invoice: BillingDocument,
+  payment: { amount: number; method: PaymentMethod; reference: string; paidDate: string }
+): Promise<{ amountPaid: number; balanceDue: number; status: BillingDocStatus }> {
+  const user = auth.currentUser;
+  if (!user) throw new Error('Not signed in');
+  if (invoice.docType !== 'invoice') {
+    throw new Error('Payments can only be recorded against Invoices (not Proforma Quotes).');
+  }
+  const amt = Math.min(invoice.balanceDue, clampNonNeg(payment.amount));
+  if (amt <= 0) throw new Error('Payment amount must be greater than 0 and not exceed balance due.');
+
+  const recordedBy = clampStr(user.displayName || user.email || 'Staff', FIELD_LIMITS.NAME_MAX);
+  const paymentPurpose: PaymentPurpose = amt < invoice.balanceDue ? 'partial_payment' : 'current_sale';
+  const nextPayments: BillingDocumentPayment[] = [
+    ...(invoice.payments || []),
+    {
+      amount: amt,
+      method: payment.method,
+      reference: clampStr(payment.reference || invoice.docNumber, 80),
+      paidDate: clampStr(payment.paidDate || todayIsoDate(), 32),
+      recordedBy,
+      purpose: paymentPurpose,
+    },
+  ].slice(-FIELD_LIMITS.MAX_PAYMENTS);
+
+  const nextPaid = clampNonNeg(invoice.amountPaid + amt);
+  const nextBal = clampNonNeg(invoice.totalAmount - nextPaid);
+  const nextStatus: BillingDocStatus = nextBal <= 0 ? 'paid' : nextPaid > 0 ? 'partially_paid' : invoice.status;
+
+  const path = `tenants/${tenantId}/billingDocuments/${invoice.id}`;
+  try {
+    await updateDoc(doc(db, 'tenants', tenantId, 'billingDocuments', invoice.id), {
+      payments: nextPayments,
+      amountPaid: nextPaid,
+      balanceDue: nextBal,
+      status: nextStatus,
+      updatedAt: serverTimestamp(),
+    });
+    await logAuditEvent({
+      tenantId,
+      action: 'RECORD_INVOICE_PAYMENT',
+      entityType: 'billingDocument',
+      entityId: invoice.id,
+      summary: `Recorded ${amt} payment on Invoice ${invoice.docNumber} (Balance: ${nextBal})`,
+    });
+    return { amountPaid: nextPaid, balanceDue: nextBal, status: nextStatus };
+  } catch (err) {
+    handleFirestoreError(err, OperationType.UPDATE, path);
+  }
+}
+
+export async function generateReceiptFromInvoice(
+  tenantId: string,
+  invoice: BillingDocument
+): Promise<BillingDocument> {
+  if (invoice.docType !== 'invoice') {
+    throw new Error('Final receipts can only be generated from an Invoice.');
+  }
+  if (invoice.amountPaid <= 0) {
+    throw new Error('Record at least one payment on this invoice before issuing a Final Receipt.');
+  }
+  const vatCheck = carryForwardVatWithoutDuplication({
+    subtotal: invoice.subtotal,
+    discount: invoice.discount,
+    vatMode: invoice.vatMode,
+    vatRate: invoice.vatRate,
+  });
+
+  return createBillingDocument(tenantId, {
+    docType: 'receipt',
+    linkedInvoiceId: invoice.id,
+    linkedProformaId: invoice.linkedProformaId,
+    customerId: invoice.customerId,
+    customerName: invoice.customerName,
+    customerPhone: invoice.customerPhone,
+    customerAddress: invoice.customerAddress,
+    items: invoice.items,
+    discount: invoice.discount,
+    vatMode: vatCheck.vatMode,
+    vatRate: vatCheck.vatRate,
+    amountPaid: invoice.amountPaid,
+    status: invoice.balanceDue <= 0 ? 'paid' : 'partially_paid',
+    issueDate: todayIsoDate(),
+    dueDate: invoice.dueDate,
+    validUntil: '',
+    paymentInstructions: invoice.paymentInstructions,
+    payments: invoice.payments,
+    notes: `Final receipt for Invoice ${invoice.docNumber}${invoice.balanceDue > 0 ? ` (Remaining balance: ${invoice.balanceDue})` : ' (Paid in full)'}`,
+  });
+}
+
+export async function updateBillingDocumentStatus(
+  tenantId: string,
+  docId: string,
+  status: BillingDocStatus
+): Promise<void> {
+  const path = `tenants/${tenantId}/billingDocuments/${docId}`;
+  try {
+    await updateDoc(doc(db, 'tenants', tenantId, 'billingDocuments', docId), {
+      status,
+      updatedAt: serverTimestamp(),
+    });
+  } catch (err) {
+    handleFirestoreError(err, OperationType.UPDATE, path);
+  }
+}
+
+export async function deleteBillingDocument(tenantId: string, docId: string): Promise<void> {
+  const path = `tenants/${tenantId}/billingDocuments/${docId}`;
+  try {
+    await deleteDoc(doc(db, 'tenants', tenantId, 'billingDocuments', docId));
+  } catch (err) {
+    handleFirestoreError(err, OperationType.DELETE, path);
+  }
+}
+
+// =========================================================
+// PAID ANIMATED LOGIN PAGE ADVERTISEMENTS
+// =========================================================
+
+export async function listLoginAds(adminMode = false): Promise<LoginAd[]> {
+  const path = 'loginAds';
+  try {
+    const q = adminMode
+      ? query(collection(db, 'loginAds'), limit(100))
+      : query(
+          collection(db, 'loginAds'),
+          where('isActive', '==', true),
+          where('paymentStatus', '==', 'paid'),
+          where('approvalStatus', '==', 'approved'),
+          limit(30)
+        );
+    const snap = await getDocs(q);
+    const all = mapDocs<LoginAd>(snap);
+    if (adminMode) {
+      return all.sort((a, b) => b.priority - a.priority);
+    }
+    const today = todayIsoDate();
+    return all
+      .filter((ad) => ad.startDate <= today && ad.expiryDate >= today)
+      .sort((a, b) => b.priority - a.priority);
+  } catch (err) {
+    if (!adminMode) return [];
+    handleFirestoreError(err, OperationType.LIST, path);
+  }
+}
+
+export async function createLoginAd(input: Omit<LoginAd, 'id' | 'createdBy' | 'createdAt' | 'updatedAt'>): Promise<string> {
+  const user = auth.currentUser;
+  if (!user) throw new Error('Not signed in');
+  const adId = generateSafeId('ad');
+  const path = `loginAds/${adId}`;
+  const validStyles = ['fade', 'slide', 'zoom', 'ken_burns', 'slide_fade', 'pulse_glow'];
+  const animStyle = validStyles.includes(input.animationStyle) ? input.animationStyle : 'ken_burns';
+  try {
+    await setDoc(doc(db, 'loginAds', adId), {
+      advertiserName: clampStr(input.advertiserName, 120),
+      campaignTitle: clampStr(input.campaignTitle, 140),
+      tagline: clampStr(input.tagline || '', 300),
+      mediaType: input.mediaType === 'video' ? 'video' : 'image',
+      mediaUrl: clampStr(input.mediaUrl, 450000),
+      animationStyle: animStyle,
+      ctaText: clampStr(input.ctaText || 'Learn More', 60),
+      ctaUrl: clampStr(input.ctaUrl || '', 300),
+      paymentAmount: clampNonNeg(input.paymentAmount),
+      currency: clampStr(input.currency || 'TZS', 10),
+      paymentStatus: input.paymentStatus,
+      approvalStatus: input.approvalStatus,
+      isActive: Boolean(input.isActive),
+      priority: Math.max(0, Math.min(1000, Math.round(Number(input.priority) || 10))),
+      startDate: clampStr(input.startDate, 32),
+      expiryDate: clampStr(input.expiryDate, 32),
+      createdBy: user.uid,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+    await logAuditEvent({
+      tenantId: 'platform',
+      action: 'CREATE_LOGIN_AD',
+      entityType: 'loginAd',
+      entityId: adId,
+      summary: `Created paid login advertisement "${input.campaignTitle}" for ${input.advertiserName}`,
+    });
+    return adId;
+  } catch (err) {
+    handleFirestoreError(err, OperationType.CREATE, path);
+  }
+}
+
+export async function updateLoginAd(
+  adId: string,
+  updates: Partial<Omit<LoginAd, 'id' | 'createdBy' | 'createdAt' | 'updatedAt'>>
+): Promise<void> {
+  const path = `loginAds/${adId}`;
+  const clean: Record<string, unknown> = { updatedAt: serverTimestamp() };
+  if (updates.advertiserName !== undefined) clean.advertiserName = clampStr(updates.advertiserName, 120);
+  if (updates.campaignTitle !== undefined) clean.campaignTitle = clampStr(updates.campaignTitle, 140);
+  if (updates.tagline !== undefined) clean.tagline = clampStr(updates.tagline, 300);
+  if (updates.mediaType !== undefined) clean.mediaType = updates.mediaType === 'video' ? 'video' : 'image';
+  if (updates.mediaUrl !== undefined) clean.mediaUrl = clampStr(updates.mediaUrl, 450000);
+  if (updates.animationStyle !== undefined) clean.animationStyle = updates.animationStyle;
+  if (updates.ctaText !== undefined) clean.ctaText = clampStr(updates.ctaText, 60);
+  if (updates.ctaUrl !== undefined) clean.ctaUrl = clampStr(updates.ctaUrl, 300);
+  if (updates.paymentAmount !== undefined) clean.paymentAmount = clampNonNeg(updates.paymentAmount);
+  if (updates.currency !== undefined) clean.currency = clampStr(updates.currency || 'TZS', 10);
+  if (updates.paymentStatus !== undefined) clean.paymentStatus = updates.paymentStatus;
+  if (updates.approvalStatus !== undefined) clean.approvalStatus = updates.approvalStatus;
+  if (updates.isActive !== undefined) clean.isActive = Boolean(updates.isActive);
+  if (updates.priority !== undefined) clean.priority = Math.max(0, Math.min(1000, Math.round(Number(updates.priority) || 10)));
+  if (updates.startDate !== undefined) clean.startDate = clampStr(updates.startDate, 32);
+  if (updates.expiryDate !== undefined) clean.expiryDate = clampStr(updates.expiryDate, 32);
+  try {
+    await updateDoc(doc(db, 'loginAds', adId), clean);
+    await logAuditEvent({
+      tenantId: 'platform',
+      action: 'UPDATE_LOGIN_AD',
+      entityType: 'loginAd',
+      entityId: adId,
+      summary: `Updated paid login advertisement (${adId})`,
+    });
+  } catch (err) {
+    handleFirestoreError(err, OperationType.UPDATE, path);
+  }
+}
+
+export async function deleteLoginAd(adId: string): Promise<void> {
+  const path = `loginAds/${adId}`;
+  try {
+    await deleteDoc(doc(db, 'loginAds', adId));
+    await logAuditEvent({
+      tenantId: 'platform',
+      action: 'DELETE_LOGIN_AD',
+      entityType: 'loginAd',
+      entityId: adId,
+      summary: `Deleted paid login advertisement (${adId})`,
+    });
+  } catch (err) {
+    handleFirestoreError(err, OperationType.DELETE, path);
+  }
+}
+
+// =========================================================
+// SUPER ADMIN ALL-AUTHORITY SUPPORT ACCESS SESSIONS
+// =========================================================
+
+export async function listSupportAccessLogs(maxRows = 100): Promise<SupportAccessLog[]> {
+  const path = 'supportAccessLogs';
+  try {
+    const q = query(collection(db, 'supportAccessLogs'), orderBy('startedAt', 'desc'), limit(maxRows));
+    const snap = await getDocs(q);
+    return mapDocs<SupportAccessLog>(snap);
+  } catch (err) {
+    handleFirestoreError(err, OperationType.LIST, path);
+  }
+}
+
+export async function startSupportAccessSession(params: {
+  tenant: Tenant;
+  reason: string;
+  restrictedInvestigation: boolean;
+}): Promise<string> {
+  const user = auth.currentUser;
+  if (!user) throw new Error('Not signed in');
+  const reason = params.reason.trim();
+  if (reason.length < 3) throw new Error('A support access reason is mandatory.');
+
+  const sessionId = generateSafeId('sup');
+  const ownerNotified = !params.restrictedInvestigation;
+  const path = `supportAccessLogs/${sessionId}`;
+
+  try {
+    const batch = writeBatch(db);
+    batch.set(doc(db, 'supportAccessLogs', sessionId), {
+      superAdminUid: user.uid,
+      superAdminEmail: clampStr(user.email || '', FIELD_LIMITS.EMAIL_MAX),
+      tenantId: params.tenant.id,
+      tenantName: clampStr(params.tenant.name, FIELD_LIMITS.NAME_MAX),
+      reason: clampStr(reason, 400),
+      restrictedInvestigation: Boolean(params.restrictedInvestigation),
+      ownerNotified,
+      startedAt: serverTimestamp(),
+      actionsSummary: 'Support session started',
+    });
+
+    if (ownerNotified) {
+      const notifId = generateSafeId('ntf');
+      batch.set(doc(db, 'platformNotifications', notifId), {
+        title: clampStr('Platform Support Access Notice', 140),
+        message: clampStr(
+          `Super Admin (${user.email || 'Platform Support'}) entered ${params.tenant.name} workspace for authorized support. Reason: ${reason}`,
+          800
+        ),
+        targetTenantId: params.tenant.id,
+        severity: 'info',
+        createdBy: user.uid,
+        createdAt: serverTimestamp(),
+      });
+    }
+
+    await batch.commit();
+    await logAuditEvent({
+      tenantId: params.tenant.id,
+      action: 'SUPER_ADMIN_SUPPORT_ENTER',
+      entityType: 'supportAccess',
+      entityId: sessionId,
+      summary: `Super Admin entered ${params.tenant.name} (notified=${ownerNotified}): ${reason}`,
+    });
+    return sessionId;
+  } catch (err) {
+    handleFirestoreError(err, OperationType.CREATE, path);
+  }
+}
+
+export async function endSupportAccessSession(sessionId: string, actionsSummary?: string): Promise<void> {
+  const path = `supportAccessLogs/${sessionId}`;
+  try {
+    await updateDoc(doc(db, 'supportAccessLogs', sessionId), {
+      endedAt: serverTimestamp(),
+      actionsSummary: clampStr(actionsSummary || 'Support session closed cleanly by Super Admin.', 600),
+    });
+  } catch (err) {
+    handleFirestoreError(err, OperationType.UPDATE, path);
+  }
+}
+
+export async function writeAuditLog(
+  tenantId: string,
+  action: string,
+  entityType: string,
+  entityId: string,
+  summary: string
+): Promise<void> {
+  await logAuditEvent({ tenantId, action, entityType, entityId, summary });
+}
+
+
 

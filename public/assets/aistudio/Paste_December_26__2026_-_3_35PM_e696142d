@@ -1,0 +1,1226 @@
+# MASTER IMPLEMENTATION PROMPT: EXPAND FERTICARE ERP INTO A COMPLETE MULTI-TENANT PHARMACY, CLINIC, DISPENSARY & HOSPITAL MANAGEMENT PLATFORM
+
+## PROJECT OVERVIEW
+
+You are working on the existing FertiCare ERP application.
+
+Existing application:
+https://tabasamu-profit-flow.base44.app/
+
+Your task is to upgrade and expand the existing application into a comprehensive, modern, secure, multi-tenant business and healthcare management platform.
+
+This is an expansion of the existing application, NOT a request to create a new application from scratch.
+
+The platform must support:
+
+1. General Business & Retail ERP.
+2. Supplements Business Management.
+3. Pharmacy Management.
+4. Dispensary Management.
+5. Clinic Management.
+6. Dental Clinic Management.
+7. Full Hospital Management.
+
+Use **MEDWIN PHARMACY & DENTAL CLINIC** as the initial sample healthcare tenant for development, testing and demonstration.
+
+IMPORTANT: MEDWIN PHARMACY & DENTAL CLINIC is an ordinary tenant/business. It must never receive platform Super Admin privileges.
+
+The platform must remain multi-tenant. Every business or healthcare institution must have its own isolated records, staff, customers, patients, financial information, settings and permissions.
+
+---
+
+# PART 1: PROTECT THE EXISTING FERTICARE ERP
+
+Before implementing anything:
+
+1. Inspect the complete existing application architecture.
+2. Identify the existing authentication system, database, entities, collections, backend functions, security rules, user roles and subscription system.
+3. Understand the current retail and supplements management workflows.
+4. Identify reusable existing modules.
+5. Identify potential conflicts between existing data structures and new healthcare modules.
+6. Prepare a safe implementation plan.
+
+DO NOT:
+
+- Delete existing collections.
+- Delete existing users or tenant accounts.
+- Reset the database.
+- Replace existing customer records.
+- Delete historical sales, expenses, debts, payments or receipts.
+- Break existing SMS integrations.
+- Break existing subscription functionality.
+- Remove existing retail or supplements features.
+- Create duplicate collections unnecessarily.
+- Introduce fake data into real financial reports.
+
+All existing FertiCare ERP functionality must continue working.
+
+Use safe, reversible database migrations. Preserve existing record IDs and tenant relationships.
+
+---
+
+# PART 2: MULTI-INDUSTRY BUSINESS REGISTRATION
+
+During business registration, introduce a mandatory business type selection.
+
+The available business types should include:
+
+1. General Business / Retail.
+2. Supplements Shop.
+3. Pharmacy.
+4. Dispensary.
+5. Clinic.
+6. Dental Clinic.
+7. Hospital.
+8. Pharmacy + Clinic.
+9. Pharmacy + Dental Clinic.
+10. Hospital + Pharmacy.
+
+Allow authorized Super Admins to enable additional business combinations where necessary.
+
+Each business type must automatically activate the appropriate dashboard, modules, workflows and permissions.
+
+A pharmacy should not see unnecessary hospital admission modules.
+
+A general retail shop should not see medical patient records.
+
+A hospital should have access to the full hospital management modules.
+
+A business offering both pharmacy and clinic services must be able to operate both departments under one tenant account.
+
+Allow businesses to configure their institution name, logo, address, contacts, registration details, departments, branches, operating hours and available services.
+
+---
+
+# PART 3: PHARMACY MANAGEMENT SYSTEM
+
+Create a complete pharmacy management module.
+
+Required features:
+
+### A. Medicine Management
+- Register medicines.
+- Generic name.
+- Brand name.
+- Medicine category.
+- Strength.
+- Dosage form.
+- Manufacturer.
+- Supplier.
+- Batch number.
+- Expiry date.
+- Purchase price.
+- Selling price.
+- Available quantity.
+- Reorder level.
+- Barcode.
+- Medicine image.
+- Storage requirements.
+- Prescription requirement where applicable.
+
+### B. Inventory
+- Stock purchases.
+- Stock adjustments.
+- Stock transfers between branches.
+- Damaged stock.
+- Expired stock.
+- Stock returns.
+- Supplier management.
+- Purchase orders.
+- Goods received records.
+- Stock valuation.
+- Batch-level tracking.
+- Expiry notifications.
+- Low-stock alerts.
+
+Never allow dispensing of expired or unavailable stock.
+
+### C. Prescription and Dispensing
+- Receive prescriptions from authorized doctors.
+- Record medicine, quantity, strength, dosage instructions and duration.
+- Verify prescription before dispensing.
+- Record the pharmacist responsible.
+- Record quantities dispensed.
+- Handle partial dispensing.
+- Maintain dispensing history.
+- Track outstanding prescriptions.
+
+Do not allow pharmacy staff to independently change a doctor's prescription without recording an authorized modification and its reason.
+
+### D. Pharmacy Sales
+- Walk-in customers.
+- Registered customers.
+- Prescription-based sales.
+- Non-prescription sales.
+- Insurance-based transactions where supported.
+- Discounts with authorization.
+- Receipts.
+- Returns and refunds.
+- Customer purchase history.
+
+---
+
+# PART 4: COMPLETE CLINIC AND DISPENSARY MANAGEMENT
+
+Create a complete outpatient management system.
+
+## A. Patient Registration
+
+Create a dedicated patient registration module.
+
+Each patient must have:
+
+- Unique Patient ID.
+- Full name.
+- Date of birth.
+- Sex.
+- Phone number.
+- Address.
+- Emergency contact.
+- Relevant medical history.
+- Known allergies.
+- Existing medical conditions.
+- Insurance information.
+- Next of kin.
+- Registration date.
+
+Support electronic patient cards.
+
+Patients must be searchable using Patient ID, name or phone number.
+
+Prevent duplicate patient registration through matching and manual verification. Do not automatically merge similar names.
+
+Maintain one permanent patient record with multiple visits.
+
+## B. Appointment and Queue Management
+
+Allow staff to:
+
+- Schedule appointments.
+- Register walk-in patients.
+- Assign patients to departments.
+- Generate queue numbers.
+- View waiting patients.
+- Track consultation status.
+- Record missed appointments.
+- Reschedule appointments.
+- Notify patients where SMS integration is available.
+
+Show real-time queue status to authorized staff.
+
+## C. Triage and Initial Assessment
+
+Create a nursing/triage interface.
+
+Allow authorized nurses to record:
+
+- Weight.
+- Height.
+- Blood pressure.
+- Temperature.
+- Pulse rate.
+- Respiratory rate.
+- Oxygen saturation.
+- Blood glucose where applicable.
+- Main complaints.
+- Allergies.
+- Relevant observations.
+
+Automatically calculate BMI where sufficient information exists.
+
+Record the staff member, date and time of each assessment.
+
+Critical observations must be visibly flagged for immediate attention according to configured clinical protocols.
+
+## D. Doctor Consultation
+
+Create a dedicated doctor dashboard.
+
+Doctors should be able to:
+
+- View assigned patients.
+- View patient history.
+- View previous consultations.
+- Review triage information.
+- Record chief complaints.
+- Record history of present illness.
+- Record examination findings.
+- Enter clinical assessments.
+- Record diagnosis.
+- Request laboratory investigations.
+- Request radiology investigations.
+- Create prescriptions.
+- Record treatment plans.
+- Schedule follow-up appointments.
+- Write referral letters.
+- Complete consultation reports.
+
+Doctors must be able to save drafts and finalize clinical notes.
+
+Finalized records must have an audit trail. Corrections must be recorded as amendments, not silent overwrites.
+
+Only appropriately authorized clinical professionals may finalize clinical decisions.
+
+---
+
+# PART 5: LABORATORY MANAGEMENT SYSTEM
+
+Create a complete laboratory module.
+
+### Laboratory Test Catalogue
+
+Allow authorized administrators to register:
+
+- Test name.
+- Test code.
+- Test category.
+- Sample type.
+- Required preparation.
+- Processing instructions.
+- Reference ranges where applicable.
+- Price.
+- Turnaround time.
+- Available status.
+
+### Laboratory Workflow
+
+1. Doctor requests a test.
+2. The request appears in the laboratory queue.
+3. Laboratory staff receive and register the sample.
+4. Record sample collection details.
+5. Record sample status.
+6. Perform the test.
+7. Enter results.
+8. Attach laboratory reports where necessary.
+9. Submit results for authorized verification.
+10. Verified results become available to the referring doctor.
+
+Include:
+
+- Pending tests.
+- Samples collected.
+- Tests in progress.
+- Completed tests.
+- Rejected samples.
+- Critical results.
+- Test history.
+- Printable laboratory reports.
+
+Laboratory results must include the responsible laboratory professional, verification status and timestamps.
+
+Do not fabricate laboratory results or reference ranges.
+
+---
+
+# PART 6: DENTAL CLINIC MANAGEMENT
+
+Create a separate dental management module.
+
+Features:
+
+- Dental patient registration linked to the main patient record.
+- Dental consultation.
+- Dental history.
+- Tooth chart / odontogram.
+- Tooth condition recording.
+- Dental diagnosis.
+- Treatment plans.
+- Dental procedures.
+- Dental prescriptions.
+- Dental appointments.
+- Dental treatment charges.
+- Dental receipts.
+- Dental reports.
+- Follow-up scheduling.
+
+Include procedures such as consultations, cleaning, extraction, fillings and other services that the institution is authorized to offer.
+
+Allow dentists to record tooth-specific treatment history.
+
+Do not assume every clinic provides every dental service.
+
+---
+
+# PART 7: RADIOLOGY AND DIAGNOSTIC IMAGING
+
+Create a radiology module.
+
+Allow doctors to request:
+
+- X-ray.
+- Ultrasound.
+- Other configured diagnostic imaging services.
+
+Features:
+
+- Imaging requests.
+- Patient identification.
+- Appointment scheduling.
+- Procedure status.
+- Image/report attachments.
+- Radiologist or authorized professional reports.
+- Result verification.
+- Doctor access to finalized reports.
+- Billing integration.
+
+Support secure storage and controlled access to diagnostic attachments.
+
+---
+
+# PART 8: FULL HOSPITAL MANAGEMENT
+
+Expand the outpatient system to support inpatient operations.
+
+### A. Admission Management
+
+Allow authorized doctors to recommend admission.
+
+Record:
+
+- Admission ID.
+- Patient ID.
+- Admission date and time.
+- Admitting doctor.
+- Reason for admission.
+- Diagnosis.
+- Department.
+- Ward.
+- Bed number.
+- Admission status.
+
+Admission must be authorized by appropriately designated staff.
+
+### B. Ward and Bed Management
+
+Create management for:
+
+- Wards.
+- Rooms.
+- Beds.
+- Bed availability.
+- Occupied beds.
+- Reserved beds.
+- Cleaning/maintenance status.
+- Transfers between wards.
+- Transfers between beds.
+
+Prevent two active patients from occupying the same bed.
+
+### C. Nursing Management
+
+Allow authorized nurses to record:
+
+- Patient observations.
+- Vital signs.
+- Nursing notes.
+- Medication administration.
+- Treatment records.
+- Fluid intake and output where applicable.
+- Care plans.
+- Clinical alerts.
+- Shift handover notes.
+
+Record the responsible nurse and timestamps.
+
+### D. Inpatient Billing
+
+Automatically collect authorized billable services during admission, including:
+
+- Bed charges.
+- Consultation charges.
+- Laboratory tests.
+- Imaging.
+- Medicines.
+- Procedures.
+- Nursing-related billable services where applicable.
+- Other registered hospital services.
+
+Provide an itemized patient account.
+
+Allow partial payments and outstanding balances.
+
+### E. Discharge Management
+
+Allow authorized doctors to initiate discharge.
+
+Record:
+
+- Discharge diagnosis.
+- Treatment summary.
+- Medication instructions.
+- Follow-up recommendations.
+- Discharge date and time.
+- Responsible doctor.
+- Discharge status.
+
+Generate a printable discharge summary.
+
+Do not mark a patient discharged solely because a payment has been made. Clinical discharge authorization and financial clearance must be tracked separately.
+
+---
+
+# PART 9: INSURANCE MANAGEMENT – NHIF AND OTHER INSURERS
+
+Create a dedicated Insurance Management module.
+
+Support configurable insurers, including:
+
+- NHIF.
+- Private insurance companies.
+- Corporate medical schemes.
+- Other approved insurance providers.
+
+Do not assume direct integration with any insurer exists.
+
+### Insurance Registration
+
+Store:
+
+- Insurance provider.
+- Membership number.
+- Principal member.
+- Dependant details.
+- Membership validity.
+- Coverage category.
+- Policy information.
+- Verification status.
+
+### Insurance Configuration
+
+Allow administrators to configure:
+
+- Covered services.
+- Excluded services.
+- Medicine coverage.
+- Service tariffs.
+- Coverage limits.
+- Copayments.
+- Excess payments.
+- Referral requirements.
+- Authorization requirements.
+
+### Patient Billing with Insurance
+
+For each bill, calculate separately:
+
+1. Total service cost.
+2. Amount covered by insurance.
+3. Patient copayment.
+4. Non-covered charges.
+5. Amount paid by patient.
+6. Amount claimed from insurer.
+7. Outstanding insurer balance.
+
+Generate insurance claim records.
+
+Support claim submission status:
+
+- Draft.
+- Pending review.
+- Submitted.
+- Approved.
+- Partially approved.
+- Rejected.
+- Paid.
+
+Provide claim reconciliation and printable reports.
+
+Where an official insurer API is available and authorized, implement an integration through secure backend services. Otherwise, provide controlled manual verification and claims management.
+
+Never automatically waive charges merely because a patient enters an insurance membership number.
+
+---
+
+# PART 10: BILLING, PAYMENTS, INVOICES AND RECEIPTS
+
+Create a unified but healthcare-aware billing system.
+
+Support:
+
+- Cash.
+- Bank transfer.
+- Mobile money.
+- Card payments where supported.
+- Insurance claims.
+- Partial payments.
+- Deposits.
+- Refunds.
+- Credit balances.
+- Outstanding debts.
+
+Every transaction must have a unique reference.
+
+Generate:
+
+- Proforma invoices.
+- Patient invoices.
+- Pharmacy receipts.
+- Laboratory receipts.
+- Consultation receipts.
+- Dental receipts.
+- Inpatient statements.
+- Insurance statements.
+- Payment receipts.
+
+Provide A4 and thermal printing layouts.
+
+Display institution logo, address, contacts, invoice number, patient information, itemized charges, payment breakdown and balance.
+
+Do not count unpaid invoices as received revenue.
+
+Prevent duplicate payment entries.
+
+All refunds, cancellations, reversals and adjustments must be audited.
+
+Maintain separate financial reports for pharmacy, clinic, laboratory, dental and hospital departments, with consolidated reporting for authorized administrators.
+
+---
+
+# PART 11: MEDICAL SERVICE AND PRICE CATALOGUE
+
+Create a central configurable catalogue for each healthcare tenant.
+
+Allow authorized administrators to register:
+
+- Consultation services.
+- Medical procedures.
+- Laboratory tests.
+- Radiology services.
+- Dental services.
+- Admission services.
+- Bed charges.
+- Other healthcare services.
+
+Each service must have:
+
+- Name.
+- Code.
+- Department.
+- Description.
+- Price.
+- Cost where applicable.
+- Insurance eligibility.
+- Status.
+- Effective date.
+
+Allow prices to be updated without silently changing historical invoices.
+
+Historical bills must retain the price that applied when the service was provided.
+
+---
+
+# PART 12: MEDICAL RECORDS AND PATIENT PORTAL
+
+Create a centralized electronic medical record system.
+
+A patient's history should show:
+
+- Registration information.
+- Visits.
+- Consultations.
+- Diagnoses.
+- Prescriptions.
+- Laboratory results.
+- Imaging reports.
+- Dental records.
+- Admissions.
+- Discharges.
+- Payments.
+- Insurance claims.
+- Follow-up appointments.
+- Relevant uploaded documents.
+
+Allow authorized patients to access a separate patient portal where enabled by the institution.
+
+Patients may view their own permitted records, appointments, prescriptions, invoices and results.
+
+Patients must never access another patient's records.
+
+Implement secure authentication and appropriate identity verification before exposing sensitive records.
+
+---
+
+# PART 13: USER ROLES AND ACCESS CONTROL
+
+Implement role-based permissions.
+
+Suggested roles:
+
+- Healthcare Institution Owner.
+- Hospital Administrator.
+- Clinic Manager.
+- Receptionist.
+- Records Officer.
+- Nurse.
+- Doctor.
+- Specialist Doctor.
+- Dentist.
+- Laboratory Scientist.
+- Radiology Staff.
+- Pharmacist.
+- Pharmacy Assistant.
+- Cashier.
+- Accountant.
+- Insurance Officer.
+- Ward Manager.
+- Patient.
+
+Each role must have configurable permissions.
+
+Examples:
+
+- Receptionists can register patients but cannot edit finalized doctor reports.
+- Nurses can record triage and nursing notes but cannot issue prescriptions unless separately authorized.
+- Doctors can access their authorized clinical workflows.
+- Laboratory staff can access laboratory requests and results.
+- Pharmacists can dispense authorized prescriptions.
+- Cashiers can receive payments but cannot alter clinical diagnoses.
+- Insurance officers can manage claims but cannot alter clinical records.
+- Institution owners can configure their own institution.
+- Platform Super Admin can manage the platform under audited support permissions.
+
+Enforce permissions on the backend and database rules, not only by hiding frontend buttons.
+
+Apply tenant isolation to every database query and write operation.
+
+---
+
+# PART 14: MEDICAL DATA SECURITY, AUDIT AND COMPLIANCE
+
+Healthcare information is sensitive.
+
+Implement:
+
+- Strict tenant-level data isolation.
+- Role-based access.
+- Secure authentication.
+- Server-side authorization.
+- Encrypted transport.
+- Secure file access.
+- Audit logs.
+- Session management.
+- Backup and recovery.
+- Controlled exports.
+- Patient record access logs.
+- Data retention policies.
+- Secure deletion/archiving procedures where legally permitted.
+
+Every sensitive action should record:
+
+- User ID.
+- Tenant ID.
+- Action.
+- Record ID.
+- Timestamp.
+- Previous value where appropriate.
+- New value where appropriate.
+- Reason for sensitive amendments.
+
+Do not expose medical records in public links.
+
+Implement the system with applicable Tanzanian healthcare, data protection and professional regulatory requirements in mind. Do not claim regulatory certification or legal compliance without verification.
+
+The software is an administrative and clinical record-management tool. It must not independently diagnose patients, prescribe medicines, or replace qualified healthcare professionals.
+
+---
+
+# PART 15: SAMPLE TENANT – MEDWIN PHARMACY & DENTAL CLINIC
+
+Create a configurable sample tenant named:
+
+MEDWIN PHARMACY & DENTAL CLINIC
+
+Business type:
+
+Pharmacy + Dental Clinic + Outpatient Clinic.
+
+Configure sample departments:
+
+1. Reception.
+2. Consultation.
+3. Nursing / Triage.
+4. Dental.
+5. Laboratory.
+6. Pharmacy.
+7. Billing.
+8. Administration.
+
+Demonstrate the full workflow using clearly marked fictional demo records only.
+
+The sample should demonstrate:
+
+- Patient registration.
+- Patient card generation.
+- Triage.
+- Doctor consultation.
+- Laboratory requests and results.
+- Dental consultation.
+- Prescriptions.
+- Pharmacy dispensing.
+- Insurance billing.
+- Cash payments.
+- Receipts.
+- Patient follow-up.
+- Medical history.
+
+Any demonstration patient, diagnosis, laboratory result, medicine or transaction must be clearly marked as DEMO.
+
+Do not insert demo records into real production patient or financial records.
+
+The sample tenant must not have access to other tenants' data or platform administration.
+
+---
+
+# PART 16: SUPER ADMIN PLATFORM MANAGEMENT
+
+Extend the existing Super Admin dashboard.
+
+Add:
+
+### Healthcare Tenant Management
+
+- View all registered pharmacies.
+- View all clinics.
+- View all dispensaries.
+- View all hospitals.
+- View combined pharmacy/clinic businesses.
+- View tenant status.
+- View subscriptions.
+- Activate or suspend tenants according to authorized subscription policies.
+- View tenant usage.
+- Manage healthcare-specific subscription plans.
+
+### Platform Analytics
+
+Display actual database-derived information:
+
+- Total tenants.
+- Total pharmacies.
+- Total clinics.
+- Total dispensaries.
+- Total hospitals.
+- Active subscriptions.
+- Expired subscriptions.
+- Total platform transactions where authorized.
+- Tenant registration trends.
+
+Never display hardcoded or fabricated KPIs.
+
+Super Admin access to sensitive medical records must be restricted to documented, authorized support or security purposes, with reason logging and an audit trail. Platform administration must not imply unrestricted clinical access.
+
+---
+
+# PART 17: SUBSCRIPTION AND MODULE LICENSING
+
+Extend the existing FertiCare subscription system.
+
+Allow different subscription plans for:
+
+- General Business.
+- Pharmacy.
+- Clinic.
+- Dispensary.
+- Hospital.
+
+Support monthly, quarterly, six-month and annual billing.
+
+Allow optional paid modules, additional branches, extra staff accounts and additional storage.
+
+The platform Super Admin must be able to configure prices and available modules.
+
+Preserve the existing subscription rules and historical payment records.
+
+An expired subscription must follow the configured access policy without deleting business or patient data.
+
+Healthcare continuity and access to existing patient records must be handled carefully. Do not lock healthcare professionals out of critical patient information or create unsafe clinical interruptions solely through a subscription restriction. Provide an authorized read-only or emergency-access policy where necessary.
+
+---
+
+# PART 18: FIX PAID LOGIN ADVERTISEMENTS – FIREBASE PERMISSION DENIED ERROR
+
+The Paid Login Advertisements feature is returning the following error when the Super Admin attempts to create a new advertisement:
+
+{
+  "error": "Missing or insufficient permissions.",
+  "authInfo": {
+    "userId": "UBKYnY8EiUhF4u1WGcZvJNwN2zp1",
+    "email": "mzakiruramadhan95@gmail.com",
+    "emailVerified": true,
+    "isAnonymous": false,
+    "tenantId": null
+  },
+  "operationType": "create",
+  "path": "loginAds/ad_my4dzb72_u5me58zw"
+}
+
+## REQUIRED FIX
+
+Investigate and fix the actual authorization problem preventing the Super Admin from creating paid login advertisements.
+
+### 1. Inspect Authentication and Admin Roles
+
+- Inspect the current authenticated user.
+- Verify how the application identifies the Super Admin.
+- Verify the existing user role and admin permissions.
+- Ensure the Super Admin account has the required permissions to manage the loginAds collection.
+- Do not rely on email verification alone to establish administrator privileges.
+- Do not assume that a missing tenantId means the user is unauthorized, especially for a platform-wide Super Admin.
+
+### 2. Fix Firestore Security Rules or Backend Authorization
+
+Inspect the current security rules and determine why this operation is rejected:
+
+CREATE loginAds/{adId}
+
+Implement the correct authorization so that:
+
+- Only the authenticated and verified Super Admin can create advertisements.
+- Only the authorized Super Admin can edit, delete, approve, activate, pause and manage paid advertisements.
+- Ordinary shop owners and staff cannot create or modify platform-wide advertisements unless explicitly granted permission.
+- Public visitors can only read advertisements approved for public display.
+- Unapproved, expired or unpaid advertisements must not be publicly displayed.
+
+If advertisement creation uses a backend function, ensure that the backend verifies the authenticated user's actual Super Admin role before performing the write.
+
+### 3. Inspect Data Structure
+
+Inspect the existing loginAds collection and its document structure.
+
+Ensure the advertisement creation process uses the correct collection path and fields.
+
+Required fields may include:
+
+- advertisementId
+- advertiserName
+- businessName
+- title
+- description
+- imageUrl or videoUrl
+- startDate
+- expiryDate
+- paymentAmount
+- paymentStatus
+- approvalStatus
+- displayPriority
+- isActive
+- createdBy
+- createdAt
+- updatedAt
+
+Use the existing schema where appropriate. Do not create conflicting or duplicate collections.
+
+### 4. Fix the Admin Interface
+
+After fixing permissions:
+
+- Allow the Super Admin to create advertisements.
+- Allow image and video uploads.
+- Allow editing advertisement details.
+- Allow payment status management.
+- Allow approval and activation.
+- Allow pausing and deleting advertisements.
+- Display meaningful error messages if an operation fails.
+
+### 5. Security Requirements
+
+Do not solve this problem by:
+
+- Disabling Firestore Security Rules.
+- Allowing unrestricted public writes.
+- Giving every authenticated user administrator permissions.
+- Hardcoding administrator privileges in frontend code.
+- Removing tenant isolation.
+
+Use secure backend authorization or properly configured Firestore Security Rules.
+
+### 6. Test the Fix
+
+Test:
+
+1. Super Admin creates a new advertisement – MUST SUCCEED.
+2. Super Admin edits an existing advertisement – MUST SUCCEED.
+3. Super Admin deletes an existing advertisement – MUST SUCCEED.
+4. Ordinary shop owner attempts to create a platform advertisement – MUST BE DENIED.
+5. Unauthenticated visitor attempts to create an advertisement – MUST BE DENIED.
+6. Public visitor views approved advertisements – MUST SUCCEED.
+
+Preserve all existing advertisements and application data.
+
+Do not report success until the Super Admin has successfully created and saved a real test advertisement.
+
+---
+
+# PART 19: FIX NEXTSMS API HTTP 404 ERROR
+
+The SMS integration in the Super Admin dashboard is returning:
+
+NextSMS API responded with HTTP 404: {"success":false,"status":404,"message":"Not Found"}
+
+Investigate and fix the actual NextSMS API integration.
+
+### Required Actions
+
+1. Inspect the existing NextSMS integration code.
+2. Inspect the API configuration.
+3. Inspect the endpoint URL.
+4. Verify the HTTP method.
+5. Inspect request headers.
+6. Inspect authentication.
+7. Inspect the request payload.
+8. Verify the correct and currently supported NextSMS API endpoint using official NextSMS API documentation.
+9. Correct any incorrect API URL, endpoint path, HTTP method, headers or payload.
+10. Ensure API credentials are securely stored and are not exposed in frontend code.
+11. Implement proper API response handling and meaningful error messages.
+12. Add an SMS connection test in the Super Admin settings.
+13. Test actual SMS delivery to a valid Tanzanian phone number before declaring the integration fixed.
+14. Preserve all existing SMS settings, message templates, customer records and other FertiCare ERP functionality.
+
+### Important Security Requirements
+
+- Do not replace existing API credentials without authorization.
+- Do not use a fake endpoint.
+- Do not simulate successful responses.
+- Do not mark an SMS as successfully sent unless NextSMS confirms successful submission.
+- Do not modify unrelated system modules.
+- Do not expose API credentials in browser logs or frontend source code.
+
+### SMS Integration Features
+
+After fixing the integration, ensure SMS can be used by authorized tenants for:
+
+- Appointment reminders.
+- Patient follow-up reminders.
+- Payment confirmations.
+- Prescription collection notifications.
+- Laboratory result notifications where appropriate and authorized.
+- Admission and discharge notifications where appropriate.
+- Customer notifications.
+- Debt reminders.
+- General business messages.
+
+Use tenant-specific SMS configuration and permissions where supported.
+
+Healthcare messages must not expose sensitive diagnoses, laboratory results or other confidential medical information through ordinary SMS.
+
+At the end, explain the exact cause of the HTTP 404 error, what was corrected and the result of the actual SMS delivery test.
+
+---
+
+# PART 20: USER INTERFACE AND EXPERIENCE
+
+Create a modern, professional, responsive interface.
+
+The application must work on:
+
+- Desktop.
+- Laptop.
+- Tablet.
+- Mobile phones.
+
+Maintain a consistent design system while allowing healthcare departments to have distinct visual identities.
+
+Use clear navigation, searchable tables, filters, dashboards, notifications, charts and printable documents.
+
+Healthcare interfaces must prioritize readability, speed and accuracy.
+
+Provide English and Kiswahili language support across all modules.
+
+Do not use generic placeholder dashboards or non-functional buttons.
+
+Every menu item, form, button, filter, action and report must connect to a real working feature.
+
+---
+
+# PART 21: TECHNICAL IMPLEMENTATION REQUIREMENTS
+
+Before coding, inspect the actual project stack and use its existing supported architecture.
+
+If the application uses Firebase:
+
+- Use Firebase Authentication correctly.
+- Use Firestore with tenant-aware document structures.
+- Implement strict Firestore Security Rules.
+- Use secure Cloud Functions or backend services for privileged operations.
+- Validate all sensitive writes on the server.
+- Protect API credentials.
+- Use transactions or atomic operations for financial and stock-critical workflows.
+- Use appropriate indexes.
+- Implement safe file storage and access controls.
+
+If the application uses another database or backend, preserve its existing architecture and apply equivalent security.
+
+Avoid unnecessary migrations or replacement of working components.
+
+Design the database to support future expansion, including multiple branches, departments and facilities.
+
+---
+
+# PART 22: IMPLEMENTATION ORDER
+
+Do not attempt to activate every new module at once without testing.
+
+Implement in controlled phases:
+
+PHASE 1 – FOUNDATION
+- Inspect existing application.
+- Preserve all existing data.
+- Add business type selection.
+- Implement tenant configuration.
+- Implement role-based access.
+- Implement healthcare database structure.
+- Fix existing Super Admin authorization for paid advertisements.
+- Fix NextSMS API integration.
+
+PHASE 2 – PHARMACY
+- Medicine catalogue.
+- Inventory.
+- Suppliers.
+- Purchases.
+- Prescriptions.
+- Dispensing.
+- Pharmacy billing.
+
+PHASE 3 – CLINIC AND DISPENSARY
+- Patient registration.
+- Electronic patient cards.
+- Appointments.
+- Queue.
+- Triage.
+- Doctor consultation.
+- Medical records.
+- Laboratory.
+- Dental.
+- Radiology.
+- Outpatient billing.
+
+PHASE 4 – INSURANCE
+- NHIF configuration.
+- Other insurance providers.
+- Coverage rules.
+- Copayments.
+- Claims.
+- Reconciliation.
+
+PHASE 5 – HOSPITAL
+- Admission.
+- Wards.
+- Beds.
+- Nursing.
+- Inpatient billing.
+- Transfers.
+- Discharge.
+
+PHASE 6 – REPORTING AND FINAL TESTING
+- Departmental reports.
+- Financial reports.
+- Patient reports.
+- Inventory reports.
+- Insurance reports.
+- Audit logs.
+- Backup and recovery.
+- Security tests.
+- Performance tests.
+
+---
+
+# PART 23: MANDATORY ACCEPTANCE TESTS
+
+Before declaring the project complete, verify the following:
+
+### Existing ERP
+- Existing shop owners can log in.
+- Existing shop records are intact.
+- Existing sales and financial reports remain accurate.
+- Existing subscriptions still work.
+- Existing tenant isolation is maintained.
+
+### Pharmacy
+- Register medicine.
+- Receive stock.
+- Track batch and expiry.
+- Create a prescription.
+- Dispense medicine.
+- Generate a real receipt.
+- Update stock correctly.
+
+### Clinic
+- Register a patient.
+- Create a patient card.
+- Record triage.
+- Assign doctor.
+- Complete consultation.
+- Request laboratory test.
+- Enter and verify result.
+- Create prescription.
+- Dispense medicine.
+- Receive payment.
+- Generate receipt.
+
+### Hospital
+- Admit a patient.
+- Allocate a bed.
+- Record nursing observations.
+- Add services and charges.
+- Transfer a patient.
+- Complete discharge.
+- Generate discharge summary.
+- Reconcile patient account.
+
+### Insurance
+- Register an insurance provider.
+- Register a patient membership.
+- Configure coverage.
+- Generate a claim.
+- Record approval or rejection.
+- Reconcile insurer and patient balances.
+
+### Security
+- A tenant cannot access another tenant's records.
+- A receptionist cannot alter finalized clinical records.
+- A cashier cannot alter a diagnosis.
+- A pharmacist cannot access unauthorized clinical information.
+- A patient cannot access another patient's records.
+- Unauthenticated users cannot access protected information.
+- Super Admin privileges are verified securely.
+
+### Paid Advertisements
+- Super Admin can create and save a real advertisement.
+- Unauthorized users are denied.
+- Public users see only approved, active and paid advertisements.
+
+### SMS
+- API connection test works.
+- Actual SMS submission is tested.
+- Failed SMS requests are recorded accurately.
+- API credentials remain protected.
+
+---
+
+# FINAL INSTRUCTIONS
+
+This is a real production-oriented multi-tenant ERP expansion.
+
+Do not simply generate frontend screens.
+
+Build functional workflows backed by the actual database, backend services, authentication, authorization and storage.
+
+Do not invent successful integrations, payments, insurance approvals, laboratory results or medical records.
+
+Do not delete or compromise existing FertiCare ERP data.
+
+Implement in phases, test every phase and fix errors before moving forward.
+
+If an external integration requires credentials, official API access, regulatory authorization or third-party approval, clearly identify the requirement instead of pretending the integration is already operational.
+
+At the end, provide:
+
+1. A list of completed modules.
+2. A list of database changes.
+3. A list of security changes.
+4. The exact cause and resolution of the Firebase paid advertisement permission error.
+5. The exact cause and resolution of the NextSMS HTTP 404 error.
+6. Actual test results.
+7. Any remaining integrations or approvals required.
+8. Any limitations that still need attention.
+
+**The existing FertiCare ERP must remain operational throughout this expansion.**

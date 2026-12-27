@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   AlertTriangle,
   Ban,
@@ -7,13 +7,26 @@ import {
   Edit3,
   Eye,
   FileImage,
+  FolderCog,
   Plus,
   Receipt,
   Search,
+  Trash2,
   Upload,
   X,
 } from 'lucide-react';
-import { createExpense, updateExpense, voidExpense } from '../lib/firestoreService';
+import {
+  createExpense,
+  createExpenseCategory,
+  deleteExpense,
+  deleteOrReassignExpenseCategory,
+  fetchTenantSettings,
+  listExpenseCategories,
+  saveTenantSettings,
+  updateExpense,
+  updateExpenseCategory,
+  voidExpense,
+} from '../lib/firestoreService';
 import {
   compressImageToDataUrl,
   formatDate,
@@ -22,7 +35,7 @@ import {
   todayIsoDate,
 } from '../lib/format';
 import { ErpEmptyState, ErpPageHero, ErpStatCard, ErpTablePagination } from '../components/ErpUi';
-import type { Expense, ExpensePaymentMethod, Tenant } from '../types/erp';
+import type { Expense, ExpenseCategory, ExpensePaymentMethod, Tenant, TenantSettings } from '../types/erp';
 
 interface ExpensesViewProps {
   tenant: Tenant;
@@ -74,20 +87,70 @@ export function ExpensesView({
   const [receiptUrl, setReceiptUrl] = useState('');
   const [uploadingReceipt, setUploadingReceipt] = useState(false);
 
-  // View Receipt modal & Void confirmation
+  // View Receipt modal, Void & Delete confirmation
   const [viewReceiptExpense, setViewReceiptExpense] = useState<Expense | null>(null);
   const [confirmVoidId, setConfirmVoidId] = useState<string | null>(null);
+  const [confirmDeleteExpense, setConfirmDeleteExpense] = useState<Expense | null>(null);
+
+  // Custom & Built-in Expense Categories Manager
+  const [customCategories, setCustomCategories] = useState<ExpenseCategory[]>([]);
+  const [tenantSettings, setTenantSettings] = useState<TenantSettings | null>(null);
+  const [hiddenBuiltIns, setHiddenBuiltIns] = useState<string[]>([]);
+  const [showCatManager, setShowCatManager] = useState(false);
+  const [newCatName, setNewCatName] = useState('');
+  const [newCatDesc, setNewCatDesc] = useState('');
+  const [editingCatId, setEditingCatId] = useState<string | null>(null);
+  const [editingCatName, setEditingCatName] = useState('');
+  const [editingCatDesc, setEditingCatDesc] = useState('');
+  const [deletingCat, setDeletingCat] = useState<ExpenseCategory | null>(null);
+  const [deletingBuiltInName, setDeletingBuiltInName] = useState<string | null>(null);
+  const [reassignTarget, setReassignTarget] = useState('Other');
 
   const [saving, setSaving] = useState(false);
   const [banner, setBanner] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
 
+  const loadCategories = async () => {
+    try {
+      const [list, st] = await Promise.all([
+        listExpenseCategories(tenant.id),
+        fetchTenantSettings(tenant.id),
+      ]);
+      setCustomCategories(list);
+      setTenantSettings(st);
+      setHiddenBuiltIns(st?.hiddenExpenseCategories || []);
+    } catch {
+      // non-fatal fallback to default + existing expense categories
+    }
+  };
+
+  useEffect(() => {
+    loadCategories();
+  }, [tenant.id]);
+
+  const activeBuiltInCategories = useMemo(() => {
+    const hiddenSet = new Set(hiddenBuiltIns.map((h) => h.toLowerCase()));
+    return DEFAULT_CATEGORIES.filter((d) => !hiddenSet.has(d.toLowerCase()));
+  }, [hiddenBuiltIns]);
+
+  // Categories available when recording a new expense (excludes deleted built-ins and inactive custom categories)
+  const selectableCategories = useMemo(() => {
+    const hiddenSet = new Set(hiddenBuiltIns.map((h) => h.toLowerCase()));
+    const set = new Set<string>(activeBuiltInCategories);
+    for (const c of customCategories) {
+      if (c.isActive && c.name && !hiddenSet.has(c.name.toLowerCase())) set.add(c.name);
+    }
+    if (set.size === 0) set.add('Other');
+    return Array.from(set).sort((a, b) => a.localeCompare(b));
+  }, [activeBuiltInCategories, customCategories, hiddenBuiltIns]);
+
+  // Filter dropdown includes historical expense categories too so old expenses remain filterable
   const allCategories = useMemo(() => {
-    const set = new Set<string>(DEFAULT_CATEGORIES);
+    const set = new Set<string>(selectableCategories);
     for (const e of expenses) {
       if (e.category) set.add(e.category);
     }
-    return Array.from(set);
-  }, [expenses]);
+    return Array.from(set).sort((a, b) => a.localeCompare(b));
+  }, [expenses, selectableCategories]);
 
   const activeExpenses = useMemo(
     () => expenses.filter((e) => e.status !== 'voided'),
@@ -132,7 +195,7 @@ export function ExpensesView({
   const openCreateModal = () => {
     setEditing(null);
     setTitle('');
-    setCategory(DEFAULT_CATEGORIES[0]);
+    setCategory(selectableCategories[0] || 'Other');
     setCustomCategory('');
     setAddingCustomCat(false);
     setAmount('');
@@ -216,6 +279,15 @@ export function ExpensesView({
         });
         setBanner({ type: 'success', text: `Recorded operating expense "${title.trim()}".` });
       }
+      if (addingCustomCat && chosenCat) {
+        const exists = customCategories.some(
+          (c) => c.name.toLowerCase() === chosenCat.toLowerCase()
+        );
+        if (!exists && !DEFAULT_CATEGORIES.some((d) => d.toLowerCase() === chosenCat.toLowerCase())) {
+          await createExpenseCategory(tenant.id, { name: chosenCat }).catch(() => {});
+          await loadCategories();
+        }
+      }
       setShowModal(false);
       await onRefresh();
     } catch (err) {
@@ -243,20 +315,201 @@ export function ExpensesView({
     }
   };
 
+  const handleDeleteExpense = async () => {
+    if (!isOwner || !canWrite || !confirmDeleteExpense) return;
+    setSaving(true);
+    try {
+      await deleteExpense(tenant.id, confirmDeleteExpense.id, {
+        title: confirmDeleteExpense.title || confirmDeleteExpense.description,
+        category: confirmDeleteExpense.category,
+        amount: confirmDeleteExpense.amount,
+      });
+      setBanner({
+        type: 'success',
+        text: `Deleted expense "${confirmDeleteExpense.title || confirmDeleteExpense.description}". Financial totals updated & logged in Audit Trail.`,
+      });
+      setConfirmDeleteExpense(null);
+      await onRefresh();
+    } catch (err) {
+      setBanner({ type: 'error', text: err instanceof Error ? err.message : 'Failed to delete expense.' });
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleCreateCategory = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!newCatName.trim() || !canWrite) return;
+    setSaving(true);
+    try {
+      await createExpenseCategory(tenant.id, {
+        name: newCatName.trim(),
+        description: newCatDesc.trim(),
+      });
+      setNewCatName('');
+      setNewCatDesc('');
+      await loadCategories();
+      setBanner({ type: 'success', text: `Added expense category "${newCatName.trim()}".` });
+    } catch (err) {
+      setBanner({ type: 'error', text: err instanceof Error ? err.message : 'Failed to create category.' });
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleSaveCategoryEdit = async (cat: ExpenseCategory) => {
+    if (!editingCatName.trim() || !canWrite) return;
+    setSaving(true);
+    try {
+      await updateExpenseCategory(
+        tenant.id,
+        cat.id,
+        { name: editingCatName.trim(), description: editingCatDesc.trim() },
+        cat.name,
+        expenses
+      );
+      setEditingCatId(null);
+      await loadCategories();
+      await onRefresh();
+      setBanner({ type: 'success', text: `Updated expense category to "${editingCatName.trim()}".` });
+    } catch (err) {
+      setBanner({ type: 'error', text: err instanceof Error ? err.message : 'Failed to update category.' });
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleToggleCategoryActive = async (cat: ExpenseCategory) => {
+    if (!canWrite) return;
+    setSaving(true);
+    try {
+      await updateExpenseCategory(tenant.id, cat.id, { isActive: !cat.isActive });
+      await loadCategories();
+    } catch (err) {
+      setBanner({ type: 'error', text: err instanceof Error ? err.message : 'Failed to toggle category.' });
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const persistHiddenBuiltIns = async (nextHidden: string[]) => {
+    await saveTenantSettings(tenant.id, {
+      whatsappProvider: tenantSettings?.whatsappProvider || 'wa_me_direct',
+      whatsappPhoneNumberId: tenantSettings?.whatsappPhoneNumberId || '',
+      whatsappBusinessAccountId: tenantSettings?.whatsappBusinessAccountId || '',
+      senderDisplayName: tenantSettings?.senderDisplayName || tenant.name,
+      receiptFooter: tenantSettings?.receiptFooter || 'Thank you for choosing us.',
+      defaultTaxRate: tenantSettings?.defaultTaxRate || 0,
+      followUpDays: tenantSettings?.followUpDays ?? 14,
+      showOutOfStock: Boolean(tenantSettings?.showOutOfStock),
+      hiddenExpenseCategories: nextHidden,
+    });
+    setHiddenBuiltIns(nextHidden);
+  };
+
+  const handleConfirmDeleteCategory = async (mode: 'delete_only' | 'deactivate' | 'reassign_delete') => {
+    if (!isOwner || !canWrite) return;
+    if (!deletingCat && !deletingBuiltInName) return;
+    setSaving(true);
+    try {
+      if (deletingBuiltInName) {
+        const targetName = deletingBuiltInName;
+        const related = expenses.filter((e) => e.category === targetName);
+        if (mode === 'reassign_delete' && related.length > 0 && reassignTarget) {
+          for (const exp of related.slice(0, 200)) {
+            await updateExpense(tenant.id, exp, {
+              title: exp.title || exp.description,
+              category: reassignTarget,
+              description: exp.description,
+              amount: exp.amount,
+              paymentMethod: exp.paymentMethod,
+              expenseDate: exp.expenseDate,
+              receiptUrl: exp.receiptUrl || '',
+            });
+          }
+        }
+        const nextHidden = Array.from(new Set([...hiddenBuiltIns, targetName]));
+        await persistHiddenBuiltIns(nextHidden);
+        setDeletingBuiltInName(null);
+        await loadCategories();
+        await onRefresh();
+        setBanner({
+          type: 'success',
+          text:
+            mode === 'reassign_delete' && related.length > 0
+              ? `Deleted category "${targetName}" and reassigned ${related.length} expense(s) to "${reassignTarget}".`
+              : `Deleted category "${targetName}". ${related.length > 0 ? `${related.length} existing expense record(s) remain safely preserved.` : ''}`,
+        });
+        return;
+      }
+
+      if (deletingCat) {
+        const related = expenses.filter((e) => e.category === deletingCat.name);
+        const res = await deleteOrReassignExpenseCategory(
+          tenant.id,
+          deletingCat,
+          related,
+          mode === 'reassign_delete' && related.length > 0 ? reassignTarget : undefined,
+          mode !== 'deactivate'
+        );
+        setDeletingCat(null);
+        await loadCategories();
+        await onRefresh();
+        setBanner({
+          type: 'success',
+          text:
+            res.mode === 'deactivated'
+              ? `Deactivated "${deletingCat.name}" (${related.length} historical expense record(s) preserved).`
+              : res.reassignedCount > 0
+                ? `Reassigned ${res.reassignedCount} expense(s) to "${reassignTarget}" and deleted "${deletingCat.name}".`
+                : `Deleted expense category "${deletingCat.name}". ${related.length > 0 ? `${related.length} historical expense record(s) preserved intact.` : ''}`,
+        });
+      }
+    } catch (err) {
+      setBanner({ type: 'error', text: err instanceof Error ? err.message : 'Failed to remove category.' });
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleRestoreBuiltInCategory = async (name: string) => {
+    if (!isOwner || !canWrite) return;
+    setSaving(true);
+    try {
+      const nextHidden = hiddenBuiltIns.filter((h) => h.toLowerCase() !== name.toLowerCase());
+      await persistHiddenBuiltIns(nextHidden);
+      setBanner({ type: 'success', text: `Restored standard expense category "${name}".` });
+    } catch (err) {
+      setBanner({ type: 'error', text: err instanceof Error ? err.message : 'Failed to restore category.' });
+    } finally {
+      setSaving(false);
+    }
+  };
+
   return (
     <div className="space-y-6 animate-erp-in">
       {/* Base44 Navy Hero Banner */}
       <ErpPageHero
         eyebrow="COST CONTROL & DISBURSEMENTS"
         title="Operating Expenses"
-        subtitle="Track daily operating costs with editable expense dates, receipt attachments, and audit-safe voiding."
+        subtitle="Track daily operating costs with custom expense categories, editable dates, receipt attachments, and audit-safe void/delete."
         icon={<Receipt className="w-4 h-4 text-white" />}
         actions={
           canWrite ? (
-            <button type="button" onClick={openCreateModal} className="erp-btn-hero-primary">
-              <Plus className="w-4 h-4" />
-              Record Expense
-            </button>
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                onClick={() => setShowCatManager(true)}
+                className="erp-btn-hero-secondary"
+              >
+                <FolderCog className="w-4 h-4" />
+                Manage Categories
+              </button>
+              <button type="button" onClick={openCreateModal} className="erp-btn-hero-primary">
+                <Plus className="w-4 h-4" />
+                Record Expense
+              </button>
+            </div>
           ) : undefined
         }
       />
@@ -426,7 +679,7 @@ export function ExpensesView({
                       </td>
                       <td className="py-3 px-3 text-right">
                         {!isVoided && canWrite && (
-                          <div className="inline-flex items-center gap-1.5">
+                          <div className="inline-flex items-center gap-1">
                             <button
                               type="button"
                               onClick={() => openEditModal(exp)}
@@ -441,7 +694,7 @@ export function ExpensesView({
                                   type="button"
                                   disabled={saving}
                                   onClick={() => handleVoid(exp)}
-                                  className="px-2.5 py-1 text-[11px] font-semibold text-white bg-rose-600 hover:bg-rose-700 rounded-lg"
+                                  className="px-2.5 py-1 text-[11px] font-semibold text-white bg-amber-600 hover:bg-amber-700 rounded-lg"
                                 >
                                   Confirm Void
                                 </button>
@@ -449,16 +702,40 @@ export function ExpensesView({
                                 <button
                                   type="button"
                                   onClick={() => setConfirmVoidId(exp.id)}
-                                  title="Void expense"
-                                  className="p-1.5 text-rose-600 hover:bg-rose-50 dark:hover:bg-rose-950/40 rounded-lg"
+                                  title="Void expense (keep audit trail)"
+                                  className="p-1.5 text-amber-600 hover:bg-amber-50 dark:hover:bg-amber-950/40 rounded-lg"
                                 >
                                   <Ban className="w-4 h-4" />
                                 </button>
                               )
                             )}
+                            {isOwner && (
+                              <button
+                                type="button"
+                                onClick={() => setConfirmDeleteExpense(exp)}
+                                title="Delete expense"
+                                className="p-1.5 text-rose-600 hover:bg-rose-50 dark:hover:bg-rose-950/40 rounded-lg"
+                              >
+                                <Trash2 className="w-4 h-4" />
+                              </button>
+                            )}
                           </div>
                         )}
-                        {isVoided && <span className="text-[11px] font-semibold text-rose-500">Voided</span>}
+                        {isVoided && (
+                          <div className="inline-flex items-center gap-1.5">
+                            <span className="text-[11px] font-semibold text-rose-500">Voided</span>
+                            {isOwner && canWrite && (
+                              <button
+                                type="button"
+                                onClick={() => setConfirmDeleteExpense(exp)}
+                                title="Delete voided expense"
+                                className="p-1 text-rose-500 hover:bg-rose-50 dark:hover:bg-rose-950/40 rounded"
+                              >
+                                <Trash2 className="w-3.5 h-3.5" />
+                              </button>
+                            )}
+                          </div>
+                        )}
                       </td>
                     </tr>
                   );
@@ -532,11 +809,14 @@ export function ExpensesView({
                       onChange={(e) => setCategory(e.target.value)}
                       className="w-full px-3 py-2 text-sm bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl"
                     >
-                      {allCategories.map((c) => (
+                      {selectableCategories.map((c) => (
                         <option key={c} value={c}>
                           {c}
                         </option>
                       ))}
+                      {editing && editing.category && !selectableCategories.includes(editing.category) && (
+                        <option value={editing.category}>{editing.category} (archived)</option>
+                      )}
                     </select>
                   )}
                 </div>
@@ -688,6 +968,360 @@ export function ExpensesView({
                 {formatMoney(viewReceiptExpense.amount, tenant.currency)}
               </strong>
             </div>
+          </div>
+        </div>
+      )}
+
+      {/* Delete Expense Confirmation Modal */}
+      {confirmDeleteExpense && (
+        <div className="fixed inset-0 z-50 bg-slate-900/65 backdrop-blur-xs flex items-center justify-center p-4">
+          <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-2xl w-full max-w-md p-6 shadow-2xl space-y-4 animate-modal-in">
+            <div className="flex items-start gap-3">
+              <div className="w-10 h-10 rounded-xl bg-rose-50 dark:bg-rose-950/60 text-rose-600 flex items-center justify-center shrink-0">
+                <Trash2 className="w-5 h-5" />
+              </div>
+              <div>
+                <h3 className="text-base font-bold text-slate-900 dark:text-white">Delete Expense?</h3>
+                <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
+                  This permanently removes the expense record and recalculates operating totals. An immutable entry is saved in the Audit Log.
+                </p>
+              </div>
+            </div>
+            <div className="p-3 rounded-xl bg-slate-50 dark:bg-slate-800 text-xs space-y-1">
+              <div className="font-bold text-slate-900 dark:text-white">
+                {confirmDeleteExpense.title || confirmDeleteExpense.description}
+              </div>
+              <div className="text-slate-500">
+                {formatDate(confirmDeleteExpense.expenseDate)} · {confirmDeleteExpense.category} ·{' '}
+                <strong className="font-mono-num text-slate-900 dark:text-white">
+                  {formatMoney(confirmDeleteExpense.amount, tenant.currency)}
+                </strong>
+              </div>
+            </div>
+            <div className="flex justify-end gap-2 pt-2">
+              <button
+                type="button"
+                disabled={saving}
+                onClick={() => setConfirmDeleteExpense(null)}
+                className="px-4 py-2 text-xs font-semibold text-slate-600 dark:text-slate-300 bg-slate-100 dark:bg-slate-800 rounded-xl"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={saving}
+                onClick={handleDeleteExpense}
+                className="px-4 py-2 text-xs font-semibold text-white bg-rose-600 hover:bg-rose-700 disabled:opacity-50 rounded-xl"
+              >
+                {saving ? 'Deleting...' : 'Confirm Delete'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Custom Expense Categories Manager Modal */}
+      {showCatManager && (
+        <div className="fixed inset-0 z-50 bg-slate-900/65 backdrop-blur-xs flex items-center justify-center p-4 overflow-y-auto">
+          <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-2xl w-full max-w-2xl max-h-[88vh] flex flex-col shadow-2xl animate-modal-in overflow-hidden">
+            <div className="flex items-center justify-between px-6 py-4 border-b border-slate-200 dark:border-slate-800">
+              <div>
+                <h3 className="text-base font-bold text-slate-900 dark:text-white">
+                  Expense Categories Manager
+                </h3>
+                <p className="text-xs text-slate-500">
+                  Add, edit, activate/deactivate, or safely delete custom categories without losing historical expenses.
+                </p>
+              </div>
+              <button type="button" onClick={() => setShowCatManager(false)} className="text-slate-400 hover:text-slate-700">
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <div className="p-6 overflow-y-auto space-y-5">
+              {/* Create new custom category */}
+              <form onSubmit={handleCreateCategory} className="p-4 rounded-xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700 space-y-3">
+                <div className="text-xs font-bold text-slate-900 dark:text-white">Add Custom Category</div>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                  <input
+                    type="text"
+                    required
+                    value={newCatName}
+                    onChange={(e) => setNewCatName(e.target.value)}
+                    placeholder="Category name (e.g. Cold-Chain Storage)"
+                    className="px-3 py-2 text-xs bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-lg"
+                  />
+                  <input
+                    type="text"
+                    value={newCatDesc}
+                    onChange={(e) => setNewCatDesc(e.target.value)}
+                    placeholder="Short description (optional)"
+                    className="px-3 py-2 text-xs bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-lg"
+                  />
+                </div>
+                <button
+                  type="submit"
+                  disabled={saving || !newCatName.trim()}
+                  className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-white bg-[#132B67] hover:bg-[#0F2557] disabled:opacity-40 rounded-lg"
+                >
+                  <Plus className="w-3.5 h-3.5" />
+                  Add Category
+                </button>
+              </form>
+
+              {/* Saved Custom Categories List */}
+              <div className="space-y-2">
+                <div className="text-xs font-bold uppercase tracking-wider text-slate-500">
+                  Custom Categories ({customCategories.length})
+                </div>
+                {customCategories.length === 0 ? (
+                  <div className="text-xs text-slate-500 py-4 text-center border border-dashed border-slate-200 dark:border-slate-700 rounded-xl">
+                    No custom categories yet. Add one above or use the built-in presets below.
+                  </div>
+                ) : (
+                  <div className="divide-y divide-slate-100 dark:divide-slate-800 border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden">
+                    {customCategories.map((cat) => {
+                      const usageCount = expenses.filter((e) => e.category === cat.name).length;
+                      const isEditingThis = editingCatId === cat.id;
+                      return (
+                        <div key={cat.id} className="p-3 flex flex-wrap items-center justify-between gap-2 bg-white dark:bg-slate-900">
+                          {isEditingThis ? (
+                            <div className="flex-1 flex flex-wrap items-center gap-2">
+                              <input
+                                type="text"
+                                value={editingCatName}
+                                onChange={(e) => setEditingCatName(e.target.value)}
+                                className="px-2.5 py-1.5 text-xs bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-lg flex-1 min-w-[140px]"
+                              />
+                              <input
+                                type="text"
+                                value={editingCatDesc}
+                                onChange={(e) => setEditingCatDesc(e.target.value)}
+                                placeholder="Description"
+                                className="px-2.5 py-1.5 text-xs bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-lg flex-1 min-w-[140px]"
+                              />
+                              <button
+                                type="button"
+                                disabled={saving}
+                                onClick={() => handleSaveCategoryEdit(cat)}
+                                className="px-3 py-1.5 text-xs font-semibold text-white bg-emerald-600 rounded-lg"
+                              >
+                                Save
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setEditingCatId(null)}
+                                className="px-2 py-1.5 text-xs text-slate-500"
+                              >
+                                Cancel
+                              </button>
+                            </div>
+                          ) : (
+                            <>
+                              <div>
+                                <div className="flex items-center gap-2">
+                                  <span className={`text-xs font-bold ${cat.isActive ? 'text-slate-900 dark:text-white' : 'text-slate-400 line-through'}`}>
+                                    {cat.name}
+                                  </span>
+                                  <span className="text-[10px] font-mono-num px-1.5 py-0.5 rounded bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300">
+                                    {usageCount} expense{usageCount === 1 ? '' : 's'}
+                                  </span>
+                                  {!cat.isActive && (
+                                    <span className="text-[10px] font-bold text-amber-600">Inactive</span>
+                                  )}
+                                </div>
+                                {cat.description && (
+                                  <div className="text-[11px] text-slate-500 mt-0.5">{cat.description}</div>
+                                )}
+                              </div>
+                              <div className="flex items-center gap-1.5">
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setEditingCatId(cat.id);
+                                    setEditingCatName(cat.name);
+                                    setEditingCatDesc(cat.description || '');
+                                  }}
+                                  className="px-2.5 py-1 text-[11px] font-semibold text-slate-700 dark:text-slate-200 bg-slate-100 dark:bg-slate-800 rounded-lg hover:bg-slate-200"
+                                >
+                                  Rename
+                                </button>
+                                <button
+                                  type="button"
+                                  disabled={saving}
+                                  onClick={() => handleToggleCategoryActive(cat)}
+                                  className="px-2.5 py-1 text-[11px] font-semibold text-amber-700 dark:text-amber-300 bg-amber-50 dark:bg-amber-950/50 rounded-lg"
+                                >
+                                  {cat.isActive ? 'Deactivate' : 'Activate'}
+                                </button>
+                                {isOwner && (
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      setDeletingCat(cat);
+                                      setReassignTarget(allCategories.find((c) => c !== cat.name) || 'Other');
+                                    }}
+                                    className="px-2.5 py-1 text-[11px] font-semibold text-rose-600 bg-rose-50 dark:bg-rose-950/40 rounded-lg"
+                                  >
+                                    Delete
+                                  </button>
+                                )}
+                              </div>
+                            </>
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+
+              {/* Built-in Presets (Now Deletable — e.g. Rent, Transport, Utilities!) */}
+              <div className="space-y-2.5">
+                <div className="text-xs font-bold uppercase tracking-wider text-slate-500">
+                  Registered Standard Categories ({activeBuiltInCategories.length})
+                </div>
+                <div className="divide-y divide-slate-100 dark:divide-slate-800 border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden">
+                  {activeBuiltInCategories.map((d) => {
+                    const usageCount = expenses.filter((e) => e.category === d).length;
+                    return (
+                      <div key={d} className="px-3 py-2.5 flex items-center justify-between gap-2 bg-white dark:bg-slate-900">
+                        <div className="flex items-center gap-2">
+                          <span className="text-xs font-semibold text-slate-800 dark:text-slate-200">{d}</span>
+                          <span className="text-[10px] font-mono-num px-1.5 py-0.5 rounded bg-slate-100 dark:bg-slate-800 text-slate-500">
+                            {usageCount} expense{usageCount === 1 ? '' : 's'}
+                          </span>
+                        </div>
+                        {isOwner && canWrite && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setDeletingCat(null);
+                              setDeletingBuiltInName(d);
+                              setReassignTarget(selectableCategories.find((c) => c !== d) || 'Other');
+                            }}
+                            className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-semibold text-rose-600 bg-rose-50 dark:bg-rose-950/40 hover:bg-rose-100 rounded-lg"
+                          >
+                            <Trash2 className="w-3 h-3" />
+                            Delete
+                          </button>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+                {hiddenBuiltIns.length > 0 && isOwner && (
+                  <div className="pt-2 space-y-1.5">
+                    <div className="text-[11px] font-semibold text-slate-500">
+                      Deleted Standard Categories (click to restore):
+                    </div>
+                    <div className="flex flex-wrap gap-1.5">
+                      {hiddenBuiltIns.map((h) => (
+                        <button
+                          key={h}
+                          type="button"
+                          disabled={saving}
+                          onClick={() => handleRestoreBuiltInCategory(h)}
+                          className="px-2.5 py-1 text-[11px] font-medium bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 hover:bg-sky-50 hover:text-[#132B67] rounded-lg border border-dashed border-slate-300 dark:border-slate-700"
+                        >
+                          + Restore {h}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                )}
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Safe Category Delete / Reassign Modal (Works for BOTH Custom & Standard Categories!) */}
+      {(deletingCat || deletingBuiltInName) && (
+        <div className="fixed inset-0 z-60 bg-slate-900/70 backdrop-blur-xs flex items-center justify-center p-4">
+          <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-2xl w-full max-w-md p-6 shadow-2xl space-y-4 animate-modal-in">
+            <h3 className="text-base font-bold text-slate-900 dark:text-white">
+              Delete Expense Category &ldquo;{deletingCat?.name || deletingBuiltInName}&rdquo;
+            </h3>
+            {(() => {
+              const targetName = deletingCat?.name || deletingBuiltInName || '';
+              const relatedCount = expenses.filter((e) => e.category === targetName).length;
+              return relatedCount > 0 ? (
+                <div className="space-y-3 text-xs text-slate-600 dark:text-slate-300">
+                  <div className="p-3 rounded-xl bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800 text-amber-800 dark:text-amber-200">
+                    <strong>{relatedCount} registered expense(s)</strong> currently use &ldquo;{targetName}&rdquo;. You can delete this category immediately while keeping those historical expense records intact, or reassign those records to another category first.
+                  </div>
+                  <div>
+                    <label className="block font-semibold mb-1">Optional: Reassign historical expenses to:</label>
+                    <select
+                      value={reassignTarget}
+                      onChange={(e) => setReassignTarget(e.target.value)}
+                      className="w-full px-3 py-2 text-xs bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl"
+                    >
+                      {selectableCategories
+                        .filter((c) => c !== targetName)
+                        .map((c) => (
+                          <option key={c} value={c}>{c}</option>
+                        ))}
+                    </select>
+                  </div>
+                  <div className="flex flex-wrap justify-end gap-2 pt-2">
+                    <button
+                      type="button"
+                      disabled={saving}
+                      onClick={() => {
+                        setDeletingCat(null);
+                        setDeletingBuiltInName(null);
+                      }}
+                      className="px-3 py-2 text-xs font-semibold text-slate-600 rounded-lg"
+                    >
+                      Cancel
+                    </button>
+                    <button
+                      type="button"
+                      disabled={saving}
+                      onClick={() => handleConfirmDeleteCategory('reassign_delete')}
+                      className="px-3.5 py-2 text-xs font-semibold text-amber-900 bg-amber-100 hover:bg-amber-200 rounded-lg"
+                    >
+                      Reassign &amp; Delete
+                    </button>
+                    <button
+                      type="button"
+                      disabled={saving}
+                      onClick={() => handleConfirmDeleteCategory('delete_only')}
+                      className="px-3.5 py-2 text-xs font-semibold text-white bg-rose-600 hover:bg-rose-700 rounded-lg"
+                    >
+                      Delete Category Now
+                    </button>
+                  </div>
+                </div>
+              ) : (
+                <div className="space-y-4 text-xs text-slate-600 dark:text-slate-300">
+                  <p>No expenses reference this category. It will be removed from your active categories list immediately.</p>
+                  <div className="flex justify-end gap-2">
+                    <button
+                      type="button"
+                      disabled={saving}
+                      onClick={() => {
+                        setDeletingCat(null);
+                        setDeletingBuiltInName(null);
+                      }}
+                      className="px-3.5 py-2 text-xs font-semibold text-slate-600 rounded-lg"
+                    >
+                      Cancel
+                    </button>
+                    <button
+                      type="button"
+                      disabled={saving}
+                      onClick={() => handleConfirmDeleteCategory('delete_only')}
+                      className="px-4 py-2 text-xs font-semibold text-white bg-rose-600 hover:bg-rose-700 rounded-lg"
+                    >
+                      Delete Category
+                    </button>
+                  </div>
+                </div>
+              );
+            })()}
           </div>
         </div>
       )}

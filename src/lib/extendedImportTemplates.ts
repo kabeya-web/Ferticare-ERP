@@ -541,7 +541,7 @@ export function validateExtendedUpload(
       if (!dueDate) issues.push({ severity: 'error', field: 'Due Date', code: 'INVALID_DATE', message: 'Valid Due Date is required.' });
       if (!reason) issues.push({ severity: 'error', field: 'Reason', code: 'MISSING_REASON', message: 'Follow-up Reason is required.' });
 
-      const allowedStatuses: FollowUpStatus[] = ['overdue', 'due_today', 'upcoming', 'interested', 'contacted', 'completed'];
+      const allowedStatuses: FollowUpStatus[] = ['overdue', 'due_today', 'upcoming', 'interested', 'contacted', 'completed', 'no_further_action'];
       const status: FollowUpStatus = allowedStatuses.includes(statusRaw as FollowUpStatus)
         ? (statusRaw as FollowUpStatus)
         : 'upcoming';

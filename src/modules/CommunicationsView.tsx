@@ -4,25 +4,36 @@ import {
   BookTemplate,
   CheckCircle2,
   Clock,
+  Edit3,
   ExternalLink,
   FileSpreadsheet,
   KeyRound,
   MessageSquare,
   Plus,
   Send,
+  Sparkles,
   Trash2,
   Users,
   Wallet,
   X,
 } from 'lucide-react';
 import { ErpPageHero, ErpStatCard } from '../components/ErpUi';
+import { useLanguage } from '../contexts/LanguageContext';
 import { auth } from '../lib/firebase';
+import { generateRequestId, safeFetchJson } from '../lib/apiClient';
 import {
   createMessageTemplate,
   createSmsCampaignRecord,
   deleteMessageTemplate,
   logCommunication,
+  seedDefault18Templates,
+  updateMessageTemplate,
 } from '../lib/firestoreService';
+import {
+  renderMessageTemplate,
+  TEMPLATE_CATEGORY_LABELS,
+  TEMPLATE_PLACEHOLDERS,
+} from '../lib/messageTemplates';
 import {
   calculateSmsParts,
   formatDateTime,
@@ -36,6 +47,7 @@ import type {
   Debt,
   FollowUpItem,
   MessageTemplate,
+  MessageTemplateCategory,
   Sale,
   SmsCampaign,
   SmsConfig,
@@ -126,13 +138,17 @@ export function CommunicationsView({
   const [waSending, setWaSending] = useState(false);
   const [waReadyLink, setWaReadyLink] = useState<string | null>(null);
 
+  const { language, pick } = useLanguage();
   // Templates & Groups Modal
   const [showTemplatesModal, setShowTemplatesModal] = useState(false);
   const [templatesModalTab, setTemplatesModalTab] = useState<'templates' | 'groups'>('templates');
+  const [editingTplId, setEditingTplId] = useState<string | null>(null);
   const [tplName, setTplName] = useState('');
-  const [tplCategory, setTplCategory] = useState<'follow_up' | 'debt_reminder' | 'check_in' | 'broadcast'>('follow_up');
+  const [tplCategory, setTplCategory] = useState<MessageTemplateCategory>('patient_follow_up');
   const [tplBody, setTplBody] = useState('');
+  const [tplActive, setTplActive] = useState(true);
   const [savingTpl, setSavingTpl] = useState(false);
+  const [seeding18, setSeeding18] = useState(false);
 
   // Customer Groups (auto regional groups + custom tenant-scoped groups)
   const groupsStorageKey = `ferticare_sms_groups_${tenant.id}`;
@@ -369,15 +385,32 @@ export function CommunicationsView({
     messageType,
   ]);
 
-  const personalizeText = (template: string, customerName: string) =>
-    template
-      .replace(/\{customer_name\}/gi, customerName || 'Customer')
-      .replace(/\{shop_name\}/gi, tenant.name)
-      .replace(/\{shop_phone\}/gi, tenant.phone || '');
+  const personalizeText = (template: string, customerName: string) => {
+    const matchedCustomer = customers.find(
+      (c) => c.fullName.toLowerCase() === (customerName || '').toLowerCase()
+    );
+    const customerDebt = matchedCustomer
+      ? debts
+          .filter((d) => d.customerId === matchedCustomer.id && d.status !== 'settled')
+          .reduce((sum, d) => sum + Math.max(0, Number(d.balance) || 0), 0)
+      : 0;
+    const latestSale = matchedCustomer
+      ? sales.find((s) => s.customerId === matchedCustomer.id && s.status !== 'cancelled')
+      : undefined;
+    return renderMessageTemplate(template, {
+      customer_name: customerName || 'Customer',
+      shop_name: tenant.name,
+      amount: latestSale ? formatMoney(latestSale.totalAmount, tenant.currency) : formatMoney(120000, tenant.currency),
+      invoice_number: latestSale?.receiptNumber || 'INV-2026-001',
+      balance: formatMoney(customerDebt, tenant.currency),
+      product_name: latestSale?.items?.[0]?.name || 'Fertility Support Course',
+      due_date: new Date(Date.now() + 7 * 86400000).toISOString().slice(0, 10),
+    });
+  };
 
   const sampleRendered = useMemo(
     () => personalizeText(messageBody, resolvedRecipients.valid[0]?.name || 'Amina Hassan'),
-    [messageBody, resolvedRecipients.valid, tenant.name, tenant.phone]
+    [messageBody, resolvedRecipients.valid, tenant.name, tenant.phone, customers, debts, sales]
   );
 
   const smsMetrics = useMemo(() => calculateSmsParts(sampleRendered), [sampleRendered]);
@@ -527,7 +560,14 @@ export function CommunicationsView({
 
     try {
       const idToken = await user.getIdToken();
-      const resp = await fetch('/api/sms/send-campaign', {
+      const res = await safeFetchJson<{
+        status?: 'sent' | 'submitted' | 'partial' | 'failed';
+        deliveredCount?: number;
+        submittedCount?: number;
+        failedCount?: number;
+        errorSummary?: string;
+        error?: string;
+      }>('/api/sms/send-campaign', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -536,17 +576,12 @@ export function CommunicationsView({
         body: JSON.stringify({
           tenantId: tenant.id,
           recipients: recipientsPayload,
+          requestId: generateRequestId('camp'),
         }),
       });
-      const data = (await resp.json()) as {
-        status?: 'sent' | 'partial' | 'failed';
-        deliveredCount?: number;
-        failedCount?: number;
-        errorSummary?: string;
-        error?: string;
-      };
 
-      if (!resp.ok) {
+      if (!res.ok) {
+        const errMsg = res.error || res.data?.error || `HTTP ${res.status || 'network'}`;
         // Record real failed attempt so history stays honest
         await createSmsCampaignRecord(tenant.id, {
           name: campaignName.trim() || 'SMS Campaign',
@@ -563,20 +598,23 @@ export function CommunicationsView({
           failedCount: recipientsPayload.length,
           status: 'failed',
           scheduledFor: '',
-          errorSummary: data.error || `HTTP ${resp.status}`,
+          errorSummary: errMsg,
         });
         setStatusBanner({
           type: 'error',
-          text: data.error || 'NextSMS dispatch failed. Check My SMS API Settings.',
+          text: errMsg || 'NextSMS dispatch failed. Check My SMS API Settings.',
         });
         setShowConfirmModal(false);
         await onRefresh();
         return;
       }
 
-      const delivered = data.deliveredCount || 0;
+      const data = res.data || {};
+      const acceptedCount = data.deliveredCount ?? data.submittedCount ?? 0;
       const failed = data.failedCount || 0;
-      const actualCost = delivered * smsMetrics.parts * costPerPart;
+      const actualCost = acceptedCount * smsMetrics.parts * costPerPart;
+      const resolvedStatus =
+        data.status || (acceptedCount > 0 ? (failed > 0 ? 'partial' : 'submitted') : 'failed');
 
       await createSmsCampaignRecord(tenant.id, {
         name: campaignName.trim() || 'SMS Campaign',
@@ -587,24 +625,24 @@ export function CommunicationsView({
         recipientCount: resolvedRecipients.totalMatched,
         validRecipientCount: recipientsPayload.length,
         smsPartsPerMsg: smsMetrics.parts,
-        totalSmsParts: delivered * smsMetrics.parts,
+        totalSmsParts: acceptedCount * smsMetrics.parts,
         estimatedCost: actualCost,
-        deliveredCount: delivered,
+        deliveredCount: acceptedCount,
         failedCount: failed,
-        status: data.status || (delivered > 0 ? 'sent' : 'failed'),
+        status: resolvedStatus,
         scheduledFor: '',
         errorSummary: data.errorSummary || '',
       });
 
       setStatusBanner({
-        type: delivered > 0 ? 'success' : 'error',
+        type: acceptedCount > 0 ? 'success' : 'error',
         text:
-          delivered > 0
-            ? `Campaign sent via NextSMS API v2: ${delivered} delivered, ${failed} failed.`
-            : `NextSMS dispatch failed for all ${failed} recipient(s). ${data.errorSummary || ''}`,
+          acceptedCount > 0
+            ? `Campaign submitted to NextSMS: ${acceptedCount} accepted for delivery, ${failed} failed.${data.errorSummary ? ` Notes: ${data.errorSummary}` : ''}`
+            : `NextSMS rejected all ${failed} recipient(s). ${data.errorSummary || ''}`,
       });
       setShowConfirmModal(false);
-      if (delivered > 0) {
+      if (acceptedCount > 0) {
         setCampaignName('');
         setInternalLabel('');
         setMessageBody('');
@@ -636,7 +674,12 @@ export function CommunicationsView({
     setStatusBanner(null);
     try {
       const idToken = await user.getIdToken();
-      const resp = await fetch('/api/whatsapp/send', {
+      const res = await safeFetchJson<{
+        status?: 'sent' | 'logged';
+        waDirectUrl?: string;
+        notice?: string;
+        error?: string;
+      }>('/api/whatsapp/send', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -648,14 +691,9 @@ export function CommunicationsView({
           message: waMessage.trim(),
         }),
       });
-      const data = (await resp.json()) as {
-        status?: 'sent' | 'logged';
-        waDirectUrl?: string;
-        notice?: string;
-        error?: string;
-      };
+      const data = res.data || {};
 
-      const logStatus = resp.ok && data.status === 'sent' ? 'sent' : resp.ok ? 'logged' : 'failed';
+      const logStatus = res.ok && data.status === 'sent' ? 'sent' : res.ok ? 'logged' : 'failed';
       await logCommunication(tenant.id, {
         customerId: waCustomerId,
         customerName: waName.trim() || 'Customer',
@@ -664,14 +702,15 @@ export function CommunicationsView({
         category: waCategory,
         message: waMessage.trim(),
         status: logStatus,
+        deliveryError: res.ok ? '' : res.error || data.error || 'WhatsApp request failed',
       });
 
       if (data.waDirectUrl) {
         setWaReadyLink(data.waDirectUrl);
       }
 
-      if (!resp.ok) {
-        setStatusBanner({ type: 'error', text: data.error || 'WhatsApp Cloud API failed.' });
+      if (!res.ok) {
+        setStatusBanner({ type: 'error', text: res.error || data.error || 'WhatsApp Cloud API failed.' });
       } else {
         setStatusBanner({
           type: 'success',
@@ -697,18 +736,55 @@ export function CommunicationsView({
     if (!canWrite || !tplName.trim() || !tplBody.trim()) return;
     setSavingTpl(true);
     try {
-      await createMessageTemplate(tenant.id, {
-        name: tplName.trim(),
-        category: tplCategory,
-        body: tplBody.trim(),
-      });
+      if (editingTplId) {
+        await updateMessageTemplate(tenant.id, editingTplId, {
+          name: tplName.trim(),
+          category: tplCategory,
+          body: tplBody.trim(),
+          isActive: tplActive,
+        });
+        setStatusBanner({ type: 'success', text: `Updated template "${tplName.trim()}".` });
+      } else {
+        await createMessageTemplate(tenant.id, {
+          name: tplName.trim(),
+          category: tplCategory,
+          body: tplBody.trim(),
+          isActive: tplActive,
+        });
+        setStatusBanner({ type: 'success', text: `Created template "${tplName.trim()}".` });
+      }
+      setEditingTplId(null);
       setTplName('');
       setTplBody('');
+      setTplActive(true);
       await onRefresh();
     } catch (err) {
       setStatusBanner({ type: 'error', text: err instanceof Error ? err.message : 'Failed to save template.' });
     } finally {
       setSavingTpl(false);
+    }
+  };
+
+  const handleSeed18Templates = async () => {
+    if (!canWrite) return;
+    setSeeding18(true);
+    try {
+      const added = await seedDefault18Templates(tenant.id, language);
+      setStatusBanner({
+        type: 'success',
+        text:
+          added > 0
+            ? `Loaded ${added} official bilingual FertiCare message template(s).`
+            : 'All 18 official FertiCare message templates are already installed.',
+      });
+      await onRefresh();
+    } catch (err) {
+      setStatusBanner({
+        type: 'error',
+        text: err instanceof Error ? err.message : 'Failed to seed official templates.',
+      });
+    } finally {
+      setSeeding18(false);
     }
   };
 
@@ -904,12 +980,14 @@ export function CommunicationsView({
                   }}
                   className="w-full px-3 py-2 text-sm bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl"
                 >
-                  <option value="">Choose a template ({templates.length})...</option>
-                  {templates.map((t) => (
-                    <option key={t.id} value={t.id}>
-                      {t.name} ({t.category.replace('_', ' ')})
-                    </option>
-                  ))}
+                  <option value="">Choose an active template ({templates.filter((t) => t.isActive !== false).length})...</option>
+                  {templates
+                    .filter((t) => t.isActive !== false)
+                    .map((t) => (
+                      <option key={t.id} value={t.id}>
+                        {t.name} ({TEMPLATE_CATEGORY_LABELS[t.category]?.[language] || t.category.replace(/_/g, ' ')})
+                      </option>
+                    ))}
                 </select>
               </div>
             </div>
@@ -1048,7 +1126,7 @@ export function CommunicationsView({
                   SMS Message *
                 </label>
                 <div className="flex flex-wrap items-center gap-1.5">
-                  {['{customer_name}', '{shop_name}', '{shop_phone}'].map((ph) => (
+                  {[...TEMPLATE_PLACEHOLDERS, '{shop_phone}'].map((ph) => (
                     <button
                       key={ph}
                       type="button"
@@ -1496,91 +1574,204 @@ export function CommunicationsView({
             {templatesModalTab === 'templates' ? (
               <div className="p-6 space-y-5">
                 {canWrite && (
+                  <div className="flex flex-wrap items-center justify-between gap-2 p-3.5 rounded-xl bg-sky-50 dark:bg-sky-950/40 border border-sky-200 dark:border-sky-800">
+                    <div className="text-xs text-sky-950 dark:text-sky-100">
+                      <strong>{pick('Violezo 18 Rasmi vya FertiCare', '18 Official FertiCare Bilingual Templates')}</strong>
+                      <div className="text-[11px] text-sky-700 dark:text-sky-300">
+                        Dosage Day 10/20/30, 72h Non-Purchaser, Payments, Debts, Proforma, Invoices, Receipts, Orders, Subscriptions &amp; Promos.
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      disabled={seeding18}
+                      onClick={handleSeed18Templates}
+                      className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-bold text-white bg-[#132B67] hover:bg-[#0F2557] disabled:opacity-50 rounded-xl shrink-0"
+                    >
+                      <Sparkles className="w-3.5 h-3.5" />
+                      {seeding18 ? 'Installing...' : 'Load 18 Official Templates'}
+                    </button>
+                  </div>
+                )}
+
+                {canWrite && (
                   <form onSubmit={handleCreateTemplate} className="space-y-3 p-4 rounded-xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-xs font-bold text-slate-900 dark:text-white">
+                        {editingTplId ? 'Edit Message Template' : 'Create Message Template'}
+                      </span>
+                      {editingTplId && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setEditingTplId(null);
+                            setTplName('');
+                            setTplBody('');
+                            setTplActive(true);
+                          }}
+                          className="text-[11px] text-slate-500 underline"
+                        >
+                          Cancel Edit
+                        </button>
+                      )}
+                    </div>
                     <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                       <input
                         type="text"
                         required
                         value={tplName}
                         onChange={(e) => setTplName(e.target.value)}
-                        placeholder="Template name (e.g. Refill Reminder)"
+                        placeholder="Template name (e.g. Dosage Day 10 Reminder)"
                         className="px-3 py-2 text-xs bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-xl"
                       />
                       <select
                         value={tplCategory}
-                        onChange={(e) => setTplCategory(e.target.value as typeof tplCategory)}
+                        onChange={(e) => setTplCategory(e.target.value as MessageTemplateCategory)}
                         className="px-3 py-2 text-xs bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-xl"
                       >
-                        <option value="follow_up">Follow-up</option>
-                        <option value="debt_reminder">Debt Reminder</option>
-                        <option value="check_in">Refill Check-in</option>
-                        <option value="broadcast">Broadcast</option>
+                        {(Object.keys(TEMPLATE_CATEGORY_LABELS) as MessageTemplateCategory[]).map((cat) => (
+                          <option key={cat} value={cat}>
+                            {TEMPLATE_CATEGORY_LABELS[cat][language]}
+                          </option>
+                        ))}
                       </select>
+                    </div>
+                    <div className="flex flex-wrap gap-1">
+                      {TEMPLATE_PLACEHOLDERS.map((ph) => (
+                        <button
+                          key={ph}
+                          type="button"
+                          onClick={() => setTplBody((prev) => `${prev}${prev && !prev.endsWith(' ') ? ' ' : ''}${ph}`)}
+                          className="px-2 py-0.5 text-[10px] font-mono-num font-semibold bg-white dark:bg-slate-900 text-[#132B67] dark:text-sky-300 border border-slate-200 dark:border-slate-700 rounded"
+                        >
+                          + {ph}
+                        </button>
+                      ))}
                     </div>
                     <textarea
                       rows={3}
                       required
                       value={tplBody}
                       onChange={(e) => setTplBody(e.target.value)}
-                      placeholder="Use {customer_name}, {shop_name}, {shop_phone}..."
+                      placeholder="Use {customer_name}, {shop_name}, {amount}, {invoice_number}, {balance}, {product_name}, {due_date}..."
                       className="w-full px-3 py-2 text-xs bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-xl"
                     />
-                    <button
-                      type="submit"
-                      disabled={savingTpl}
-                      className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-white bg-[#132B67] hover:bg-[#0F2557] rounded-xl"
-                    >
-                      <Plus className="w-3.5 h-3.5" />
-                      {savingTpl ? 'Saving...' : 'Add Template'}
-                    </button>
+                    {tplBody.trim() && (
+                      <div className="p-2.5 rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-[11px] text-slate-600 dark:text-slate-300">
+                        <span className="font-bold text-slate-800 dark:text-slate-200">Live Preview: </span>
+                        {personalizeText(tplBody, 'Amina Hassan')}
+                      </div>
+                    )}
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <label className="inline-flex items-center gap-2 text-xs text-slate-600 dark:text-slate-300 cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={tplActive}
+                          onChange={(e) => setTplActive(e.target.checked)}
+                          className="rounded text-[#132B67]"
+                        />
+                        Active (available in composers)
+                      </label>
+                      <button
+                        type="submit"
+                        disabled={savingTpl}
+                        className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-white bg-[#132B67] hover:bg-[#0F2557] rounded-xl"
+                      >
+                        <Plus className="w-3.5 h-3.5" />
+                        {savingTpl ? 'Saving...' : editingTplId ? 'Save Changes' : 'Add Template'}
+                      </button>
+                    </div>
                   </form>
                 )}
 
                 <div className="space-y-2.5">
                   {templates.length === 0 ? (
-                    <p className="text-xs text-slate-500 text-center py-6">No saved templates yet.</p>
+                    <p className="text-xs text-slate-500 text-center py-6">
+                      No saved templates yet. Click &ldquo;Load 18 Official Templates&rdquo; above to install all standard bilingual templates.
+                    </p>
                   ) : (
-                    templates.map((t) => (
-                      <div
-                        key={t.id}
-                        className="p-3.5 rounded-xl border border-slate-200 dark:border-slate-800 flex items-start justify-between gap-3"
-                      >
-                        <div className="min-w-0">
-                          <div className="text-xs font-bold text-slate-900 dark:text-white">
-                            {t.name}{' '}
-                            <span className="font-normal text-slate-500">({t.category.replace('_', ' ')})</span>
+                    templates.map((t) => {
+                      const active = t.isActive !== false;
+                      return (
+                        <div
+                          key={t.id}
+                          className={`p-3.5 rounded-xl border flex items-start justify-between gap-3 ${
+                            active
+                              ? 'border-slate-200 dark:border-slate-800'
+                              : 'border-slate-200/70 dark:border-slate-800/60 opacity-65 bg-slate-50/50 dark:bg-slate-800/30'
+                          }`}
+                        >
+                          <div className="min-w-0">
+                            <div className="flex flex-wrap items-center gap-1.5 text-xs font-bold text-slate-900 dark:text-white">
+                              <span>{t.name}</span>
+                              <span className="font-normal text-[11px] px-1.5 py-0.5 rounded bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300">
+                                {TEMPLATE_CATEGORY_LABELS[t.category]?.[language] || t.category.replace(/_/g, ' ')}
+                              </span>
+                              <span
+                                className={`text-[10px] px-1.5 py-0.5 rounded font-bold ${
+                                  active ? 'bg-emerald-50 text-emerald-700' : 'bg-slate-200 text-slate-600'
+                                }`}
+                              >
+                                {active ? 'Active' : 'Inactive'}
+                              </span>
+                            </div>
+                            <p className="text-xs text-slate-600 dark:text-slate-300 mt-1 whitespace-pre-wrap">
+                              {t.body}
+                            </p>
                           </div>
-                          <p className="text-xs text-slate-600 dark:text-slate-300 mt-1 whitespace-pre-wrap">
-                            {t.body}
-                          </p>
-                        </div>
-                        <div className="flex items-center gap-1.5 shrink-0">
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setMessageBody(t.body);
-                              setWaMessage(t.body);
-                              setShowTemplatesModal(false);
-                            }}
-                            className="px-2.5 py-1 text-[11px] font-semibold text-[#132B67] dark:text-sky-300 bg-sky-50 dark:bg-sky-950/60 rounded-lg"
-                          >
-                            Use
-                          </button>
-                          {canWrite && (
+                          <div className="flex items-center gap-1 shrink-0">
                             <button
                               type="button"
-                              onClick={async () => {
-                                await deleteMessageTemplate(tenant.id, t.id);
-                                await onRefresh();
+                              onClick={() => {
+                                setMessageBody(t.body);
+                                setWaMessage(t.body);
+                                setShowTemplatesModal(false);
                               }}
-                              className="p-1.5 text-rose-600 hover:bg-rose-50 dark:hover:bg-rose-950/50 rounded-lg"
+                              className="px-2.5 py-1 text-[11px] font-semibold text-[#132B67] dark:text-sky-300 bg-sky-50 dark:bg-sky-950/60 rounded-lg"
                             >
-                              <Trash2 className="w-3.5 h-3.5" />
+                              Use
                             </button>
-                          )}
+                            {canWrite && (
+                              <>
+                                <button
+                                  type="button"
+                                  title="Edit template"
+                                  onClick={() => {
+                                    setEditingTplId(t.id);
+                                    setTplName(t.name);
+                                    setTplCategory(t.category);
+                                    setTplBody(t.body);
+                                    setTplActive(active);
+                                  }}
+                                  className="p-1.5 text-slate-600 hover:bg-slate-100 dark:hover:bg-slate-800 rounded-lg"
+                                >
+                                  <Edit3 className="w-3.5 h-3.5" />
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={async () => {
+                                    await updateMessageTemplate(tenant.id, t.id, { isActive: !active });
+                                    await onRefresh();
+                                  }}
+                                  className="px-2 py-1 text-[10px] font-semibold text-slate-600 dark:text-slate-300 border border-slate-200 dark:border-slate-700 rounded-lg"
+                                >
+                                  {active ? 'Deactivate' : 'Activate'}
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={async () => {
+                                    await deleteMessageTemplate(tenant.id, t.id);
+                                    await onRefresh();
+                                  }}
+                                  className="p-1.5 text-rose-600 hover:bg-rose-50 dark:hover:bg-rose-950/50 rounded-lg"
+                                >
+                                  <Trash2 className="w-3.5 h-3.5" />
+                                </button>
+                              </>
+                            )}
+                          </div>
                         </div>
-                      </div>
-                    ))
+                      );
+                    })
                   )}
                 </div>
               </div>

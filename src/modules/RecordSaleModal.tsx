@@ -13,6 +13,7 @@ import {
 } from 'lucide-react';
 import { createCustomer, recordSale } from '../lib/firestoreService';
 import { formatMoney, todayIsoDate } from '../lib/format';
+import { calculateVat, NON_TRA_RECEIPT_DISCLAIMER_EN } from '../lib/vatEngine';
 import {
   SALE_STATUS_LABELS,
   type Customer,
@@ -23,6 +24,7 @@ import {
   type Sale,
   type SaleStatus,
   type Tenant,
+  type VatMode,
 } from '../types/erp';
 
 interface RecordSaleModalProps {
@@ -102,12 +104,13 @@ export const RecordSaleModal: React.FC<RecordSaleModalProps> = ({
   const [rows, setRows] = useState<DraftProductRow[]>(() => [createEmptyRow(1)]);
   const [openProductRowId, setOpenProductRowId] = useState<string | null>(null);
 
-  // Payment section state
+  // Payment & VAT section state
   const [paymentMode, setPaymentMode] = useState<PaymentMode>('full');
   const [paymentMethod, setPaymentMethod] = useState<PaymentMethod>('cash');
   const [partialAmountPaid, setPartialAmountPaid] = useState('0');
   const [discountInput, setDiscountInput] = useState('0');
   const [directCostInput, setDirectCostInput] = useState('0');
+  const [vatMode, setVatMode] = useState<VatMode>('none');
   const [note, setNote] = useState('');
 
   const [saving, setSaving] = useState(false);
@@ -182,15 +185,20 @@ export const RecordSaleModal: React.FC<RecordSaleModalProps> = ({
   const discountNum = Math.min(subtotal, Math.max(0, Number(discountInput) || 0));
   const directCostNum = Math.max(0, Number(directCostInput) || 0);
   const salesAfterDiscount = Math.max(0, subtotal - discountNum);
+  const vatCalc = useMemo(
+    () => calculateVat(salesAfterDiscount, vatMode, 18),
+    [salesAfterDiscount, vatMode]
+  );
+  const grandTotal = vatCalc.grandTotal;
 
   const resolvedAmountPaid = useMemo(() => {
-    if (paymentMode === 'full') return salesAfterDiscount;
+    if (paymentMode === 'full') return grandTotal;
     if (paymentMode === 'credit') return 0;
-    return Math.min(salesAfterDiscount, Math.max(0, Number(partialAmountPaid) || 0));
-  }, [paymentMode, salesAfterDiscount, partialAmountPaid]);
+    return Math.min(grandTotal, Math.max(0, Number(partialAmountPaid) || 0));
+  }, [paymentMode, grandTotal, partialAmountPaid]);
 
-  const balanceDue = Math.max(0, salesAfterDiscount - resolvedAmountPaid);
-  const netProfit = isOwner ? salesAfterDiscount - totalBuyingCost - directCostNum : 0;
+  const balanceDue = Math.max(0, grandTotal - resolvedAmountPaid);
+  const netProfit = isOwner ? grandTotal - totalBuyingCost - directCostNum : 0;
 
   const handleSelectCustomer = (c: Customer) => {
     setSelectedCustomer(c);
@@ -285,8 +293,8 @@ export const RecordSaleModal: React.FC<RecordSaleModalProps> = ({
       if (paymentMethod === 'credit') setPaymentMethod('cash');
     } else {
       if (paymentMethod === 'credit') setPaymentMethod('cash');
-      if (Number(partialAmountPaid) <= 0 && salesAfterDiscount > 0) {
-        setPartialAmountPaid(String(Math.round(salesAfterDiscount / 2)));
+      if (Number(partialAmountPaid) <= 0 && grandTotal > 0) {
+        setPartialAmountPaid(String(Math.round(grandTotal / 2)));
       }
     }
   };
@@ -332,6 +340,8 @@ export const RecordSaleModal: React.FC<RecordSaleModalProps> = ({
         useTransactionItemCosts: isOwner,
         tenantMeta: { id: tenant.id, name: tenant.name, currency: tenant.currency },
         discount: discountNum,
+        vatMode,
+        vatRate: vatMode === 'none' ? 0 : 18,
         directCost: directCostNum,
         amountPaid: resolvedAmountPaid,
         paymentMethod: resolvedMethod,
@@ -858,7 +868,7 @@ export const RecordSaleModal: React.FC<RecordSaleModalProps> = ({
                 <input
                   type="number"
                   min={0}
-                  max={salesAfterDiscount}
+                  max={grandTotal}
                   disabled={paymentMode !== 'partial'}
                   value={
                     paymentMode === 'partial'
@@ -898,6 +908,42 @@ export const RecordSaleModal: React.FC<RecordSaleModalProps> = ({
               </div>
             </div>
 
+            {/* Optional 18% VAT Selector */}
+            <div className="flex flex-wrap items-center justify-between gap-3 p-3 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700">
+              <div>
+                <div className="text-xs font-bold text-slate-800 dark:text-white">Optional 18% VAT</div>
+                <div className="text-[11px] text-slate-500">
+                  {vatMode === 'none'
+                    ? 'No VAT applied (ordinary sale total)'
+                    : vatMode === 'exclusive'
+                      ? `18% VAT added on top: +${formatMoney(vatCalc.vatAmount, cur)}`
+                      : `18% VAT included in price (VAT portion: ${formatMoney(vatCalc.vatAmount, cur)})`}
+                </div>
+              </div>
+              <div className="inline-flex rounded-lg bg-slate-100 dark:bg-slate-800 p-1 text-[11px] font-semibold">
+                {(
+                  [
+                    ['none', 'No VAT'],
+                    ['exclusive', 'VAT +18% (Excl.)'],
+                    ['inclusive', 'VAT 18% (Incl.)'],
+                  ] as const
+                ).map(([vKey, vLabel]) => (
+                  <button
+                    key={vKey}
+                    type="button"
+                    onClick={() => setVatMode(vKey)}
+                    className={`px-2.5 py-1 rounded-md transition-colors ${
+                      vatMode === vKey
+                        ? 'bg-[#132B67] text-white'
+                        : 'text-slate-600 dark:text-slate-300 hover:bg-white/60 dark:hover:bg-slate-700'
+                    }`}
+                  >
+                    {vLabel}
+                  </button>
+                ))}
+              </div>
+            </div>
+
             {/* Live Financial Summary */}
             <div
               className={`grid grid-cols-2 ${
@@ -917,11 +963,16 @@ export const RecordSaleModal: React.FC<RecordSaleModalProps> = ({
 
               <div className="p-3 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700">
                 <div className="text-[10px] font-bold uppercase text-slate-500">
-                  Sales after discount
+                  {vatCalc.vatEnabled ? 'Final Total (incl. VAT)' : 'Sales after discount'}
                 </div>
                 <div className="text-sm font-extrabold font-mono-num text-[#132B67] dark:text-sky-400 mt-0.5">
-                  {formatMoney(salesAfterDiscount, cur)}
+                  {formatMoney(grandTotal, cur)}
                 </div>
+                {vatCalc.vatEnabled && (
+                  <div className="text-[10px] font-mono-num text-slate-500">
+                    VAT 18%: {formatMoney(vatCalc.vatAmount, cur)}
+                  </div>
+                )}
               </div>
 
               <div className="p-3 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700">
@@ -979,11 +1030,14 @@ export const RecordSaleModal: React.FC<RecordSaleModalProps> = ({
 
           {/* FOOTER CTA & PRIVACY NOTICE */}
           <div className="pt-3 border-t border-slate-200 dark:border-slate-800 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
-            <div className="inline-flex items-center gap-1.5 text-[11px] text-slate-500 dark:text-slate-400">
-              <Lock className="w-3.5 h-3.5 text-[#132B67] dark:text-sky-400 shrink-0" />
-              <span>
-                Buying prices and profit stay internal — customer receipts show selling prices only.
-              </span>
+            <div className="space-y-1 text-[11px] text-slate-500 dark:text-slate-400">
+              <div className="inline-flex items-center gap-1.5">
+                <Lock className="w-3.5 h-3.5 text-[#132B67] dark:text-sky-400 shrink-0" />
+                <span>
+                  Buying prices and profit stay internal — customer receipts show selling prices only.
+                </span>
+              </div>
+              <div className="text-[10px] text-slate-400">{NON_TRA_RECEIPT_DISCLAIMER_EN}</div>
             </div>
             <div className="flex items-center justify-end gap-2 shrink-0">
               <button

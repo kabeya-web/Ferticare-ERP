@@ -12,6 +12,14 @@ import {
 } from 'firebase/auth';
 import { doc, getDoc, serverTimestamp, setDoc } from 'firebase/firestore';
 import { auth, db, googleProvider } from '../lib/firebase';
+import {
+  claimStaffInvite,
+  endSupportAccessSession,
+  listAuthorizedShopsForUser,
+  startSupportAccessSession,
+  switchUserActiveTenant,
+  type AuthorizedShopSummary,
+} from '../lib/firestoreService';
 import { clampStr, isTimestampExpired } from '../lib/format';
 import {
   FIELD_LIMITS,
@@ -22,51 +30,31 @@ import {
   type UserRole,
 } from '../types/erp';
 
+export interface ActiveSupportSession {
+  sessionId: string;
+  tenant: Tenant;
+  reason: string;
+  restrictedInvestigation: boolean;
+  startedAtIso: string;
+}
+
+import { EMPTY_STAFF_PERMISSIONS, FULL_OWNER_PERMISSIONS } from '../lib/industryModules';
+
 const BOOTSTRAPPED_ADMIN_EMAIL = 'mzakiruramadhan95@gmail.com';
+const OWNER_FULL_PERMISSIONS: StaffPermissions = FULL_OWNER_PERMISSIONS;
+const EMPTY_PERMISSIONS: StaffPermissions = EMPTY_STAFF_PERMISSIONS;
 
-const OWNER_FULL_PERMISSIONS: StaffPermissions = {
-  canViewDashboard: true,
-  canManageSales: true,
-  canManageOrders: true,
-  canManageMarketplace: true,
-  canManageInventory: true,
-  canManageExpenses: true,
-  canManageCustomers: true,
-  canManageSms: true,
-  canManageFollowUps: true,
-  canManageDebts: true,
-  canManageSavings: true,
-  canManageSuppliers: true,
-  canViewReports: true,
-  canManageTeam: true,
-  canViewAuditTrail: true,
-  canManageSettings: true,
-};
-
-const EMPTY_PERMISSIONS: StaffPermissions = {
-  canViewDashboard: false,
-  canManageSales: false,
-  canManageOrders: false,
-  canManageMarketplace: false,
-  canManageInventory: false,
-  canManageExpenses: false,
-  canManageCustomers: false,
-  canManageSms: false,
-  canManageFollowUps: false,
-  canManageDebts: false,
-  canManageSavings: false,
-  canManageSuppliers: false,
-  canViewReports: false,
-  canManageTeam: false,
-  canViewAuditTrail: false,
-  canManageSettings: false,
-};
+const PENDING_INVITE_STORAGE_KEY = 'ferticare_pending_invite_code';
 
 interface AuthContextValue {
   firebaseUser: User | null;
   profile: UserProfile | null;
   tenant: Tenant | null;
   employeeRecord: Employee | null;
+  authorizedShops: AuthorizedShopSummary[];
+  pendingInviteCode: string;
+  setPendingInviteCode: (code: string) => void;
+  switchShop: (targetTenantId: string) => Promise<void>;
   isSuperAdmin: boolean;
   isTenantOwner: boolean;
   canViewAdminFinancials: boolean;
@@ -74,6 +62,9 @@ interface AuthContextValue {
   permissions: StaffPermissions;
   authReady: boolean;
   loadingContext: boolean;
+  supportSession: ActiveSupportSession | null;
+  enterSupportAccess: (targetTenant: Tenant, reason: string, restrictedInvestigation: boolean) => Promise<void>;
+  exitSupportAccess: () => Promise<void>;
   refreshAccount: () => Promise<void>;
   signInGoogle: () => Promise<void>;
   signInEmail: (email: string, password: string) => Promise<void>;
@@ -96,15 +87,39 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   const [profile, setProfile] = useState<UserProfile | null>(null);
   const [tenant, setTenant] = useState<Tenant | null>(null);
   const [employeeRecord, setEmployeeRecord] = useState<Employee | null>(null);
+  const [authorizedShops, setAuthorizedShops] = useState<AuthorizedShopSummary[]>([]);
+  const [pendingInviteCode, setPendingInviteCodeState] = useState<string>(() => {
+    try {
+      return sessionStorage.getItem(PENDING_INVITE_STORAGE_KEY) || '';
+    } catch {
+      return '';
+    }
+  });
   const [isSuperAdmin, setIsSuperAdmin] = useState(false);
   const [authReady, setAuthReady] = useState(false);
   const [loadingContext, setLoadingContext] = useState(true);
+  const [supportSession, setSupportSession] = useState<ActiveSupportSession | null>(null);
+
+  const setPendingInviteCode = useCallback((code: string) => {
+    const clean = code.trim();
+    setPendingInviteCodeState(clean);
+    try {
+      if (clean) {
+        sessionStorage.setItem(PENDING_INVITE_STORAGE_KEY, clean);
+      } else {
+        sessionStorage.removeItem(PENDING_INVITE_STORAGE_KEY);
+      }
+    } catch {
+      // Ignore storage errors
+    }
+  }, []);
 
   const loadAccountState = useCallback(async (user: User | null) => {
     if (!user) {
       setProfile(null);
       setTenant(null);
       setEmployeeRecord(null);
+      setAuthorizedShops([]);
       setIsSuperAdmin(false);
       setLoadingContext(false);
       return;
@@ -154,44 +169,99 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         }
       }
 
+      // Auto-accept a pending invitation code if user just finished signing in / verifying email
+      let storedInvite = '';
+      try {
+        storedInvite = (sessionStorage.getItem(PENDING_INVITE_STORAGE_KEY) || '').trim();
+      } catch {
+        storedInvite = '';
+      }
+      if (storedInvite && user.emailVerified) {
+        try {
+          await claimStaffInvite(storedInvite);
+          setPendingInviteCode('');
+          const updatedSnap = await getDoc(userRef);
+          if (updatedSnap.exists()) {
+            loadedProfile = { id: updatedSnap.id, ...updatedSnap.data() } as UserProfile;
+          }
+        } catch (inviteErr) {
+          // Keep storedInvite cleared only if definitively dead; leave error visible when user opens invite UI
+          console.warn('Auto-claim pending invite did not complete:', inviteErr);
+        }
+      }
+
       setProfile(loadedProfile);
 
-      if (loadedProfile?.tenantId) {
-        const tenantSnap = await getDoc(doc(db, 'tenants', loadedProfile.tenantId));
-        if (tenantSnap.exists()) {
-          const loadedTenant = { id: tenantSnap.id, ...tenantSnap.data() } as Tenant;
-          setTenant(loadedTenant);
+      // Load all shops where this user is owner or active staff (enables multi-shop switching)
+      const shops = user.emailVerified ? await listAuthorizedShopsForUser(user.uid, loadedProfile) : [];
+      setAuthorizedShops(shops);
 
-          if (loadedTenant.ownerId !== user.uid) {
-            try {
-              const empSnap = await getDoc(
-                doc(db, 'tenants', loadedTenant.id, 'employees', user.uid)
-              );
-              if (empSnap.exists()) {
-                setEmployeeRecord({ id: empSnap.id, ...empSnap.data() } as Employee);
-              } else {
-                setEmployeeRecord(null);
+      let activeTenantId = loadedProfile?.tenantId || '';
+      let resolvedTenant: Tenant | null = null;
+      let resolvedEmployee: Employee | null = null;
+
+      if (activeTenantId) {
+        try {
+          const tenantSnap = await getDoc(doc(db, 'tenants', activeTenantId));
+          if (tenantSnap.exists()) {
+            const loadedTenant = { id: tenantSnap.id, ...tenantSnap.data() } as Tenant;
+            if (loadedTenant.ownerId === user.uid || adminFlag) {
+              resolvedTenant = loadedTenant;
+              resolvedEmployee = null;
+            } else {
+              // Strictly verify staff is STILL active (revoked/suspended staff MUST be denied!)
+              try {
+                const empSnap = await getDoc(
+                  doc(db, 'tenants', loadedTenant.id, 'employees', user.uid)
+                );
+                if (empSnap.exists()) {
+                  const empData = { id: empSnap.id, ...empSnap.data() } as Employee;
+                  if (empData.isActive) {
+                    resolvedTenant = loadedTenant;
+                    resolvedEmployee = empData;
+                  }
+                }
+              } catch {
+                // Access revoked or denied
               }
-            } catch {
-              setEmployeeRecord(null);
             }
-          } else {
-            setEmployeeRecord(null);
           }
-        } else {
-          setTenant(null);
-          setEmployeeRecord(null);
+        } catch {
+          // Cross-tenant or revoked access denied by rules
         }
-      } else {
-        setTenant(null);
-        setEmployeeRecord(null);
       }
+
+      // If previously active shop was revoked/deleted, fall back cleanly to another authorized shop if any
+      if (!resolvedTenant && shops.length > 0 && loadedProfile?.role !== 'customer') {
+        const fallback = shops[0];
+        try {
+          const tSnap = await getDoc(doc(db, 'tenants', fallback.tenantId));
+          if (tSnap.exists()) {
+            const fbTenant = { id: tSnap.id, ...tSnap.data() } as Tenant;
+            if (fbTenant.ownerId === user.uid) {
+              resolvedTenant = fbTenant;
+              resolvedEmployee = null;
+            } else {
+              const empSnap = await getDoc(doc(db, 'tenants', fbTenant.id, 'employees', user.uid));
+              if (empSnap.exists() && (empSnap.data() as Employee).isActive) {
+                resolvedTenant = fbTenant;
+                resolvedEmployee = { id: empSnap.id, ...empSnap.data() } as Employee;
+              }
+            }
+          }
+        } catch {
+          // Ignore
+        }
+      }
+
+      setTenant(resolvedTenant);
+      setEmployeeRecord(resolvedEmployee);
     } catch (err) {
       console.error('Error loading account state:', err);
     } finally {
       setLoadingContext(false);
     }
-  }, []);
+  }, [setPendingInviteCode]);
 
   useEffect(() => {
     const unsub = onAuthStateChanged(auth, async (user) => {
@@ -209,6 +279,23 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       await loadAccountState(auth.currentUser);
     }
   }, [loadAccountState]);
+
+  const switchShop = useCallback(
+    async (targetTenantId: string) => {
+      if (!auth.currentUser) throw new Error('Not signed in');
+      const target = authorizedShops.find((s) => s.tenantId === targetTenantId);
+      if (!target) {
+        throw new Error('You do not have active access to that shop.');
+      }
+      await switchUserActiveTenant(
+        target.tenantId,
+        target.accessRole,
+        authorizedShops.map((s) => s.tenantId)
+      );
+      await loadAccountState(auth.currentUser);
+    },
+    [authorizedShops, loadAccountState]
+  );
 
   const signInGoogle = async () => {
     await signInWithPopup(auth, googleProvider);
@@ -252,11 +339,57 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     }
   };
 
+  const enterSupportAccess = async (
+    targetTenant: Tenant,
+    reason: string,
+    restrictedInvestigation: boolean
+  ) => {
+    if (!isSuperAdmin || !firebaseUser) {
+      throw new Error('Only Platform Super Admins can start Support Access sessions.');
+    }
+    const cleanReason = reason.trim();
+    if (cleanReason.length < 5) {
+      throw new Error('Please enter a clear support reason (at least 5 characters).');
+    }
+    const sessionId = await startSupportAccessSession({
+      tenant: targetTenant,
+      reason: cleanReason,
+      restrictedInvestigation,
+    });
+    setSupportSession({
+      sessionId,
+      tenant: targetTenant,
+      reason: cleanReason,
+      restrictedInvestigation,
+      startedAtIso: new Date().toISOString(),
+    });
+  };
+
+  const exitSupportAccess = async () => {
+    if (!supportSession) return;
+    const current = supportSession;
+    setSupportSession(null);
+    try {
+      await endSupportAccessSession(
+        current.sessionId,
+        `Support session on ${current.tenant.name} closed cleanly by Super Admin.`
+      );
+    } catch {
+      // Session state already cleared locally
+    }
+  };
+
   const signOut = async () => {
+    if (supportSession) {
+      await exitSupportAccess();
+    }
     await firebaseSignOut(auth);
   };
 
-  const isTenantOwner = Boolean(tenant && firebaseUser && tenant.ownerId === firebaseUser.uid);
+  const effectiveTenant = supportSession ? supportSession.tenant : tenant;
+  const isTenantOwner = Boolean(
+    effectiveTenant && firebaseUser && (effectiveTenant.ownerId === firebaseUser.uid || Boolean(supportSession))
+  );
   // Strict separation: ONLY Shop Owner & Super Admin can view buying prices, stock valuation at cost, and profit
   const canViewAdminFinancials = isSuperAdmin || isTenantOwner;
 
@@ -287,6 +420,16 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
           canManageTeam: employeeRecord.canManageTeam ?? false,
           canViewAuditTrail: employeeRecord.canViewAuditTrail ?? false,
           canManageSettings: employeeRecord.canManageSettings ?? false,
+          canManagePatients: employeeRecord.canManagePatients ?? false,
+          canManageTriage: employeeRecord.canManageTriage ?? false,
+          canManageConsultations: employeeRecord.canManageConsultations ?? false,
+          canManageLab: employeeRecord.canManageLab ?? false,
+          canManageDental: employeeRecord.canManageDental ?? false,
+          canManageRadiology: employeeRecord.canManageRadiology ?? false,
+          canManagePrescriptions: employeeRecord.canManagePrescriptions ?? false,
+          canManageInpatient: employeeRecord.canManageInpatient ?? false,
+          canManageInsurance: employeeRecord.canManageInsurance ?? false,
+          canManageMedicalCatalogue: employeeRecord.canManageMedicalCatalogue ?? false,
         }
       : EMPTY_PERMISSIONS;
 
@@ -295,8 +438,12 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       value={{
         firebaseUser,
         profile,
-        tenant,
+        tenant: effectiveTenant,
         employeeRecord,
+        authorizedShops,
+        pendingInviteCode,
+        setPendingInviteCode,
+        switchShop,
         isSuperAdmin,
         isTenantOwner,
         canViewAdminFinancials,
@@ -304,6 +451,9 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         permissions,
         authReady,
         loadingContext,
+        supportSession,
+        enterSupportAccess,
+        exitSupportAccess,
         refreshAccount,
         signInGoogle,
         signInEmail,

@@ -38,11 +38,18 @@ import {
 import {
   ORDER_STATUS_LABELS,
   PRODUCT_CATEGORIES,
+  type AppointmentQueueItem,
   type CustomerOrder,
+  type LabOrder,
   type LineItem,
+  type PatientRecord,
+  type PrescriptionRecord,
   type PublicProduct,
+  type RadiologyOrder,
   type Tenant,
 } from '../types/erp';
+import { loadPatientOwnRecordsForTenant } from '../lib/healthcareService';
+import { isHealthcareBusinessType } from '../lib/industryModules';
 
 interface CustomerPortalViewProps {
   onBackToOnboarding?: () => void;
@@ -55,9 +62,16 @@ export const CustomerPortalView: React.FC<CustomerPortalViewProps> = ({ onBackTo
   const [myOrders, setMyOrders] = useState<CustomerOrder[]>([]);
   const [loading, setLoading] = useState(true);
 
-  const [viewTab, setViewTab] = useState<'marketplace' | 'my_orders' | 'payment_history'>('marketplace');
+  const [viewTab, setViewTab] = useState<'marketplace' | 'my_orders' | 'payment_history' | 'medical_records'>('marketplace');
   const [selectedShop, setSelectedShop] = useState<Tenant | null>(null);
   const [receiptOrder, setReceiptOrder] = useState<CustomerOrder | null>(null);
+  const [myMedical, setMyMedical] = useState<{
+    patients: Array<PatientRecord & { facilityName: string }>;
+    appointments: Array<AppointmentQueueItem & { facilityName: string }>;
+    prescriptions: Array<PrescriptionRecord & { facilityName: string }>;
+    labOrders: Array<LabOrder & { facilityName: string }>;
+    radiologyOrders: Array<RadiologyOrder & { facilityName: string }>;
+  }>({ patients: [], appointments: [], prescriptions: [], labOrders: [], radiologyOrders: [] });
   const [search, setSearch] = useState('');
   const [categoryFilter, setCategoryFilter] = useState<string>('All products');
 
@@ -86,6 +100,30 @@ export const CustomerPortalView: React.FC<CustomerPortalViewProps> = ({ onBackTo
       if (firebaseUser) {
         const orders = await listCustomerOrders(firebaseUser.uid, 80).catch(() => []);
         setMyOrders(orders);
+        // Load strictly UID-isolated own patient records across healthcare facilities
+        const healthcareFacilities = publicShops.filter((s) => isHealthcareBusinessType(s.businessType));
+        const medResults = await Promise.all(
+          healthcareFacilities.map(async (fac) => {
+            const r = await loadPatientOwnRecordsForTenant(fac.id, firebaseUser.uid).catch(() => null);
+            return r ? { facilityName: fac.name, ...r } : null;
+          })
+        );
+        const aggregated = {
+          patients: [] as Array<PatientRecord & { facilityName: string }>,
+          appointments: [] as Array<AppointmentQueueItem & { facilityName: string }>,
+          prescriptions: [] as Array<PrescriptionRecord & { facilityName: string }>,
+          labOrders: [] as Array<LabOrder & { facilityName: string }>,
+          radiologyOrders: [] as Array<RadiologyOrder & { facilityName: string }>,
+        };
+        for (const item of medResults) {
+          if (!item) continue;
+          aggregated.patients.push(...item.patients.map((p) => ({ ...p, facilityName: item.facilityName })));
+          aggregated.appointments.push(...item.appointments.map((a) => ({ ...a, facilityName: item.facilityName })));
+          aggregated.prescriptions.push(...item.prescriptions.map((rx) => ({ ...rx, facilityName: item.facilityName })));
+          aggregated.labOrders.push(...item.labOrders.map((l) => ({ ...l, facilityName: item.facilityName })));
+          aggregated.radiologyOrders.push(...item.radiologyOrders.map((r) => ({ ...r, facilityName: item.facilityName })));
+        }
+        setMyMedical(aggregated);
       }
     } finally {
       setLoading(false);
@@ -386,6 +424,20 @@ export const CustomerPortalView: React.FC<CustomerPortalViewProps> = ({ onBackTo
             <Receipt className="w-3.5 h-3.5" />
             Receipts & Payments
           </button>
+          {firebaseUser && (
+            <button
+              type="button"
+              onClick={() => setViewTab('medical_records')}
+              className={`inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold rounded-xl ${
+                viewTab === 'medical_records'
+                  ? 'bg-[#132B67] text-white'
+                  : 'bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-300 border border-slate-200 dark:border-slate-700'
+              }`}
+            >
+              <BadgeCheck className="w-3.5 h-3.5" />
+              My Medical Records
+            </button>
+          )}
         </div>
 
         <button
@@ -593,14 +645,19 @@ export const CustomerPortalView: React.FC<CustomerPortalViewProps> = ({ onBackTo
                     key={`${p.tenantId}-${p.productId}`}
                     className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl overflow-hidden flex flex-col erp-card-hover"
                   >
-                    <div className="h-36 bg-slate-100 dark:bg-slate-800 relative flex items-center justify-center overflow-hidden">
+                    <div className="h-44 bg-slate-50 dark:bg-slate-800/70 border-b border-slate-100 dark:border-slate-800 relative flex items-center justify-center p-3 overflow-hidden">
                       {p.imageUrl && isSafeMediaUrl(p.imageUrl) ? (
-                        <img src={p.imageUrl} alt={p.name} className="w-full h-full object-cover" />
+                        <img
+                          src={p.imageUrl}
+                          alt={p.name}
+                          loading="lazy"
+                          className="max-w-full max-h-full w-auto h-auto object-contain rounded-lg"
+                        />
                       ) : (
                         <Package className="w-9 h-9 text-slate-300 dark:text-slate-600" />
                       )}
                       {p.requiresPrescription && (
-                        <span className="absolute top-2 left-2 px-2 py-0.5 text-[10px] font-bold bg-purple-700 text-white rounded-md">
+                        <span className="absolute top-2 left-2 px-2 py-0.5 text-[10px] font-bold bg-purple-700 text-white rounded-md shadow-xs">
                           Prescription Required
                         </span>
                       )}
@@ -798,6 +855,107 @@ export const CustomerPortalView: React.FC<CustomerPortalViewProps> = ({ onBackTo
               </div>
             )}
           </div>
+        </div>
+      )}
+
+      {/* PATIENT SELF-SERVICE MEDICAL RECORDS TAB (STRICTLY ISOLATED TO AUTHENTICATED USER UID) */}
+      {viewTab === 'medical_records' && firebaseUser && (
+        <div className="space-y-5">
+          <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-5 flex flex-wrap items-center justify-between gap-3">
+            <div>
+              <h3 className="text-sm font-bold text-slate-900 dark:text-white">
+                Authenticated Patient Self-Service Portal
+              </h3>
+              <p className="text-xs text-slate-500 mt-0.5">
+                Strictly isolated to your signed-in account. Share your Account UID below with your clinic or hospital receptionist to link your electronic medical card.
+              </p>
+            </div>
+            <div className="px-3 py-1.5 rounded-xl bg-slate-100 dark:bg-slate-800 font-mono text-[11px] text-slate-700 dark:text-slate-200">
+              Account UID: <strong>{firebaseUser.uid}</strong>
+            </div>
+          </div>
+
+          {myMedical.patients.length === 0 &&
+          myMedical.appointments.length === 0 &&
+          myMedical.prescriptions.length === 0 &&
+          myMedical.labOrders.length === 0 &&
+          myMedical.radiologyOrders.length === 0 ? (
+            <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-6">
+              <ErpEmptyState
+                icon={<BadgeCheck className="w-6 h-6" />}
+                title="No linked medical records yet"
+                description="When your clinic, pharmacy, or hospital links your Patient Profile to your Account UID, your appointments, prescriptions, and verified lab/imaging reports will appear securely here."
+              />
+            </div>
+          ) : (
+            <div className="grid grid-cols-1 lg:grid-cols-2 gap-5 text-xs">
+              <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-5 space-y-3">
+                <h4 className="font-bold text-slate-900 dark:text-white">My Appointments ({myMedical.appointments.length})</h4>
+                {myMedical.appointments.length === 0 ? (
+                  <p className="text-slate-500">No linked appointments.</p>
+                ) : (
+                  myMedical.appointments.map((a) => (
+                    <div key={a.id} className="p-3 rounded-xl bg-slate-50 dark:bg-slate-800/50 border border-slate-200 dark:border-slate-700">
+                      <div className="font-bold">{a.facilityName} · {a.department}</div>
+                      <div className="text-slate-500 font-mono">
+                        {a.appointmentDate} {a.appointmentTime} · Queue {a.queueNumber} · {a.status.toUpperCase()}
+                      </div>
+                    </div>
+                  ))
+                )}
+              </div>
+
+              <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-5 space-y-3">
+                <h4 className="font-bold text-slate-900 dark:text-white">My Prescriptions ({myMedical.prescriptions.length})</h4>
+                {myMedical.prescriptions.length === 0 ? (
+                  <p className="text-slate-500">No linked prescriptions.</p>
+                ) : (
+                  myMedical.prescriptions.map((rx) => (
+                    <div key={rx.id} className="p-3 rounded-xl bg-slate-50 dark:bg-slate-800/50 border border-slate-200 dark:border-slate-700 space-y-1">
+                      <div className="flex justify-between font-bold">
+                        <span>{rx.prescriptionNumber} · {rx.facilityName}</span>
+                        <span className="uppercase text-emerald-700">{rx.status}</span>
+                      </div>
+                      <div className="text-slate-600 dark:text-slate-300">
+                        {rx.items.map((i) => `${i.medicineName} (${i.dosage} · ${i.frequency})`).join(', ')}
+                      </div>
+                    </div>
+                  ))
+                )}
+              </div>
+
+              <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-5 space-y-3">
+                <h4 className="font-bold text-slate-900 dark:text-white">Verified Lab Reports ({myMedical.labOrders.length})</h4>
+                {myMedical.labOrders.length === 0 ? (
+                  <p className="text-slate-500">No verified lab reports released yet.</p>
+                ) : (
+                  myMedical.labOrders.map((l) => (
+                    <div key={l.id} className="p-3 rounded-xl bg-slate-50 dark:bg-slate-800/50 border border-slate-200 dark:border-slate-700 space-y-1">
+                      <div className="font-bold">{l.testName} · {l.facilityName}</div>
+                      <div className="font-mono font-semibold text-[#132B67] dark:text-sky-300">
+                        Result: {l.resultValue} {l.unit} (Ref: {l.referenceRange || '—'})
+                      </div>
+                      {l.resultInterpretation && <div className="text-slate-500">{l.resultInterpretation}</div>}
+                    </div>
+                  ))
+                )}
+              </div>
+
+              <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-5 space-y-3">
+                <h4 className="font-bold text-slate-900 dark:text-white">Verified Radiology Reports ({myMedical.radiologyOrders.length})</h4>
+                {myMedical.radiologyOrders.length === 0 ? (
+                  <p className="text-slate-500">No verified imaging reports released yet.</p>
+                ) : (
+                  myMedical.radiologyOrders.map((r) => (
+                    <div key={r.id} className="p-3 rounded-xl bg-slate-50 dark:bg-slate-800/50 border border-slate-200 dark:border-slate-700 space-y-1">
+                      <div className="font-bold">{r.studyName} ({r.modality.toUpperCase()}) · {r.facilityName}</div>
+                      <div className="text-slate-600 dark:text-slate-300">{r.impression || r.findings}</div>
+                    </div>
+                  ))
+                )}
+              </div>
+            </div>
+          )}
         </div>
       )}
 

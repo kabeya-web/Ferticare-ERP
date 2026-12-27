@@ -241,6 +241,7 @@ export function ShopSettingsView({
         defaultTaxRate: settings?.defaultTaxRate || 0,
         followUpDays: Math.max(0, Number(followUpDays) || 14),
         showOutOfStock: Boolean(settings?.showOutOfStock),
+        hiddenExpenseCategories: settings?.hiddenExpenseCategories || [],
       });
 
       setBanner({

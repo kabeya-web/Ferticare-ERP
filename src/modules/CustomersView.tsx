@@ -311,10 +311,9 @@ export function CustomersView({
           customerPhone: selectedCustomer.phone || '',
           dueDate: enquiryDueDate || new Date(Date.now() + 2 * 86_400_000).toISOString().slice(0, 10),
           reason: `${tag}: ${enquiryText.trim().slice(0, 120)}`,
+          recommendedActionCode: enquiryType === 'complaint' ? 'call_customer' : 'send_product_info',
           recommendedAction:
-            enquiryType === 'complaint'
-              ? 'Contact customer to resolve complaint and confirm satisfaction'
-              : 'Follow up on customer enquiry with product guidance',
+            enquiryType === 'complaint' ? 'Call Customer' : 'Send Product Information',
           customerNotes: enquiryText.trim(),
         });
       }
