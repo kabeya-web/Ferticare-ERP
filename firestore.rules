@@ -571,11 +571,15 @@ service cloud.firestore {
         && optPermMatches(data, inv, 'canManageMedicalCatalogue');
     }
 
-    function matchesPendingInvite(data, tenantId) {
-      return isValidId(data.inviteId)
-        && exists(/databases/$(database)/documents/staffInvites/$(data.inviteId))
-        && inviteDataMatches(data, tenantId, get(/databases/$(database)/documents/staffInvites/$(data.inviteId)).data);
-    }
+  function matchesPendingInvite(data, tenantId) {
+  return isValidId(data.inviteId)
+    && exists(/databases/$(database)/documents/staffInvites/$(data.inviteId))
+    && inviteDataMatches(
+      data,
+      tenantId,
+      get(/databases/$(database)/documents/staffInvites/$(data.inviteId)).data
+    );
+}
 
     function isValidProduct(data, tenantId) {
       return data.keys().hasAll([
