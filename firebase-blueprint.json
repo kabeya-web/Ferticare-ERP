@@ -1010,6 +1010,48 @@
         "actionsSummary": { "type": "string", "maxLength": 600 }
       },
       "required": ["superAdminUid", "superAdminEmail", "tenantId", "tenantName", "reason", "restrictedInvestigation", "ownerNotified", "startedAt", "actionsSummary"]
+    },
+    "OwnershipTransferRequest": {
+      "title": "Shop Ownership Transfer Request",
+      "description": "Verified request by an actual shop owner to claim ownership of an existing shop tenant, subject to explicit System Admin approval.",
+      "type": "object",
+      "properties": {
+        "requestedShopName": { "type": "string", "minLength": 2, "maxLength": 120 },
+        "normalizedShopName": { "type": "string", "minLength": 1, "maxLength": 120, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "matchedTenantId": { "type": "string", "maxLength": 128 },
+        "matchedTenantName": { "type": "string", "maxLength": 120 },
+        "previousOwnerUid": { "type": "string", "maxLength": 128 },
+        "previousOwnerEmail": { "type": "string", "maxLength": 200 },
+        "previousOwnerName": { "type": "string", "maxLength": 120 },
+        "requestedByUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "requestedByEmail": { "type": "string", "minLength": 3, "maxLength": 200 },
+        "requestedByEmailVerified": { "type": "boolean" },
+        "requestedFullName": { "type": "string", "minLength": 2, "maxLength": 120 },
+        "contactPhone": { "type": "string", "minLength": 5, "maxLength": 40 },
+        "notes": { "type": "string", "maxLength": 500 },
+        "status": { "type": "string", "enum": ["pending", "approved", "rejected", "cancelled"] },
+        "rejectionReason": { "type": "string", "maxLength": 500 },
+        "approvedByUid": { "type": "string", "maxLength": 128 },
+        "approvedByEmail": { "type": "string", "maxLength": 200 },
+        "reviewedAtIso": { "type": "string", "maxLength": 64 },
+        "transferredAtIso": { "type": "string", "maxLength": 64 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["requestedShopName", "normalizedShopName", "requestedByUid", "requestedByEmail", "requestedByEmailVerified", "requestedFullName", "contactPhone", "status", "createdAt", "updatedAt"]
+    },
+    "OwnershipTransferLock": {
+      "title": "Ownership Transfer Duplicate Prevention Lock",
+      "description": "Non-PII lock keyed by normalized shop name preventing duplicate pending ownership transfer requests for the same shop.",
+      "type": "object",
+      "properties": {
+        "normalizedShopName": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "requestId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "requestedByUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "status": { "type": "string", "enum": ["pending", "closed"] },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["normalizedShopName", "requestId", "requestedByUid", "status", "updatedAt"]
     }
   },
   "firestore": {
@@ -1024,6 +1066,8 @@
     "/contactInquiries/{inquiryId}": { "schema": { "$ref": "#/entities/ContactInquiry" }, "description": "Public contact form inquiries (Super Admin readable only)." },
     "/loginAds/{adId}": { "schema": { "$ref": "#/entities/LoginAd" }, "description": "Paid, approved business advertisements shown on the Login showcase panel." },
     "/supportAccessLogs/{sessionId}": { "schema": { "$ref": "#/entities/SupportAccessLog" }, "description": "Audited Super Admin tenant support access sessions." },
+    "/ownershipTransferRequests/{requestId}": { "schema": { "$ref": "#/entities/OwnershipTransferRequest" }, "description": "Pending and processed shop ownership transfer requests (Super Admin review)." },
+    "/ownershipTransferLocks/{lockId}": { "schema": { "$ref": "#/entities/OwnershipTransferLock" }, "description": "Non-PII lock preventing duplicate pending ownership transfer requests per shop." },
     "/tenants/{tenantId}": { "schema": { "$ref": "#/entities/Tenant" }, "description": "Independent shop tenants." },
     "/staffInvites/{inviteId}": { "schema": { "$ref": "#/entities/StaffInvite" }, "description": "Staff invitation codes for joining a tenant." },
     "/tenants/{tenantId}/employees/{employeeId}": { "schema": { "$ref": "#/entities/Employee" }, "description": "Active tenant staff records." },

@@ -20,6 +20,21 @@ export function generateRequestId(prefix = 'req'): string {
 }
 
 /**
+ * Resolves relative `/api/...` paths against an optional `VITE_API_BASE_URL` (for separate frontend/backend hosting),
+ * while defaulting to same-origin `/api/...` when frontend and backend are deployed together.
+ */
+export function resolveApiUrl(url: string): string {
+  if (!url.startsWith('/api/')) return url;
+  const baseRaw =
+    typeof import.meta !== 'undefined' &&
+    import.meta.env &&
+    typeof import.meta.env.VITE_API_BASE_URL === 'string'
+      ? import.meta.env.VITE_API_BASE_URL.trim().replace(/\/+$/, '')
+      : '';
+  return baseRaw ? `${baseRaw}${url}` : url;
+}
+
+/**
  * Safely parses HTTP responses without ever throwing "Unexpected token '<'" or "Unexpected end of JSON input".
  * Always returns a structured response with a clear user-facing error message when the server or proxy fails.
  */
@@ -27,8 +42,9 @@ export async function safeFetchJson<T = Record<string, unknown>>(
   url: string,
   options?: RequestInit
 ): Promise<SafeApiResponse<T>> {
+  const resolvedUrl = resolveApiUrl(url);
   try {
-    const resp = await fetch(url, options);
+    const resp = await fetch(resolvedUrl, options);
     const contentType = (resp.headers.get('content-type') || '').toLowerCase();
     const rawText = await resp.text();
     const trimmed = rawText.trim();
@@ -61,12 +77,16 @@ export async function safeFetchJson<T = Record<string, unknown>>(
       contentType.includes('text/html');
 
     if (looksLikeHtml) {
+      const errorMsg =
+        resp.status === 404
+          ? `Backend API endpoint not found (HTTP 404 at ${resolvedUrl}). Ensure the backend API routes (/api/*) are deployed on this server or configure VITE_API_BASE_URL.`
+          : `The server returned an unexpected HTML page instead of JSON (HTTP ${resp.status}). The API route may be unavailable or the server is restarting.`;
       return {
         ok: false,
         status: resp.status,
         data: null,
-        error: `The server returned an unexpected HTML page instead of JSON (HTTP ${resp.status}). The API route may be unavailable or the server is restarting.`,
-        errorCode: 'NON_JSON_HTML_RESPONSE',
+        error: errorMsg,
+        errorCode: resp.status === 404 ? 'API_ENDPOINT_NOT_FOUND' : 'NON_JSON_HTML_RESPONSE',
         isJson: false,
         rawSnippet: trimmed.slice(0, 180),
       };
@@ -100,12 +120,17 @@ export async function safeFetchJson<T = Record<string, unknown>>(
         isJson: true,
       };
     } catch {
+      const isStaticHost404 =
+        resp.status === 404 &&
+        (/not_found/i.test(trimmed) || /page could not be found/i.test(trimmed));
       return {
         ok: false,
         status: resp.status,
         data: null,
-        error: `The server returned a non-JSON response (HTTP ${resp.status}): ${trimmed.slice(0, 140)}`,
-        errorCode: 'MALFORMED_JSON_RESPONSE',
+        error: isStaticHost404
+          ? `Backend API endpoint not found (HTTP 404 at ${resolvedUrl}). The hosting server has not deployed the /api/* backend routes yet (redeploy with vercel.json + api/index.ts, or set VITE_API_BASE_URL).`
+          : `The server returned a non-JSON response (HTTP ${resp.status}): ${trimmed.slice(0, 140)}`,
+        errorCode: isStaticHost404 ? 'API_ENDPOINT_NOT_FOUND' : 'MALFORMED_JSON_RESPONSE',
         isJson: false,
         rawSnippet: trimmed.slice(0, 180),
       };

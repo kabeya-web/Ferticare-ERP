@@ -22,6 +22,7 @@ import {
   Settings,
   ShieldAlert,
   Sparkles,
+  UserCheck,
   Users,
   Wallet,
   X,
@@ -30,6 +31,7 @@ import { ErpPageHero, ErpStatCard } from '../components/ErpUi';
 import { useAuth } from '../contexts/AuthContext';
 import { BackupCenterPanel } from './BackupCenterPanel';
 import { LoginAdsPanel } from './LoginAdsPanel';
+import { OwnershipTransfersPanel } from './OwnershipTransfersPanel';
 import { WebsiteCmsPanel } from './WebsiteCmsPanel';
 import { auth } from '../lib/firebase';
 import { generateRequestId, safeFetchJson } from '../lib/apiClient';
@@ -41,6 +43,7 @@ import {
   createSubscriptionPlan,
   DEFAULT_PLATFORM_SETTINGS,
   fetchPlatformSettings,
+  listAllOwnershipTransferRequestsAdmin,
   listAllSubscriptionPayments,
   listAllTenantsAdmin,
   listAllUsersAdmin,
@@ -68,6 +71,7 @@ import {
   type AuditLog,
   type BillingCycle,
   type BusinessType,
+  type OwnershipTransferRequest,
   type PlatformNotification,
   type PlatformSettings,
   type SubscriptionPayment,
@@ -87,6 +91,7 @@ import {
 type AdminTab =
   | 'dashboard'
   | 'pharmacies'
+  | 'transfers'
   | 'plans'
   | 'payments'
   | 'backups'
@@ -112,6 +117,7 @@ export function SuperAdminView({ onEnteredSupportShop }: { onEnteredSupportShop?
   const [notifications, setNotifications] = useState<PlatformNotification[]>([]);
   const [auditLogs, setAuditLogs] = useState<AuditLog[]>([]);
   const [supportAccessLogs, setSupportAccessLogs] = useState<SupportAccessLog[]>([]);
+  const [ownershipRequests, setOwnershipRequests] = useState<OwnershipTransferRequest[]>([]);
   const [supportModalTenant, setSupportModalTenant] = useState<Tenant | null>(null);
   const [supportReason, setSupportReason] = useState('');
   const [supportRestricted, setSupportRestricted] = useState(false);
@@ -200,7 +206,7 @@ export function SuperAdminView({ onEnteredSupportShop }: { onEnteredSupportShop?
   const loadAll = useCallback(async () => {
     setLoading(true);
     try {
-      const [tList, uList, pList, payList, tkList, nList, logList, ps, saLogs] = await Promise.all([
+      const [tList, uList, pList, payList, tkList, nList, logList, ps, saLogs, transferReqs] = await Promise.all([
         listAllTenantsAdmin(),
         listAllUsersAdmin(),
         listSubscriptionPlans(true),
@@ -210,6 +216,7 @@ export function SuperAdminView({ onEnteredSupportShop }: { onEnteredSupportShop?
         listAuditLogs(),
         fetchPlatformSettings(),
         listSupportAccessLogs(50).catch(() => []),
+        listAllOwnershipTransferRequestsAdmin().catch(() => []),
       ]);
       setTenants(tList);
       setUsers(uList);
@@ -219,6 +226,7 @@ export function SuperAdminView({ onEnteredSupportShop }: { onEnteredSupportShop?
       setNotifications(nList);
       setAuditLogs(logList);
       setSupportAccessLogs(saLogs);
+      setOwnershipRequests(transferReqs);
       setPlatformSettings(ps);
       setPsForm({
         platformName: ps.platformName,
@@ -270,6 +278,7 @@ export function SuperAdminView({ onEnteredSupportShop }: { onEnteredSupportShop?
       .filter((p) => p.status === 'approved')
       .reduce((acc, p) => acc + (p.amount || 0), 0);
     const openTickets = tickets.filter((t) => t.status !== 'resolved').length;
+    const pendingTransfers = ownershipRequests.filter((r) => r.status === 'pending').length;
     const customerAccounts = users.filter((u) => u.role === 'customer').length;
     const shopStaffAndOwners = users.length - customerAccounts;
     return {
@@ -281,10 +290,11 @@ export function SuperAdminView({ onEnteredSupportShop }: { onEnteredSupportShop?
       customerAccounts,
       shopStaffAndOwners,
       pendingPays,
+      pendingTransfers,
       approvedRevenue,
       openTickets,
     };
-  }, [tenants, users, payments, tickets]);
+  }, [tenants, users, payments, tickets, ownershipRequests]);
 
   const handleCreatePharmacy = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -622,12 +632,33 @@ export function SuperAdminView({ onEnteredSupportShop }: { onEnteredSupportShop?
         </div>
       )}
 
+      {kpis.pendingTransfers > 0 && activeTab !== 'transfers' && (
+        <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-3 rounded-xl bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800 text-xs text-amber-900 dark:text-amber-200">
+          <span className="inline-flex items-center gap-2 font-semibold">
+            <Bell className="w-4 h-4 text-amber-600 shrink-0" />
+            {kpis.pendingTransfers} pending shop ownership transfer request{kpis.pendingTransfers > 1 ? 's' : ''} awaiting System Admin verification.
+          </span>
+          <button
+            type="button"
+            onClick={() => setActiveTab('transfers')}
+            className="px-3 py-1.5 font-semibold text-white bg-[#132B67] hover:bg-[#0F265C] rounded-lg"
+          >
+            Review Ownership Transfers
+          </button>
+        </div>
+      )}
+
       {/* Navigation Tabs */}
       <div className="flex flex-wrap items-center gap-2">
         {(
           [
             { id: 'dashboard', label: 'Dashboard', icon: <LayoutDashboard className="w-3.5 h-3.5" /> },
             { id: 'pharmacies', label: `Pharmacies (${tenants.length})`, icon: <Building2 className="w-3.5 h-3.5" /> },
+            {
+              id: 'transfers',
+              label: `Ownership Transfers${kpis.pendingTransfers > 0 ? ` (${kpis.pendingTransfers} pending)` : ''}`,
+              icon: <UserCheck className="w-3.5 h-3.5" />,
+            },
             { id: 'plans', label: `Plans (${plans.length})`, icon: <CreditCard className="w-3.5 h-3.5" /> },
             {
               id: 'payments',
@@ -735,7 +766,26 @@ export function SuperAdminView({ onEnteredSupportShop }: { onEnteredSupportShop?
             tone="navy"
             onClick={() => setActiveTab('sms')}
           />
+          <ErpStatCard
+            label="Ownership Transfer Requests"
+            value={kpis.pendingTransfers.toLocaleString()}
+            sub={`${ownershipRequests.length} total request(s) · click to review`}
+            icon={<UserCheck className="w-5 h-5" />}
+            tone={kpis.pendingTransfers > 0 ? 'amber' : 'emerald'}
+            onClick={() => setActiveTab('transfers')}
+          />
         </div>
+      )}
+
+      {/* TAB: SHOP OWNERSHIP TRANSFER REQUESTS */}
+      {activeTab === 'transfers' && (
+        <OwnershipTransfersPanel
+          requests={ownershipRequests}
+          tenants={tenants}
+          users={users}
+          onRefreshAll={loadAll}
+          onBanner={setBanner}
+        />
       )}
 
       {/* TAB 2: PHARMACIES */}

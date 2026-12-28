@@ -16,6 +16,7 @@ import {
   claimStaffInvite,
   endSupportAccessSession,
   listAuthorizedShopsForUser,
+  listMyOwnershipTransferRequests,
   startSupportAccessSession,
   switchUserActiveTenant,
   type AuthorizedShopSummary,
@@ -24,11 +25,20 @@ import { clampStr, isTimestampExpired } from '../lib/format';
 import {
   FIELD_LIMITS,
   type Employee,
+  type OwnershipTransferRequest,
   type StaffPermissions,
   type Tenant,
   type UserProfile,
   type UserRole,
 } from '../types/erp';
+
+export interface PendingOwnershipClaimDraft {
+  shopName: string;
+  fullName: string;
+  contactPhone: string;
+  notes?: string;
+  claimIntent?: boolean;
+}
 
 export interface ActiveSupportSession {
   sessionId: string;
@@ -45,6 +55,7 @@ const OWNER_FULL_PERMISSIONS: StaffPermissions = FULL_OWNER_PERMISSIONS;
 const EMPTY_PERMISSIONS: StaffPermissions = EMPTY_STAFF_PERMISSIONS;
 
 const PENDING_INVITE_STORAGE_KEY = 'ferticare_pending_invite_code';
+const PENDING_OWNERSHIP_CLAIM_KEY = 'ferticare_pending_ownership_claim';
 
 interface AuthContextValue {
   firebaseUser: User | null;
@@ -52,8 +63,12 @@ interface AuthContextValue {
   tenant: Tenant | null;
   employeeRecord: Employee | null;
   authorizedShops: AuthorizedShopSummary[];
+  myOwnershipRequests: OwnershipTransferRequest[];
   pendingInviteCode: string;
   setPendingInviteCode: (code: string) => void;
+  pendingOwnershipClaim: PendingOwnershipClaimDraft | null;
+  setPendingOwnershipClaim: (draft: PendingOwnershipClaimDraft | null) => void;
+  refreshMyOwnershipRequests: () => Promise<void>;
   switchShop: (targetTenantId: string) => Promise<void>;
   isSuperAdmin: boolean;
   isTenantOwner: boolean;
@@ -88,11 +103,31 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   const [tenant, setTenant] = useState<Tenant | null>(null);
   const [employeeRecord, setEmployeeRecord] = useState<Employee | null>(null);
   const [authorizedShops, setAuthorizedShops] = useState<AuthorizedShopSummary[]>([]);
+  const [myOwnershipRequests, setMyOwnershipRequests] = useState<OwnershipTransferRequest[]>([]);
   const [pendingInviteCode, setPendingInviteCodeState] = useState<string>(() => {
     try {
       return sessionStorage.getItem(PENDING_INVITE_STORAGE_KEY) || '';
     } catch {
       return '';
+    }
+  });
+  const [pendingOwnershipClaim, setPendingOwnershipClaimState] = useState<PendingOwnershipClaimDraft | null>(() => {
+    try {
+      const raw = sessionStorage.getItem(PENDING_OWNERSHIP_CLAIM_KEY);
+      if (!raw) return null;
+      const parsed = JSON.parse(raw) as Partial<PendingOwnershipClaimDraft>;
+      if (typeof parsed.shopName === 'string' || parsed.claimIntent === true) {
+        return {
+          shopName: typeof parsed.shopName === 'string' ? parsed.shopName : '',
+          fullName: typeof parsed.fullName === 'string' ? parsed.fullName : '',
+          contactPhone: typeof parsed.contactPhone === 'string' ? parsed.contactPhone : '',
+          notes: typeof parsed.notes === 'string' ? parsed.notes : '',
+          claimIntent: Boolean(parsed.claimIntent),
+        };
+      }
+      return null;
+    } catch {
+      return null;
     }
   });
   const [isSuperAdmin, setIsSuperAdmin] = useState(false);
@@ -114,12 +149,38 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     }
   }, []);
 
+  const setPendingOwnershipClaim = useCallback((draft: PendingOwnershipClaimDraft | null) => {
+    setPendingOwnershipClaimState(draft);
+    try {
+      if (
+        draft &&
+        (draft.claimIntent || draft.shopName.trim() || draft.fullName.trim() || draft.contactPhone.trim())
+      ) {
+        sessionStorage.setItem(PENDING_OWNERSHIP_CLAIM_KEY, JSON.stringify(draft));
+      } else {
+        sessionStorage.removeItem(PENDING_OWNERSHIP_CLAIM_KEY);
+      }
+    } catch {
+      // Ignore storage errors
+    }
+  }, []);
+
+  const refreshMyOwnershipRequests = useCallback(async () => {
+    if (!auth.currentUser || !auth.currentUser.emailVerified) {
+      setMyOwnershipRequests([]);
+      return;
+    }
+    const reqs = await listMyOwnershipTransferRequests(auth.currentUser.uid).catch(() => []);
+    setMyOwnershipRequests(reqs);
+  }, []);
+
   const loadAccountState = useCallback(async (user: User | null) => {
     if (!user) {
       setProfile(null);
       setTenant(null);
       setEmployeeRecord(null);
       setAuthorizedShops([]);
+      setMyOwnershipRequests([]);
       setIsSuperAdmin(false);
       setLoadingContext(false);
       return;
@@ -256,6 +317,13 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
       setTenant(resolvedTenant);
       setEmployeeRecord(resolvedEmployee);
+
+      if (user.emailVerified) {
+        const ownReqs = await listMyOwnershipTransferRequests(user.uid).catch(() => []);
+        setMyOwnershipRequests(ownReqs);
+      } else {
+        setMyOwnershipRequests([]);
+      }
     } catch (err) {
       console.error('Error loading account state:', err);
     } finally {
@@ -441,8 +509,12 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         tenant: effectiveTenant,
         employeeRecord,
         authorizedShops,
+        myOwnershipRequests,
         pendingInviteCode,
         setPendingInviteCode,
+        pendingOwnershipClaim,
+        setPendingOwnershipClaim,
+        refreshMyOwnershipRequests,
         switchShop,
         isSuperAdmin,
         isTenantOwner,

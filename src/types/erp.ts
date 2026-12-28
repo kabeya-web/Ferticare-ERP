@@ -1934,4 +1934,32 @@ export interface PatientAccessLog {
   createdAt: Timestamp | null;
 }
 
+export type OwnershipTransferStatus = 'pending' | 'approved' | 'rejected' | 'cancelled';
+
+export interface OwnershipTransferRequest {
+  id: string;
+  requestedShopName: string;
+  normalizedShopName: string;
+  matchedTenantId?: string;
+  matchedTenantName?: string;
+  previousOwnerUid?: string;
+  previousOwnerEmail?: string;
+  previousOwnerName?: string;
+  requestedByUid: string;
+  requestedByEmail: string;
+  requestedByEmailVerified: boolean;
+  requestedFullName: string;
+  contactPhone: string;
+  notes?: string;
+  status: OwnershipTransferStatus;
+  rejectionReason?: string;
+  approvedByUid?: string;
+  approvedByEmail?: string;
+  reviewedAtIso?: string;
+  transferredAtIso?: string;
+  createdAt: Timestamp | null;
+  updatedAt: Timestamp | null;
+}
+
+
 

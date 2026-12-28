@@ -16,6 +16,7 @@ import {
   writeBatch,
 } from 'firebase/firestore';
 import { auth, db, handleFirestoreError, OperationType } from './firebase';
+import { safeFetchJson } from './apiClient';
 import {
   clampNonNeg,
   clampStr,
@@ -69,6 +70,7 @@ import {
   type MessageTemplateCategory,
   type NoPurchaseFollowUp,
   type OrderStatus,
+  type OwnershipTransferRequest,
   type PaymentMethod,
   type PaymentPurpose,
   type PlatformNotification,
@@ -6063,6 +6065,178 @@ export async function writeAuditLog(
 ): Promise<void> {
   await logAuditEvent({ tenantId, action, entityType, entityId, summary });
 }
+
+// =========================================================================
+// SHOP OWNERSHIP TRANSFER REQUESTS
+// =========================================================================
+
+export async function listMyOwnershipTransferRequests(uid: string): Promise<OwnershipTransferRequest[]> {
+  if (!uid) return [];
+  try {
+    const q = query(
+      collection(db, 'ownershipTransferRequests'),
+      where('requestedByUid', '==', uid),
+      limit(30)
+    );
+    const snap = await getDocs(q);
+    const rows = mapDocs<OwnershipTransferRequest>(snap);
+    return rows.sort((a, b) => {
+      const aMs = a.createdAt?.toDate ? a.createdAt.toDate().getTime() : 0;
+      const bMs = b.createdAt?.toDate ? b.createdAt.toDate().getTime() : 0;
+      return bMs - aMs;
+    });
+  } catch {
+    return [];
+  }
+}
+
+export async function listAllOwnershipTransferRequestsAdmin(): Promise<OwnershipTransferRequest[]> {
+  try {
+    const q = query(
+      collection(db, 'ownershipTransferRequests'),
+      orderBy('createdAt', 'desc'),
+      limit(200)
+    );
+    const snap = await getDocs(q);
+    return mapDocs<OwnershipTransferRequest>(snap);
+  } catch {
+    return [];
+  }
+}
+
+export async function submitOwnershipTransferRequest(params: {
+  shopName: string;
+  fullName: string;
+  contactPhone: string;
+  notes?: string;
+}): Promise<{ requestId: string; status: 'pending'; message: string }> {
+  const user = auth.currentUser;
+  if (!user) throw new Error('Please sign in before submitting an ownership transfer request.');
+  if (!user.emailVerified) {
+    throw new Error('Please verify your email address before submitting an ownership transfer request.');
+  }
+  const idToken = await user.getIdToken();
+  const res = await safeFetchJson<{
+    success?: boolean;
+    requestId?: string;
+    status?: 'pending';
+    message?: string;
+    error?: string;
+  }>('/api/ownership-transfers/request', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${idToken}`,
+    },
+    body: JSON.stringify({
+      shopName: params.shopName.trim(),
+      fullName: params.fullName.trim(),
+      contactPhone: params.contactPhone.trim(),
+      notes: (params.notes || '').trim(),
+    }),
+  });
+  if (!res.ok || !res.data?.success || !res.data.requestId) {
+    throw new Error(res.error || res.data?.error || 'Could not submit ownership transfer request.');
+  }
+  return {
+    requestId: res.data.requestId,
+    status: 'pending',
+    message:
+      res.data.message ||
+      'Your ownership transfer request has been submitted successfully. Your account will receive Shop Owner access after System Admin approval.',
+  };
+}
+
+export async function cancelOwnershipTransferRequest(requestId: string): Promise<void> {
+  const user = auth.currentUser;
+  if (!user) throw new Error('Not signed in');
+  const idToken = await user.getIdToken();
+  const res = await safeFetchJson<{ success?: boolean; error?: string }>(
+    `/api/ownership-transfers/${encodeURIComponent(requestId)}/cancel`,
+    {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${idToken}`,
+      },
+      body: JSON.stringify({}),
+    }
+  );
+  if (!res.ok || !res.data?.success) {
+    throw new Error(res.error || res.data?.error || 'Could not cancel ownership transfer request.');
+  }
+}
+
+export async function approveOwnershipTransferAdmin(
+  requestId: string,
+  tenantId: string
+): Promise<{
+  tenantId: string;
+  tenantName: string;
+  newOwnerUid: string;
+  newOwnerEmail: string;
+  previousOwnerUid: string;
+  previousOwnerPreservedAsAdmin: boolean;
+  transferredAtIso: string;
+}> {
+  const user = auth.currentUser;
+  if (!user) throw new Error('Not signed in');
+  const idToken = await user.getIdToken();
+  const res = await safeFetchJson<{
+    success?: boolean;
+    tenantId?: string;
+    tenantName?: string;
+    newOwnerUid?: string;
+    newOwnerEmail?: string;
+    previousOwnerUid?: string;
+    previousOwnerPreservedAsAdmin?: boolean;
+    transferredAtIso?: string;
+    error?: string;
+  }>(`/api/admin/ownership-transfers/${encodeURIComponent(requestId)}/approve`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${idToken}`,
+    },
+    body: JSON.stringify({ tenantId }),
+  });
+  if (!res.ok || !res.data?.success) {
+    throw new Error(res.error || res.data?.error || 'Ownership transfer approval failed.');
+  }
+  return {
+    tenantId: res.data.tenantId || tenantId,
+    tenantName: res.data.tenantName || '',
+    newOwnerUid: res.data.newOwnerUid || '',
+    newOwnerEmail: res.data.newOwnerEmail || '',
+    previousOwnerUid: res.data.previousOwnerUid || '',
+    previousOwnerPreservedAsAdmin: Boolean(res.data.previousOwnerPreservedAsAdmin),
+    transferredAtIso: res.data.transferredAtIso || new Date().toISOString(),
+  };
+}
+
+export async function rejectOwnershipTransferAdmin(
+  requestId: string,
+  rejectionReason: string
+): Promise<void> {
+  const user = auth.currentUser;
+  if (!user) throw new Error('Not signed in');
+  const idToken = await user.getIdToken();
+  const res = await safeFetchJson<{ success?: boolean; error?: string }>(
+    `/api/admin/ownership-transfers/${encodeURIComponent(requestId)}/reject`,
+    {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${idToken}`,
+      },
+      body: JSON.stringify({ rejectionReason: rejectionReason.trim() }),
+    }
+  );
+  if (!res.ok || !res.data?.success) {
+    throw new Error(res.error || res.data?.error || 'Could not reject ownership transfer request.');
+  }
+}
+
 
 
 
