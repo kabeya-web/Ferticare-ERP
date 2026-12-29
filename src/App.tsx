@@ -365,6 +365,7 @@ export default function App() {
   const [appRoute, setAppRoute] = useState<AppRoute>(() =>
     typeof window !== 'undefined' ? parseAppRoute(window.location.pathname) : 'home'
   );
+  const [manualPublicBrowse, setManualPublicBrowse] = useState(false);
 
   useEffect(() => {
     const onPopState = () => {
@@ -398,19 +399,26 @@ export default function App() {
     window.scrollTo({ top: 0, behavior: 'smooth' });
   }, []);
 
-  // After successful authentication on /login or /register, transition seamlessly to /dashboard.
-  // NEVER auto-redirect visitors away from '/' (the public homepage).
+  // Automatically enter /dashboard directly for already-registered signed-in users
+  // unless they explicitly clicked the Website button to browse the public homepage.
   useEffect(() => {
     if (!authReady) return;
-    if (firebaseUser && firebaseUser.emailVerified && (appRoute === 'login' || appRoute === 'register')) {
-      navigateRoute('dashboard', true);
+    if (firebaseUser && firebaseUser.emailVerified) {
+      if (
+        appRoute === 'login' ||
+        appRoute === 'register' ||
+        (appRoute === 'home' && !manualPublicBrowse)
+      ) {
+        navigateRoute('dashboard', true);
+      }
     } else if ((!firebaseUser || !firebaseUser.emailVerified) && appRoute === 'dashboard') {
       navigateRoute('login', true);
     }
-  }, [authReady, firebaseUser, appRoute, navigateRoute]);
+  }, [authReady, firebaseUser, appRoute, manualPublicBrowse, navigateRoute]);
 
   const handleSignOutToHome = useCallback(async () => {
     setShowShopOnboarding(false);
+    setManualPublicBrowse(false);
     await signOut();
     navigateRoute('home', true);
   }, [signOut, navigateRoute]);
@@ -1179,15 +1187,35 @@ export default function App() {
     );
   }
 
-  // ROUTE '/': ALWAYS render the official public FertiCare ERP website homepage first.
-  // Never auto-redirect visitors (whether signed out or signed in) into the system.
+  // ROUTE '/': Already-registered signed-in users enter /dashboard directly unless they explicitly clicked Website.
   if (appRoute === 'home') {
+    if (!authReady || (isSignedInVerified && !manualPublicBrowse)) {
+      return (
+        <div className="min-h-screen bg-[#F4F7FB] dark:bg-slate-950 flex items-center justify-center p-6">
+          <div className="flex flex-col items-center gap-4">
+            <BrandMark size="md" showSubtitle />
+            <div className="text-xs font-medium text-slate-500">
+              {isSignedInVerified ? 'Entering your workspace...' : 'Loading FertiCare ERP...'}
+            </div>
+          </div>
+        </div>
+      );
+    }
     return (
       <PublicHomepage
         isAuthenticated={isSignedInVerified}
-        onOpenLogin={() => navigateRoute(isSignedInVerified ? 'dashboard' : 'login')}
-        onOpenRegister={() => navigateRoute(isSignedInVerified ? 'dashboard' : 'register')}
-        onOpenDashboard={() => navigateRoute('dashboard')}
+        onOpenLogin={() => {
+          setManualPublicBrowse(false);
+          navigateRoute(isSignedInVerified ? 'dashboard' : 'login');
+        }}
+        onOpenRegister={() => {
+          setManualPublicBrowse(false);
+          navigateRoute(isSignedInVerified ? 'dashboard' : 'register');
+        }}
+        onOpenDashboard={() => {
+          setManualPublicBrowse(false);
+          navigateRoute('dashboard');
+        }}
         onEnterDemo={() => setDemoMode(true)}
       />
     );
@@ -1210,7 +1238,10 @@ export default function App() {
     return (
       <AuthScreen
         initialMode={appRoute === 'register' ? 'register' : 'signin'}
-        onBackToHome={() => navigateRoute('home')}
+        onBackToHome={() => {
+          setManualPublicBrowse(true);
+          navigateRoute('home');
+        }}
         onEnterDemo={() => setDemoMode(true)}
       />
     );
@@ -1232,7 +1263,10 @@ export default function App() {
               }
             : undefined
         }
-        onBackToHome={() => navigateRoute('home')}
+        onBackToHome={() => {
+          setManualPublicBrowse(true);
+          navigateRoute('home');
+        }}
         onEnterDemo={() => setDemoMode(true)}
         onChooseCustomerMode={() => {
           setShowShopOnboarding(false);
@@ -1294,7 +1328,10 @@ export default function App() {
             </button>
             <button
               type="button"
-              onClick={() => navigateRoute('home')}
+              onClick={() => {
+                setManualPublicBrowse(true);
+                navigateRoute('home');
+              }}
               className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-[#0F265C] dark:text-sky-300 bg-sky-50 dark:bg-slate-800 hover:bg-sky-100 dark:hover:bg-slate-700 rounded-lg"
             >
               <Globe className="w-3.5 h-3.5" />
@@ -1502,7 +1539,10 @@ export default function App() {
 
           <button
             type="button"
-            onClick={() => navigateRoute('home')}
+            onClick={() => {
+              setManualPublicBrowse(true);
+              navigateRoute('home');
+            }}
             className="inline-flex items-center gap-1.5 font-semibold text-sky-200 hover:text-white whitespace-nowrap"
           >
             <Globe className="w-3.5 h-3.5" />

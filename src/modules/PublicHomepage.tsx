@@ -149,7 +149,6 @@ export const PublicHomepage: React.FC<PublicHomepageProps> = ({
     updatedAt: null,
   });
   const [plans, setPlans] = useState<SubscriptionPlan[]>([]);
-  const [plansLoaded, setPlansLoaded] = useState(false);
   const [news, setNews] = useState<PublicNewsArticle[]>([]);
   const [newsCategory, setNewsCategory] = useState<'all' | NewsCategory>('all');
   const [activeArticle, setActiveArticle] = useState<PublicNewsArticle | null>(null);
@@ -201,16 +200,19 @@ export const PublicHomepage: React.FC<PublicHomepageProps> = ({
     const loadPublicData = async () => {
       const [contentDoc, activePlans, publishedNews, publishedTestimonials, pubProducts] =
         await Promise.all([
-          fetchPublicSiteContent(),
-          listPublicActiveSubscriptionPlans(),
-          listPublicNews(false),
-          listPublicTestimonials(false),
-          listAllPublicMarketplaceProducts(160),
+          fetchPublicSiteContent().catch(() => ({
+            id: 'homepage',
+            ...DEFAULT_PUBLIC_SITE_CONTENT,
+            updatedAt: null,
+          })),
+          listPublicActiveSubscriptionPlans().catch(() => []),
+          listPublicNews(false).catch(() => []),
+          listPublicTestimonials(false).catch(() => []),
+          listAllPublicMarketplaceProducts(160).catch(() => []),
         ]);
       if (!active) return;
       setSiteContent(contentDoc);
       setPlans(activePlans);
-      setPlansLoaded(true);
       setNews(publishedNews);
       setTestimonials(publishedTestimonials);
       setMarketplaceProducts(pubProducts);
@@ -1354,8 +1356,7 @@ export const PublicHomepage: React.FC<PublicHomepageProps> = ({
         {/* 10. Subscription Packages & FAQ */}
         <section id="vifurushi" className="py-14 sm:py-16 bg-white border-b border-slate-200">
           <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 space-y-12">
-            {plansLoaded && (
-              <div className="space-y-6">
+            <div className="space-y-6">
                 <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-3 border-b border-slate-200 pb-5">
                   <div className="space-y-1.5">
                     <div className="text-xs font-bold uppercase tracking-widest text-[#1EB53A]">
@@ -1498,7 +1499,6 @@ export const PublicHomepage: React.FC<PublicHomepageProps> = ({
                   })}
                 </div>
               </div>
-            )}
 
             {/* Testimonials (if published) */}
             {testimonials.length > 0 && (

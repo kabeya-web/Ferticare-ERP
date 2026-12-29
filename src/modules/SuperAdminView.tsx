@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   BadgeCheck,
@@ -60,7 +60,10 @@ import {
   updateSubscriptionPlan,
 } from '../lib/firestoreService';
 import {
+  OFFICIAL_SUBSCRIPTION_PACKAGES,
   calculateSubscriptionPeriod,
+  getPackageMetadata,
+  resolveOfficialSubscriptionPlans,
   resolvePlanDurationDays,
 } from '../lib/subscriptionPackages';
 import {
@@ -206,10 +209,12 @@ export function SuperAdminView({ onEnteredSupportShop }: { onEnteredSupportShop?
   const [noticeTarget, setNoticeTarget] = useState('all');
   const [noticeSeverity, setNoticeSeverity] = useState<'info' | 'warning' | 'urgent'>('info');
 
+  const hasAutoSyncedPlansRef = useRef(false);
+
   const loadAll = useCallback(async () => {
     setLoading(true);
     try {
-      const [tList, uList, pList, payList, tkList, nList, logList, ps, saLogs] = await Promise.all([
+      const [tList, uList, initialPlans, payList, tkList, nList, logList, ps, saLogs] = await Promise.all([
         listAllTenantsAdmin(),
         listAllUsersAdmin(),
         listSubscriptionPlans(true),
@@ -220,6 +225,32 @@ export function SuperAdminView({ onEnteredSupportShop }: { onEnteredSupportShop?
         fetchPlatformSettings(),
         listSupportAccessLogs(50).catch(() => []),
       ]);
+
+      // Automatically sync the 4 official subscription packages into Firestore if missing or legacy plans are still active
+      let pList = initialPlans;
+      if (!hasAutoSyncedPlansRef.current) {
+        const legacyPrices: Record<string, number> = {
+          monthly: 50000,
+          quarterly: 150000,
+          semi_annual: 300000,
+          annual: 600000,
+        };
+        const byId = new Map(initialPlans.map((p) => [p.id, p]));
+        const missingOfficial = OFFICIAL_SUBSCRIPTION_PACKAGES.some((pkg) => !byId.has(pkg.id));
+        const hasActiveLegacy = initialPlans.some(
+          (p) => !p.id.startsWith('plan_') && p.isActive && legacyPrices[p.billingCycle] === p.price
+        );
+        if (missingOfficial || hasActiveLegacy) {
+          hasAutoSyncedPlansRef.current = true;
+          try {
+            await seedDefaultSubscriptionPlans();
+            pList = await listSubscriptionPlans(true);
+          } catch {
+            // Non-fatal: admin can also trigger Sync Official 4 Packages manually
+          }
+        }
+      }
+
       setTenants(tList);
       setUsers(uList);
       setPlans(pList);
@@ -970,115 +1001,221 @@ export function SuperAdminView({ onEnteredSupportShop }: { onEnteredSupportShop?
       )}
 
       {/* TAB 3: SUBSCRIPTION PLANS */}
-      {activeTab === 'plans' && (
-        <div className="space-y-4">
-          <div className="flex flex-wrap items-center justify-between gap-3">
-            <h3 className="text-sm font-bold text-slate-900 dark:text-white">
-              Subscription Plans ({plans.length})
-            </h3>
-            <div className="flex items-center gap-2">
-              <button
-                type="button"
-                disabled={saving}
-                onClick={handleSeedPlans}
-                className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-[#132B67] dark:text-sky-300 bg-sky-50 dark:bg-sky-950/60 border border-sky-200 dark:border-sky-800 rounded-xl"
-              >
-                <Sparkles className="w-3.5 h-3.5" />
-                Sync Official 4 Packages
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  setEditingPlan(null);
-                  setPlanForm({
-                    name: '',
-                    billingCycle: 'monthly',
-                    price: '49900',
-                    currency: 'TZS',
-                    durationDays: '30',
-                    trialDays: '14',
-                    maxProducts: '500',
-                    maxEmployees: '5',
-                    description: '',
-                    featuresText: '',
-                    isActive: true,
-                  });
-                  setShowPlanModal(true);
-                }}
-                className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-white bg-[#132B67] hover:bg-[#0F2557] rounded-xl"
-              >
-                <Plus className="w-3.5 h-3.5" />
-                New Plan
-              </button>
+      {activeTab === 'plans' && (() => {
+        const activeOfficialPlans = resolveOfficialSubscriptionPlans(plans);
+        const activeIds = new Set(activeOfficialPlans.map((p) => p.id));
+        const archivedOrOtherPlans = plans.filter((p) => !activeIds.has(p.id));
+        return (
+          <div className="space-y-5">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <h3 className="text-sm font-bold text-slate-900 dark:text-white">
+                  Official Subscription Packages ({activeOfficialPlans.length})
+                </h3>
+                <p className="text-xs text-slate-500">
+                  1 Month (TZS 49,900) · 3 Months (TZS 119,000) · 6 Months (TZS 249,000) · 1 Year (TZS 499,000)
+                </p>
+              </div>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  disabled={saving}
+                  onClick={handleSeedPlans}
+                  className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-[#132B67] dark:text-sky-300 bg-sky-50 dark:bg-sky-950/60 border border-sky-200 dark:border-sky-800 rounded-xl"
+                >
+                  <Sparkles className="w-3.5 h-3.5" />
+                  Sync Official 4 Packages
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setEditingPlan(null);
+                    setPlanForm({
+                      name: '',
+                      billingCycle: 'monthly',
+                      price: '49900',
+                      currency: 'TZS',
+                      durationDays: '30',
+                      trialDays: '14',
+                      maxProducts: '1000',
+                      maxEmployees: '5',
+                      description: '',
+                      featuresText: '',
+                      isActive: true,
+                    });
+                    setShowPlanModal(true);
+                  }}
+                  className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-white bg-[#132B67] hover:bg-[#0F2557] rounded-xl"
+                >
+                  <Plus className="w-3.5 h-3.5" />
+                  New Plan
+                </button>
+              </div>
             </div>
-          </div>
 
-          <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-4">
-            {plans.map((p) => (
-              <div
-                key={p.id}
-                className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-5 shadow-xs flex flex-col justify-between gap-4"
-              >
-                <div className="space-y-2">
-                  <div className="flex items-center justify-between">
-                    <h4 className="font-extrabold text-slate-900 dark:text-white">{p.name}</h4>
-                    <span
-                      className={`px-2 py-0.5 text-[10px] font-bold uppercase rounded ${
-                        p.isActive ? 'bg-emerald-50 text-emerald-700' : 'bg-slate-100 text-slate-500'
+            <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-4">
+              {activeOfficialPlans.map((p) => {
+                const meta = getPackageMetadata(p);
+                const existsInDb = plans.some((dbPlan) => dbPlan.id === p.id);
+                return (
+                  <div
+                    key={p.id}
+                    className={`rounded-2xl p-5 shadow-xs flex flex-col justify-between gap-4 border ${
+                      meta.highlight
+                        ? 'bg-[linear-gradient(155deg,#0A1F44_0%,#132B67_65%,#14548F_100%)] text-white border-[#0A1F44]'
+                        : 'bg-white dark:bg-slate-900 border-slate-200 dark:border-slate-800'
+                    }`}
+                  >
+                    <div className="space-y-2">
+                      <div className="flex items-start justify-between gap-2">
+                        <div>
+                          <div
+                            className={`text-[10px] font-bold uppercase tracking-wider ${
+                              meta.highlight ? 'text-sky-200' : 'text-slate-500'
+                            }`}
+                          >
+                            {meta.durationLabel}
+                          </div>
+                          <h4
+                            className={`font-extrabold text-base mt-0.5 ${
+                              meta.highlight ? 'text-white' : 'text-slate-900 dark:text-white'
+                            }`}
+                          >
+                            {p.name}
+                          </h4>
+                        </div>
+                        <span
+                          className={`px-2 py-0.5 text-[10px] font-bold uppercase rounded ${
+                            meta.highlight
+                              ? 'bg-amber-400 text-slate-950'
+                              : p.isActive
+                                ? 'bg-emerald-50 text-emerald-700'
+                                : 'bg-slate-100 text-slate-500'
+                          }`}
+                        >
+                          {meta.badge || (p.isActive ? 'Active' : 'Inactive')}
+                        </span>
+                      </div>
+                      <div
+                        className={`text-2xl font-extrabold font-mono-num ${
+                          meta.highlight ? 'text-white' : 'text-[#132B67] dark:text-sky-300'
+                        }`}
+                      >
+                        {formatMoney(p.price, p.currency)}
+                      </div>
+                      {meta.savingsLabel && (
+                        <div
+                          className={`text-[11px] font-semibold ${
+                            meta.highlight ? 'text-amber-300' : 'text-emerald-700 dark:text-emerald-400'
+                          }`}
+                        >
+                          {meta.savingsLabel}
+                        </div>
+                      )}
+                      <div className={`text-xs ${meta.highlight ? 'text-sky-100' : 'text-slate-500'}`}>
+                        {p.durationDays} days · Max {p.maxEmployees} staff · Max {p.maxProducts} products
+                      </div>
+                      <p className={`text-xs ${meta.highlight ? 'text-sky-100/90' : 'text-slate-600 dark:text-slate-300'}`}>
+                        {p.description}
+                      </p>
+                    </div>
+
+                    <div
+                      className={`flex items-center gap-2 pt-3 border-t ${
+                        meta.highlight ? 'border-white/15' : 'border-slate-100 dark:border-slate-800'
                       }`}
                     >
-                      {p.isActive ? 'Active' : 'Inactive'}
-                    </span>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setEditingPlan(existsInDb ? p : null);
+                          setPlanForm({
+                            name: p.name,
+                            billingCycle: p.billingCycle,
+                            price: String(p.price),
+                            currency: p.currency,
+                            durationDays: String(p.durationDays),
+                            trialDays: String(p.trialDays ?? 14),
+                            maxProducts: String(p.maxProducts),
+                            maxEmployees: String(p.maxEmployees),
+                            description: p.description,
+                            featuresText: (p.features || []).join('\n'),
+                            isActive: p.isActive,
+                          });
+                          setShowPlanModal(true);
+                        }}
+                        className={`flex-1 py-1.5 text-xs font-semibold rounded-lg ${
+                          meta.highlight
+                            ? 'bg-white text-[#0A1F44] hover:bg-sky-50'
+                            : 'text-[#132B67] dark:text-sky-300 bg-sky-50 dark:bg-sky-950/60'
+                        }`}
+                      >
+                        Edit
+                      </button>
+                      {existsInDb && (
+                        <button
+                          type="button"
+                          onClick={async () => {
+                            await toggleSubscriptionPlan(p.id, !p.isActive);
+                            await loadAll();
+                          }}
+                          className={`flex-1 py-1.5 text-xs font-semibold rounded-lg ${
+                            meta.highlight
+                              ? 'bg-white/15 text-white hover:bg-white/25'
+                              : 'text-slate-600 dark:text-slate-300 bg-slate-100 dark:bg-slate-800'
+                          }`}
+                        >
+                          {p.isActive ? 'Disable' : 'Enable'}
+                        </button>
+                      )}
+                    </div>
                   </div>
-                  <div className="text-xl font-extrabold font-mono-num text-[#132B67] dark:text-sky-300">
-                    {formatMoney(p.price, p.currency)}
-                  </div>
-                  <div className="text-xs text-slate-500">
-                    {p.durationDays} days · Max {p.maxEmployees} staff · Max {p.maxProducts} products
-                  </div>
-                  <p className="text-xs text-slate-600 dark:text-slate-300">{p.description}</p>
-                </div>
+                );
+              })}
+            </div>
 
-                <div className="flex items-center gap-2 pt-3 border-t border-slate-100 dark:border-slate-800">
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setEditingPlan(p);
-                      setPlanForm({
-                        name: p.name,
-                        billingCycle: p.billingCycle,
-                        price: String(p.price),
-                        currency: p.currency,
-                        durationDays: String(p.durationDays),
-                        trialDays: String(p.trialDays ?? 0),
-                        maxProducts: String(p.maxProducts),
-                        maxEmployees: String(p.maxEmployees),
-                        description: p.description,
-                        featuresText: (p.features || []).join('\n'),
-                        isActive: p.isActive,
-                      });
-                      setShowPlanModal(true);
-                    }}
-                    className="flex-1 py-1.5 text-xs font-semibold text-[#132B67] dark:text-sky-300 bg-sky-50 dark:bg-sky-950/60 rounded-lg"
-                  >
-                    Edit
-                  </button>
-                  <button
-                    type="button"
-                    onClick={async () => {
-                      await toggleSubscriptionPlan(p.id, !p.isActive);
-                      await loadAll();
-                    }}
-                    className="flex-1 py-1.5 text-xs font-semibold text-slate-600 dark:text-slate-300 bg-slate-100 dark:bg-slate-800 rounded-lg"
-                  >
-                    {p.isActive ? 'Disable' : 'Enable'}
-                  </button>
+            {archivedOrOtherPlans.length > 0 && (
+              <div className="pt-2 space-y-2.5">
+                <div className="text-xs font-bold uppercase tracking-wider text-slate-500">
+                  Archived / Legacy Plans ({archivedOrOtherPlans.length})
+                </div>
+                <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-3">
+                  {archivedOrOtherPlans.map((p) => (
+                    <div
+                      key={p.id}
+                      className="bg-slate-50 dark:bg-slate-900/60 border border-slate-200 dark:border-slate-800 rounded-xl p-4 flex flex-col justify-between gap-3 opacity-80"
+                    >
+                      <div className="space-y-1">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-xs font-bold text-slate-700 dark:text-slate-200 truncate">
+                            {p.name}
+                          </span>
+                          <span className="px-2 py-0.5 text-[10px] font-bold uppercase rounded bg-slate-200 dark:bg-slate-800 text-slate-600 dark:text-slate-400">
+                            {p.isActive ? 'Active' : 'Archived'}
+                          </span>
+                        </div>
+                        <div className="text-sm font-bold font-mono-num text-slate-600 dark:text-slate-300">
+                          {formatMoney(p.price, p.currency)} · {p.durationDays}d
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={async () => {
+                          await toggleSubscriptionPlan(p.id, !p.isActive);
+                          await loadAll();
+                        }}
+                        className="w-full py-1.5 text-[11px] font-semibold text-slate-600 dark:text-slate-300 bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-lg"
+                      >
+                        {p.isActive ? 'Archive' : 'Re-enable'}
+                      </button>
+                    </div>
+                  ))}
                 </div>
               </div>
-            ))}
+            )}
           </div>
-        </div>
-      )}
+        );
+      })()}
 
       {/* TAB 4: SUBSCRIPTION PAYMENTS */}
       {activeTab === 'payments' && (

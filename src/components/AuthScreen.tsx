@@ -247,10 +247,18 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
       const code = (err as { code?: string })?.code || '';
       const msg = err instanceof Error ? err.message : 'Authentication error.';
       if (code === 'auth/email-already-in-use' || msg.includes('email-already-in-use')) {
-        setEmailAlreadyInUse(true);
-        setError(
-          `An account with ${email.trim()} already exists. Please sign in with your existing account instead of creating a new one.`
-        );
+        // Already-registered user: attempt direct sign-in with the credentials they entered
+        try {
+          await signInWithEmailOrPhone(email, password);
+          return;
+        } catch {
+          setEmailAlreadyInUse(true);
+          setMode('signin');
+          setInfo(
+            `An account with ${email.trim()} is already registered. Enter your existing password to enter directly, or use Forgot password.`
+          );
+          setError('');
+        }
       } else if (
         code === 'auth/invalid-credential' ||
         code === 'auth/wrong-password' ||
