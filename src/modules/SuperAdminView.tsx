@@ -60,6 +60,10 @@ import {
   updateSubscriptionPlan,
 } from '../lib/firestoreService';
 import {
+  calculateSubscriptionPeriod,
+  resolvePlanDurationDays,
+} from '../lib/subscriptionPackages';
+import {
   compressImageToDataUrl,
   formatDate,
   formatDateTime,
@@ -168,7 +172,7 @@ export function SuperAdminView({ onEnteredSupportShop }: { onEnteredSupportShop?
   const [planForm, setPlanForm] = useState({
     name: '',
     billingCycle: 'monthly' as BillingCycle,
-    price: '50000',
+    price: '49900',
     currency: 'TZS',
     durationDays: '30',
     trialDays: '14',
@@ -390,7 +394,10 @@ export function SuperAdminView({ onEnteredSupportShop }: { onEnteredSupportShop?
     setBanner(null);
     try {
       await seedDefaultSubscriptionPlans();
-      setBanner({ type: 'success', text: 'Seeded Monthly, Quarterly, Semi-Annual, and Annual TZ plans.' });
+      setBanner({
+        type: 'success',
+        text: 'Synced the 4 official packages: 1 Month (TZS 49,900), 3 Months (TZS 119,000), 6 Months (TZS 249,000), and 1 Year (TZS 499,000).',
+      });
       await loadAll();
     } catch (err) {
       setBanner({ type: 'error', text: err instanceof Error ? err.message : 'Seeding failed.' });
@@ -404,16 +411,17 @@ export function SuperAdminView({ onEnteredSupportShop }: { onEnteredSupportShop?
     setBanner(null);
     try {
       const plan = plans.find((p) => p.id === pay.planId);
+      const durationDays = resolvePlanDurationDays(pay, plans);
       await reviewSubscriptionPayment(
         pay,
         decision,
         reviewNotes[pay.id] || (decision === 'approved' ? 'Verified and extended.' : 'Payment could not be verified.'),
-        plan?.durationDays || 30,
+        durationDays,
         plan?.maxEmployees
       );
       setBanner({
         type: 'success',
-        text: `${decision === 'approved' ? 'Approved' : 'Rejected'} payment ${pay.transactionReference} for ${pay.tenantName}.`,
+        text: `${decision === 'approved' ? `Approved (${durationDays} days)` : 'Rejected'} payment ${pay.transactionReference} for ${pay.tenantName}.`,
       });
       await loadAll();
     } catch (err) {
@@ -976,7 +984,7 @@ export function SuperAdminView({ onEnteredSupportShop }: { onEnteredSupportShop?
                 className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-[#132B67] dark:text-sky-300 bg-sky-50 dark:bg-sky-950/60 border border-sky-200 dark:border-sky-800 rounded-xl"
               >
                 <Sparkles className="w-3.5 h-3.5" />
-                Seed Standard TZ Plans
+                Sync Official 4 Packages
               </button>
               <button
                 type="button"
@@ -985,7 +993,7 @@ export function SuperAdminView({ onEnteredSupportShop }: { onEnteredSupportShop?
                   setPlanForm({
                     name: '',
                     billingCycle: 'monthly',
-                    price: '50000',
+                    price: '49900',
                     currency: 'TZS',
                     durationDays: '30',
                     trialDays: '14',
@@ -1095,13 +1103,31 @@ export function SuperAdminView({ onEnteredSupportShop }: { onEnteredSupportShop?
                   </td>
                 </tr>
               ) : (
-                payments.map((pay) => (
+                payments.map((pay) => {
+                  const targetTenant = tenants.find((t) => t.id === pay.tenantId);
+                  const durDays = resolvePlanDurationDays(pay, plans);
+                  const preview =
+                    pay.status === 'pending'
+                      ? calculateSubscriptionPeriod({
+                          existingStatus: targetTenant?.subscriptionStatus,
+                          existingExpiresAt: targetTenant?.subscriptionExpiresAt,
+                          durationDays: durDays,
+                        })
+                      : null;
+                  return (
                   <tr key={pay.id}>
                     <td className="py-3 px-3 text-xs text-slate-500 whitespace-nowrap">{formatDateTime(pay.createdAt)}</td>
                     <td className="py-3 px-3 font-semibold text-slate-900 dark:text-white">{pay.tenantName}</td>
                     <td className="py-3 px-3">
                       <div className="font-semibold">{pay.planName}</div>
-                      <div className="font-mono-num text-xs text-slate-500">{formatMoney(pay.amount, pay.currency)}</div>
+                      <div className="font-mono-num text-xs text-slate-500">
+                        {formatMoney(pay.amount, pay.currency)} · {durDays}d
+                      </div>
+                      {preview && (
+                        <div className="text-[10px] font-mono-num text-emerald-700 dark:text-emerald-400 mt-0.5">
+                          On approval: {preview.startDate.toISOString().slice(0, 10)} → {preview.expiryDate.toISOString().slice(0, 10)}
+                        </div>
+                      )}
                     </td>
                     <td className="py-3 px-3 font-mono-num text-xs">{pay.transactionReference}</td>
                     <td className="py-3 px-3">
@@ -1165,7 +1191,8 @@ export function SuperAdminView({ onEnteredSupportShop }: { onEnteredSupportShop?
                       )}
                     </td>
                   </tr>
-                ))
+                  );
+                })
               )}
             </tbody>
           </table>

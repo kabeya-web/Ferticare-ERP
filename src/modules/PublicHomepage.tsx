@@ -61,6 +61,7 @@ import {
 } from '../lib/cartStorage';
 import { listAllPublicMarketplaceProducts } from '../lib/firestoreService';
 import { formatMoney, isSafeMediaUrl } from '../lib/format';
+import { getPackageMetadata, resolveOfficialSubscriptionPlans } from '../lib/subscriptionPackages';
 import {
   DEFAULT_PUBLIC_SITE_CONTENT,
   DEFAULT_SITE_FAQS,
@@ -1353,62 +1354,148 @@ export const PublicHomepage: React.FC<PublicHomepageProps> = ({
         {/* 10. Subscription Packages & FAQ */}
         <section id="vifurushi" className="py-14 sm:py-16 bg-white border-b border-slate-200">
           <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 space-y-12">
-            {plansLoaded && plans.length > 0 && (
+            {plansLoaded && (
               <div className="space-y-6">
-                <div className="space-y-1.5 border-b border-slate-200 pb-5">
-                  <div className="text-xs font-bold uppercase tracking-widest text-[#1EB53A]">
-                    {lang === 'sw' ? 'Vifurushi vya Matumizi kwa Maduka' : 'Shop Subscription Plans'}
-                  </div>
-                  <h2 className="text-2xl sm:text-3xl font-extrabold text-[#0A1F44]">
-                    {lang === 'sw' ? 'Vifurushi Rasmi vya Huduma' : 'Official Service Packages'}
-                  </h2>
-                </div>
-                <div className="grid grid-cols-1 md:grid-cols-3 gap-5">
-                  {plans.map((plan) => (
-                    <div
-                      key={plan.id}
-                      className="bg-[#F8FAFC] border border-slate-200 rounded-xl p-6 flex flex-col justify-between space-y-5"
-                    >
-                      <div className="space-y-3">
-                        <h3 className="text-lg font-extrabold text-[#0A1F44]">{plan.name}</h3>
-                        <div className="flex items-baseline gap-1.5">
-                          <span className="text-2xl font-extrabold font-mono-num text-[#0A1F44]">
-                            {formatMoney(plan.price, plan.currency || 'TZS')}
-                          </span>
-                          <span className="text-xs text-slate-500">
-                            {BILLING_CYCLE_LABELS[plan.billingCycle]?.[lang] || ''}
-                          </span>
-                        </div>
-                        {plan.description && (
-                          <p className="text-xs text-slate-600">{plan.description}</p>
-                        )}
-                        <ul className="space-y-2 pt-2 border-t border-slate-200 text-xs text-slate-700">
-                          {(plan.features || []).slice(0, 6).map((feat, idx) => (
-                            <li key={idx} className="flex items-start gap-2">
-                              <Check className="w-4 h-4 text-[#1EB53A] shrink-0 mt-0.5" />
-                              <span>{feat}</span>
-                            </li>
-                          ))}
-                        </ul>
-                      </div>
-                      <div className="flex gap-2">
-                        <button
-                          type="button"
-                          onClick={onOpenRegister}
-                          className="flex-1 py-2.5 text-xs font-bold text-white bg-[#0A1F44] hover:bg-[#132B67] rounded-lg"
-                        >
-                          {lang === 'sw' ? 'Jisajili Sasa' : 'Get Started'}
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => handlePricingContactClick(plan.name)}
-                          className="px-3 py-2.5 text-xs font-bold text-[#0A1F44] border border-slate-300 hover:bg-slate-100 rounded-lg"
-                        >
-                          {lang === 'sw' ? 'Uliza' : 'Inquire'}
-                        </button>
-                      </div>
+                <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-3 border-b border-slate-200 pb-5">
+                  <div className="space-y-1.5">
+                    <div className="text-xs font-bold uppercase tracking-widest text-[#1EB53A]">
+                      {lang === 'sw' ? 'Vifurushi vya Matumizi kwa Maduka' : 'Shop Subscription Packages'}
                     </div>
-                  ))}
+                    <h2 className="text-2xl sm:text-3xl font-extrabold text-[#0A1F44]">
+                      {lang === 'sw' ? 'Vifurushi Rasmi vya Huduma' : 'Official Subscription Packages'}
+                    </h2>
+                  </div>
+                  <div className="text-xs font-semibold text-slate-600">
+                    {lang === 'sw'
+                      ? 'Majaribio ya siku 14 bure kwa kila duka jipya'
+                      : 'Includes a 14-day free trial for every new shop'}
+                  </div>
+                </div>
+                <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-5">
+                  {resolveOfficialSubscriptionPlans(plans).map((plan) => {
+                    const meta = getPackageMetadata(plan);
+                    const isFeatured = Boolean(meta.highlight);
+                    return (
+                      <div
+                        key={plan.id}
+                        className={`rounded-xl p-6 flex flex-col justify-between space-y-5 border transition-shadow ${
+                          isFeatured
+                            ? 'bg-[linear-gradient(155deg,#0A1F44_0%,#132B67_60%,#14548F_100%)] text-white border-[#0A1F44] shadow-md'
+                            : 'bg-[#F8FAFC] border-slate-200 hover:shadow-sm'
+                        }`}
+                      >
+                        <div className="space-y-3">
+                          <div className="flex items-start justify-between gap-2">
+                            <div>
+                              <div
+                                className={`text-[10px] font-bold uppercase tracking-wider ${
+                                  isFeatured ? 'text-sky-200' : 'text-slate-500'
+                                }`}
+                              >
+                                {meta.durationLabel}
+                              </div>
+                              <h3
+                                className={`text-lg font-extrabold mt-0.5 ${
+                                  isFeatured ? 'text-white' : 'text-[#0A1F44]'
+                                }`}
+                              >
+                                {plan.name}
+                              </h3>
+                            </div>
+                            {meta.badge && (
+                              <span
+                                className={`px-2 py-0.5 text-[10px] font-bold uppercase rounded ${
+                                  isFeatured
+                                    ? 'bg-amber-400 text-slate-950'
+                                    : 'bg-emerald-100 text-emerald-800'
+                                }`}
+                              >
+                                {meta.badge}
+                              </span>
+                            )}
+                          </div>
+                          <div>
+                            <div className="flex items-baseline gap-1.5">
+                              <span
+                                className={`text-2xl font-extrabold font-mono-num ${
+                                  isFeatured ? 'text-white' : 'text-[#0A1F44]'
+                                }`}
+                              >
+                                {formatMoney(plan.price, plan.currency || 'TZS')}
+                              </span>
+                            </div>
+                            <div
+                              className={`text-[11px] font-mono-num ${
+                                isFeatured ? 'text-sky-200' : 'text-slate-500'
+                              }`}
+                            >
+                              {BILLING_CYCLE_LABELS[plan.billingCycle]?.[lang] || `${plan.durationDays} days`}
+                            </div>
+                            {meta.savingsLabel && (
+                              <div
+                                className={`text-[11px] font-semibold mt-1 ${
+                                  isFeatured ? 'text-amber-300' : 'text-emerald-700'
+                                }`}
+                              >
+                                {meta.savingsLabel}
+                              </div>
+                            )}
+                          </div>
+                          {plan.description && (
+                            <p
+                              className={`text-xs ${
+                                isFeatured ? 'text-sky-100/90' : 'text-slate-600'
+                              }`}
+                            >
+                              {plan.description}
+                            </p>
+                          )}
+                          <ul
+                            className={`space-y-2 pt-2 border-t text-xs ${
+                              isFeatured
+                                ? 'border-white/15 text-sky-50'
+                                : 'border-slate-200 text-slate-700'
+                            }`}
+                          >
+                            {(plan.features || []).slice(0, 6).map((feat, idx) => (
+                              <li key={idx} className="flex items-start gap-2">
+                                <Check
+                                  className={`w-4 h-4 shrink-0 mt-0.5 ${
+                                    isFeatured ? 'text-amber-300' : 'text-[#1EB53A]'
+                                  }`}
+                                />
+                                <span>{feat}</span>
+                              </li>
+                            ))}
+                          </ul>
+                        </div>
+                        <div className="flex gap-2">
+                          <button
+                            type="button"
+                            onClick={onOpenRegister}
+                            className={`flex-1 py-2.5 text-xs font-bold rounded-lg transition-colors ${
+                              isFeatured
+                                ? 'bg-white text-[#0A1F44] hover:bg-sky-50'
+                                : 'text-white bg-[#0A1F44] hover:bg-[#132B67]'
+                            }`}
+                          >
+                            {lang === 'sw' ? 'Chagua Kifurushi' : 'Select Package'}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => handlePricingContactClick(plan.name)}
+                            className={`px-3 py-2.5 text-xs font-bold border rounded-lg transition-colors ${
+                              isFeatured
+                                ? 'text-white border-white/30 hover:bg-white/10'
+                                : 'text-[#0A1F44] border-slate-300 hover:bg-slate-100'
+                            }`}
+                          >
+                            {lang === 'sw' ? 'Uliza' : 'Inquire'}
+                          </button>
+                        </div>
+                      </div>
+                    );
+                  })}
                 </div>
               </div>
             )}

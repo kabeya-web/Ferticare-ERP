@@ -4411,66 +4411,58 @@ export async function updateSubscriptionPlan(
 }
 
 export async function seedDefaultSubscriptionPlans(): Promise<void> {
-  const defaults: Array<Parameters<typeof createSubscriptionPlan>[0]> = [
-    {
-      name: 'Monthly',
-      billingCycle: 'monthly',
-      price: 50000,
-      currency: 'TZS',
-      durationDays: 30,
-      trialDays: 14,
-      maxProducts: 500,
-      maxEmployees: 5,
-      maxUsers: 6,
-      features: ['Full POS & Sales', 'Inventory & Expiry Alerts', 'Customer Care & Debts', 'Marketplace Storefront'],
-      description: 'Flexible monthly access for pharmacies and fertility clinics.',
-      isActive: true,
-    },
-    {
-      name: 'Quarterly',
-      billingCycle: 'quarterly',
-      price: 150000,
-      currency: 'TZS',
-      durationDays: 90,
-      trialDays: 14,
-      maxProducts: 1500,
-      maxEmployees: 10,
-      maxUsers: 11,
-      features: ['All Monthly features', 'SMS Campaigns & Follow-ups', 'Akiba & Investment Tracking', 'Priority Support'],
-      description: '3-month billing plan for growing pharmacies.',
-      isActive: true,
-    },
-    {
-      name: 'Semi-Annual',
-      billingCycle: 'semi_annual',
-      price: 300000,
-      currency: 'TZS',
-      durationDays: 180,
-      trialDays: 14,
-      maxProducts: 5000,
-      maxEmployees: 20,
-      maxUsers: 21,
-      features: ['All Quarterly features', 'Up to 20 staff accounts', 'Advanced Financial Reports', 'Full Audit Trail'],
-      description: '6-month plan built for busy multi-staff clinics and pharmacies.',
-      isActive: true,
-    },
-    {
-      name: 'Annual',
-      billingCycle: 'annual',
-      price: 600000,
-      currency: 'TZS',
-      durationDays: 365,
-      trialDays: 14,
-      maxProducts: 20000,
-      maxEmployees: 50,
-      maxUsers: 51,
-      features: ['All ERP modules unlocked', 'Up to 50 staff accounts', 'Verified Marketplace priority', 'Dedicated onboarding'],
-      description: 'Full-year enterprise subscription for pharmacies and clinics.',
-      isActive: true,
-    },
-  ];
-  for (const plan of defaults) {
-    await createSubscriptionPlan(plan);
+  const { OFFICIAL_SUBSCRIPTION_PACKAGES } = await import('./subscriptionPackages');
+  const existing = await listSubscriptionPlans(true);
+  const existingById = new Map(existing.map((p) => [p.id, p]));
+
+  // Upsert the 4 canonical packages with deterministic IDs so re-running never creates duplicates
+  for (const pkg of OFFICIAL_SUBSCRIPTION_PACKAGES) {
+    const path = `subscriptionPlans/${pkg.id}`;
+    try {
+      const prev = existingById.get(pkg.id);
+      const clampedFields = {
+        name: clampStr(pkg.name, 80),
+        billingCycle: pkg.billingCycle,
+        price: clampNonNeg(pkg.price),
+        currency: clampStr(pkg.currency, FIELD_LIMITS.CURRENCY_MAX),
+        durationDays: Math.max(1, Math.min(3650, Math.round(pkg.durationDays))),
+        trialDays: Math.max(0, Math.min(90, Math.round(pkg.trialDays))),
+        maxProducts: Math.max(1, Math.min(500000, Math.round(pkg.maxProducts))),
+        maxEmployees: Math.max(1, Math.min(500, Math.round(pkg.maxEmployees))),
+        maxUsers: Math.max(1, Math.min(500, Math.round(pkg.maxUsers))),
+        features: pkg.features.slice(0, 20).map((f) => clampStr(f, 160)),
+        description: clampStr(pkg.description, FIELD_LIMITS.NOTES_MAX),
+        isActive: true,
+        updatedAt: serverTimestamp(),
+      };
+      if (prev) {
+        await updateDoc(doc(db, 'subscriptionPlans', pkg.id), clampedFields);
+      } else {
+        await setDoc(doc(db, 'subscriptionPlans', pkg.id), {
+          ...clampedFields,
+          createdAt: serverTimestamp(),
+        });
+      }
+    } catch (err) {
+      handleFirestoreError(err, OperationType.WRITE, path);
+    }
+  }
+
+  // Deactivate legacy seeded plans (50k/150k/300k/600k) so shop owners see the clean 4 official packages
+  const legacyPrices: Record<string, number> = {
+    monthly: 50000,
+    quarterly: 150000,
+    semi_annual: 300000,
+    annual: 600000,
+  };
+  const canonicalIds = new Set(OFFICIAL_SUBSCRIPTION_PACKAGES.map((p) => p.id));
+  for (const oldPlan of existing) {
+    if (!canonicalIds.has(oldPlan.id) && oldPlan.isActive && legacyPrices[oldPlan.billingCycle] === oldPlan.price) {
+      await updateDoc(doc(db, 'subscriptionPlans', oldPlan.id), {
+        isActive: false,
+        updatedAt: serverTimestamp(),
+      }).catch(() => {});
+    }
   }
 }
 
@@ -4547,11 +4539,16 @@ export async function reviewSubscriptionPayment(
   payment: SubscriptionPayment,
   decision: 'approved' | 'rejected',
   adminNotes: string,
-  planDurationDays = 30,
+  planDurationDays?: number,
   planMaxEmployees?: number
 ): Promise<void> {
   const user = auth.currentUser;
   if (!user) throw new Error('Not signed in');
+  const { calculateSubscriptionPeriod, resolvePlanDurationDays } = await import('./subscriptionPackages');
+  const resolvedDurationDays =
+    planDurationDays && planDurationDays > 0
+      ? planDurationDays
+      : resolvePlanDurationDays(payment);
   const path = `subscriptionPayments/${payment.id}`;
   try {
     const batch = writeBatch(db);
@@ -4566,18 +4563,20 @@ export async function reviewSubscriptionPayment(
       const tenantSnap = await getDoc(doc(db, 'tenants', payment.tenantId));
       const existingData = tenantSnap.exists() ? tenantSnap.data() : {};
       const existingStatus = existingData.subscriptionStatus as SubscriptionStatus | undefined;
-      const existingExp =
-        existingStatus === 'active'
-          ? (existingData.subscriptionExpiresAt as Timestamp | undefined)?.toDate()?.getTime() ?? Date.now()
-          : Date.now();
-      const baseMs = Math.max(Date.now(), existingExp);
-      const nextExpiryDate = new Date(baseMs + planDurationDays * 86_400_000);
-      const nextExpiry = Timestamp.fromDate(nextExpiryDate);
+      const existingExp = existingData.subscriptionExpiresAt as Timestamp | undefined;
+      const { startDate, expiryDate } = calculateSubscriptionPeriod({
+        approvalDate: new Date(),
+        existingStatus,
+        existingExpiresAt: existingExp,
+        durationDays: resolvedDurationDays,
+      });
+      const nextExpiry = Timestamp.fromDate(expiryDate);
+      const nextExpiryDate = expiryDate;
       const tenantPatch: Record<string, unknown> = {
         subscriptionPlanId: payment.planId,
         subscriptionPlanName: payment.planName,
         subscriptionStatus: 'active',
-        subscriptionStartAt: serverTimestamp(),
+        subscriptionStartAt: Timestamp.fromDate(startDate),
         subscriptionExpiresAt: nextExpiry,
         updatedAt: serverTimestamp(),
       };

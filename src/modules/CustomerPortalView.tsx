@@ -4,6 +4,7 @@ import {
   BadgeCheck,
   CheckCircle2,
   Clock,
+  CreditCard,
   Download,
   FileUp,
   MapPin,
@@ -20,6 +21,7 @@ import {
   Wallet,
   X,
 } from 'lucide-react';
+import { BankStylePatientCard, PatientCardModal } from '../components/BankStylePatientCard';
 import { ErpEmptyState } from '../components/ErpUi';
 import { useAuth } from '../contexts/AuthContext';
 import {
@@ -74,6 +76,10 @@ export const CustomerPortalView: React.FC<CustomerPortalViewProps> = ({ onBackTo
   const [viewTab, setViewTab] = useState<'marketplace' | 'my_orders' | 'payment_history' | 'medical_records'>('marketplace');
   const [selectedShop, setSelectedShop] = useState<Tenant | null>(null);
   const [receiptOrder, setReceiptOrder] = useState<CustomerOrder | null>(null);
+  const [portalCardTarget, setPortalCardTarget] = useState<{
+    patient: PatientRecord;
+    tenant: Pick<Tenant, 'id' | 'name' | 'logoUrl' | 'phone' | 'address' | 'businessType'>;
+  } | null>(null);
   const [myMedical, setMyMedical] = useState<{
     patients: Array<PatientRecord & { facilityName: string }>;
     appointments: Array<AppointmentQueueItem & { facilityName: string }>;
@@ -894,7 +900,46 @@ export const CustomerPortalView: React.FC<CustomerPortalViewProps> = ({ onBackTo
               />
             </div>
           ) : (
-            <div className="grid grid-cols-1 lg:grid-cols-2 gap-5 text-xs">
+            <div className="space-y-5">
+              {myMedical.patients.length > 0 && (
+                <div className="space-y-3">
+                  <div className="flex items-center justify-between">
+                    <h4 className="text-sm font-bold text-slate-900 dark:text-white flex items-center gap-2">
+                      <CreditCard className="w-4 h-4 text-[#132B67] dark:text-sky-400" />
+                      My Digital Patient Cards ({myMedical.patients.length})
+                    </h4>
+                    <span className="text-[11px] text-slate-500">
+                      Tap a card to view back details or print
+                    </span>
+                  </div>
+                  <div className="grid grid-cols-1 md:grid-cols-2 gap-5">
+                    {myMedical.patients.map((pat) => {
+                      const matchedFacility = shops.find((s) => s.id === pat.tenantId);
+                      const cardTenant: Pick<
+                        Tenant,
+                        'id' | 'name' | 'logoUrl' | 'phone' | 'address' | 'businessType'
+                      > = matchedFacility || {
+                        id: pat.tenantId,
+                        name: pat.facilityName,
+                        logoUrl: '',
+                        phone: '',
+                        address: '',
+                        businessType: 'clinic',
+                      };
+                      return (
+                        <BankStylePatientCard
+                          key={pat.id}
+                          patient={pat}
+                          tenant={cardTenant}
+                          onClick={() => setPortalCardTarget({ patient: pat, tenant: cardTenant })}
+                        />
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+
+              <div className="grid grid-cols-1 lg:grid-cols-2 gap-5 text-xs">
               <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-5 space-y-3">
                 <h4 className="font-bold text-slate-900 dark:text-white">My Appointments ({myMedical.appointments.length})</h4>
                 {myMedical.appointments.length === 0 ? (
@@ -961,8 +1006,17 @@ export const CustomerPortalView: React.FC<CustomerPortalViewProps> = ({ onBackTo
                 )}
               </div>
             </div>
+            </div>
           )}
         </div>
+      )}
+
+      {portalCardTarget && (
+        <PatientCardModal
+          patient={portalCardTarget.patient}
+          tenant={portalCardTarget.tenant}
+          onClose={() => setPortalCardTarget(null)}
+        />
       )}
 
       {/* CUSTOMER RECEIPT PREVIEW / PRINT / DOWNLOAD MODAL (Customer-safe: ZERO buying prices/profit) */}

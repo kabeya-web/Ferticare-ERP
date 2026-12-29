@@ -3,6 +3,7 @@ import {
   AlertTriangle,
   CheckCircle2,
   ClipboardList,
+  CreditCard,
   Edit3,
   PackageCheck,
   Pill,
@@ -22,6 +23,7 @@ import {
 } from '../lib/healthcareService';
 import { checkMedicineDispenseSafety } from '../lib/healthcareEngines';
 import { formatMoney, todayIsoDate } from '../lib/format';
+import { BankStylePatientCard, PatientCardModal } from '../components/BankStylePatientCard';
 import { ErpEmptyState, ErpPageHero, ErpStatCard } from '../components/ErpUi';
 import type {
   PatientRecord,
@@ -46,7 +48,7 @@ interface PharmacyDispensingViewProps {
   onRefresh: () => void;
 }
 
-type PharmacyTab = 'queue' | 'history' | 'purchase_orders' | 'expiry_watch';
+type PharmacyTab = 'queue' | 'patient_cards' | 'history' | 'purchase_orders' | 'expiry_watch';
 
 export const PharmacyDispensingView: React.FC<PharmacyDispensingViewProps> = ({
   tenant,
@@ -69,6 +71,7 @@ export const PharmacyDispensingView: React.FC<PharmacyDispensingViewProps> = ({
   // Dispense Modal State
   const [dispenseRx, setDispenseRx] = useState<PrescriptionRecord | null>(null);
   const [dispenseQtyMap, setDispenseQtyMap] = useState<Record<number, number>>({});
+  const [cardPatient, setCardPatient] = useState<PatientRecord | null>(null);
 
   // Modify Prescription Modal (Mandatory Reason)
   const [modifyRx, setModifyRx] = useState<PrescriptionRecord | null>(null);
@@ -113,6 +116,19 @@ export const PharmacyDispensingView: React.FC<PharmacyDispensingViewProps> = ({
   ]);
 
   const productMap = useMemo(() => new Map(products.map((p) => [p.id, p])), [products]);
+  const patientMap = useMemo(() => new Map(patients.map((p) => [p.id, p])), [patients]);
+
+  const filteredPatients = useMemo(() => {
+    const q = search.trim().toLowerCase();
+    if (!q) return patients;
+    return patients.filter(
+      (p) =>
+        p.fullName.toLowerCase().includes(q) ||
+        p.patientNumber.toLowerCase().includes(q) ||
+        (p.phone || '').toLowerCase().includes(q) ||
+        (p.insuranceMembershipNo || '').toLowerCase().includes(q)
+    );
+  }, [patients, search]);
 
   const expiryAlerts = useMemo(() => {
     const today = todayIsoDate();
@@ -399,6 +415,7 @@ export const PharmacyDispensingView: React.FC<PharmacyDispensingViewProps> = ({
         <div className="flex flex-wrap gap-2">
           {[
             { id: 'queue' as const, label: `Dispensing Queue (${queueRx.length})` },
+            { id: 'patient_cards' as const, label: `Patient Cards (${patients.length})` },
             { id: 'history' as const, label: `Dispensed History (${historyRx.length})` },
             { id: 'purchase_orders' as const, label: `Purchase Orders (${purchaseOrders.length})` },
             { id: 'expiry_watch' as const, label: `Expiry & Stock Watch (${expiryAlerts.expired.length + expiryAlerts.expiringSoon.length})` },
@@ -466,37 +483,51 @@ export const PharmacyDispensingView: React.FC<PharmacyDispensingViewProps> = ({
                       {rx.dispensedByName ? ` • Dispensed by: ${rx.dispensedByName}` : ''}
                     </p>
                   </div>
-                  {tab === 'queue' && canDispense && (
-                    <div className="flex flex-wrap gap-2">
-                      {rx.status === 'pending' && (
+                  <div className="flex flex-wrap items-center gap-2">
+                    {patientMap.get(rx.patientId) && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const found = patientMap.get(rx.patientId);
+                          if (found) setCardPatient(found);
+                        }}
+                        className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-slate-50 px-3 py-1.5 text-xs font-semibold text-[#132B67] hover:bg-slate-100"
+                      >
+                        <CreditCard className="h-3.5 w-3.5" /> Patient Card
+                      </button>
+                    )}
+                    {tab === 'queue' && canDispense && (
+                      <>
+                        {rx.status === 'pending' && (
+                          <button
+                            disabled={busy}
+                            onClick={() => handleVerifyRx(rx)}
+                            className="rounded-lg border border-blue-200 bg-blue-50 px-3 py-1.5 text-xs font-semibold text-blue-700 hover:bg-blue-100"
+                          >
+                            Verify Rx
+                          </button>
+                        )}
                         <button
                           disabled={busy}
-                          onClick={() => handleVerifyRx(rx)}
-                          className="rounded-lg border border-blue-200 bg-blue-50 px-3 py-1.5 text-xs font-semibold text-blue-700 hover:bg-blue-100"
+                          onClick={() => {
+                            setModifyRx(rx);
+                            setModifyItems(rx.items.map((i) => ({ ...i })));
+                            setModifyReason('');
+                          }}
+                          className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50"
                         >
-                          Verify Rx
+                          <Edit3 className="h-3.5 w-3.5" /> Modify (Audited)
                         </button>
-                      )}
-                      <button
-                        disabled={busy}
-                        onClick={() => {
-                          setModifyRx(rx);
-                          setModifyItems(rx.items.map((i) => ({ ...i })));
-                          setModifyReason('');
-                        }}
-                        className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50"
-                      >
-                        <Edit3 className="h-3.5 w-3.5" /> Modify (Audited)
-                      </button>
-                      <button
-                        disabled={busy}
-                        onClick={() => openDispenseModal(rx)}
-                        className="inline-flex items-center gap-1 rounded-lg bg-teal-600 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-teal-700"
-                      >
-                        <PackageCheck className="h-3.5 w-3.5" /> Dispense Medicines
-                      </button>
-                    </div>
-                  )}
+                        <button
+                          disabled={busy}
+                          onClick={() => openDispenseModal(rx)}
+                          className="inline-flex items-center gap-1 rounded-lg bg-teal-600 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-teal-700"
+                        >
+                          <PackageCheck className="h-3.5 w-3.5" /> Dispense Medicines
+                        </button>
+                      </>
+                    )}
+                  </div>
                 </div>
 
                 <div className="mt-3 overflow-x-auto">
@@ -565,6 +596,55 @@ export const PharmacyDispensingView: React.FC<PharmacyDispensingViewProps> = ({
                 )}
               </div>
             ))
+          )}
+        </div>
+      )}
+
+      {/* PATIENT CARDS (DISPENSARY BANK-STYLE CARDS) */}
+      {tab === 'patient_cards' && (
+        <div className="space-y-4">
+          {filteredPatients.length === 0 ? (
+            <ErpEmptyState
+              icon={<CreditCard className="h-8 w-8 text-slate-400" />}
+              title="No matching patient cards found"
+              description="Registered dispensary and clinic patients automatically receive a digital bank-style patient card with QR and barcode identification."
+            />
+          ) : (
+            <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-5">
+              {filteredPatients.map((p) => (
+                <BankStylePatientCard
+                  key={p.id}
+                  patient={p}
+                  tenant={tenant}
+                  onClick={() => setCardPatient(p)}
+                  actions={
+                    <>
+                      <button
+                        type="button"
+                        onClick={() => setCardPatient(p)}
+                        className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-[#132B67] hover:bg-[#0F2557] text-white text-[11px] font-semibold transition-colors"
+                      >
+                        <CreditCard className="w-3.5 h-3.5" />
+                        View / Print Card
+                      </button>
+                      {canDispense && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setRxPatientId(p.id);
+                            setNewRxOpen(true);
+                          }}
+                          className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-teal-600 hover:bg-teal-700 text-white text-[11px] font-semibold transition-colors"
+                        >
+                          <Plus className="w-3.5 h-3.5" />
+                          New Rx
+                        </button>
+                      )}
+                    </>
+                  }
+                />
+              ))}
+            </div>
           )}
         </div>
       )}
@@ -1095,6 +1175,15 @@ export const PharmacyDispensingView: React.FC<PharmacyDispensingViewProps> = ({
             </div>
           </form>
         </div>
+      )}
+
+      {/* PREMIUM BANK-STYLE PATIENT CARD MODAL */}
+      {cardPatient && (
+        <PatientCardModal
+          patient={cardPatient}
+          tenant={tenant}
+          onClose={() => setCardPatient(null)}
+        />
       )}
     </div>
   );

@@ -303,33 +303,97 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
 
   const cur = tenant.currency || 'TZS';
   const daysLeft = daysUntil(tenant.subscriptionExpiresAt);
+  const startIso = tenant.subscriptionStartAt?.toDate
+    ? tenant.subscriptionStartAt.toDate().toISOString().slice(0, 10)
+    : null;
   const expiryIso = tenant.subscriptionExpiresAt?.toDate
     ? tenant.subscriptionExpiresAt.toDate().toISOString().slice(0, 10)
     : '—';
+  const isSubExpiredOrSuspended =
+    tenant.subscriptionStatus === 'expired' ||
+    tenant.subscriptionStatus === 'suspended' ||
+    daysLeft <= 0;
+  const isSubExpiringSoon = !isSubExpiredOrSuspended && daysLeft <= 14;
+  const subStatusLabel =
+    tenant.subscriptionStatus === 'suspended'
+      ? 'Suspended'
+      : isSubExpiredOrSuspended
+        ? 'Expired'
+        : tenant.subscriptionStatus === 'trial'
+          ? '14-Day Free Trial'
+          : isSubExpiringSoon
+            ? 'Expiring Soon'
+            : 'Active Subscription';
 
   return (
     <div className="space-y-5 animate-erp-in">
-      {/* Subscription Renewal Banner (Matches Reference Screenshot) */}
-      {(daysLeft <= 14 || tenant.subscriptionStatus === 'expired' || tenant.subscriptionStatus === 'suspended') && (
-        <div className="bg-[#FDF3E3] dark:bg-amber-950/35 border border-[#F3C98B] dark:border-amber-800/60 rounded-xl px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-          <div className="flex items-center gap-2.5 text-[13.5px] font-medium text-[#1E293B] dark:text-amber-200">
-            <Clock className="w-4 h-4 text-[#D97706] dark:text-amber-400 shrink-0" />
-            <span>
-              {daysLeft <= 0
-                ? `Your ${tenant.subscriptionPlanName} access ends in 0 days (${expiryIso}). Renew to avoid interruption.`
-                : `Your ${tenant.subscriptionPlanName} access ends in ${daysLeft} ${daysLeft === 1 ? 'day' : 'days'} (${expiryIso}). Renew to avoid interruption.`}
-            </span>
-          </div>
-          <button
-            type="button"
-            onClick={() => onNavigate('subscription')}
-            className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-white bg-[#162C6B] hover:bg-[#0F265C] rounded-lg transition-colors self-start sm:self-auto whitespace-nowrap shadow-xs"
+      {/* Always-Visible Subscription Status & Expiry Strip */}
+      <div
+        className={`rounded-xl px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3 border ${
+          isSubExpiredOrSuspended
+            ? 'bg-rose-50 dark:bg-rose-950/40 border-rose-200 dark:border-rose-800/70'
+            : isSubExpiringSoon || tenant.subscriptionStatus === 'trial'
+              ? 'bg-[#FDF3E3] dark:bg-amber-950/35 border-[#F3C98B] dark:border-amber-800/60'
+              : 'bg-white dark:bg-slate-900 border-slate-200 dark:border-slate-800'
+        }`}
+      >
+        <div className="flex items-start sm:items-center gap-3 text-[13px]">
+          <div
+            className={`w-8 h-8 rounded-lg flex items-center justify-center shrink-0 ${
+              isSubExpiredOrSuspended
+                ? 'bg-rose-100 dark:bg-rose-900/60 text-rose-700 dark:text-rose-300'
+                : isSubExpiringSoon || tenant.subscriptionStatus === 'trial'
+                  ? 'bg-amber-100 dark:bg-amber-900/50 text-[#B45309] dark:text-amber-300'
+                  : 'bg-emerald-50 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300'
+            }`}
           >
-            Manage subscription
-            <ArrowRight className="w-3.5 h-3.5" />
-          </button>
+            {isSubExpiredOrSuspended || isSubExpiringSoon ? (
+              <Clock className="w-4 h-4" />
+            ) : (
+              <CreditCard className="w-4 h-4" />
+            )}
+          </div>
+          <div className="space-y-0.5">
+            <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5">
+              <span
+                className={`text-[11px] font-bold uppercase tracking-wider px-2 py-0.5 rounded ${
+                  isSubExpiredOrSuspended
+                    ? 'bg-rose-600 text-white'
+                    : isSubExpiringSoon || tenant.subscriptionStatus === 'trial'
+                      ? 'bg-amber-600 text-white'
+                      : 'bg-emerald-600 text-white'
+                }`}
+              >
+                {subStatusLabel}
+              </span>
+              <span className="font-bold text-slate-900 dark:text-white">
+                {tenant.subscriptionPlanName || '14-Day Free Trial'}
+              </span>
+              <span className="text-slate-400">·</span>
+              <span className="font-mono-num text-xs text-slate-700 dark:text-slate-300">
+                Expires <strong>{expiryIso}</strong> ({daysLeft <= 0 ? '0 days left' : `${daysLeft} ${daysLeft === 1 ? 'day' : 'days'} left`})
+              </span>
+            </div>
+            <div className="text-xs text-slate-600 dark:text-slate-400">
+              {isSubExpiredOrSuspended
+                ? 'Select a subscription package and submit payment proof for System Admin verification to restore full access.'
+                : isSubExpiringSoon || tenant.subscriptionStatus === 'trial'
+                  ? 'Choose a 1 Month, 3 Months, 6 Months, or 1 Year package anytime before expiry to avoid interruption.'
+                  : startIso
+                    ? `Active period started ${startIso}. Manage packages or renew early without losing remaining days.`
+                    : 'Your shop subscription is active. Manage packages or renew early anytime.'}
+            </div>
+          </div>
         </div>
-      )}
+        <button
+          type="button"
+          onClick={() => onNavigate('subscription')}
+          className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-white bg-[#162C6B] hover:bg-[#0F265C] rounded-lg transition-colors self-start sm:self-auto whitespace-nowrap shadow-xs"
+        >
+          {isSubExpiredOrSuspended || isSubExpiringSoon ? 'Renew / Packages' : 'Packages & Billing'}
+          <ArrowRight className="w-3.5 h-3.5" />
+        </button>
+      </div>
 
       {/* Executive Navy-to-Ocean-Blue Gradient Hero Banner */}
       <section className="rounded-[20px] bg-[linear-gradient(110deg,#0A1D4D_0%,#112F74_48%,#1465A8_100%)] text-white px-6 py-6 sm:px-8 sm:py-7 shadow-[0_14px_32px_-14px_rgba(10,29,77,0.42)]">

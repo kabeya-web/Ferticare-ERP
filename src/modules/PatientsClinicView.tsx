@@ -3,12 +3,16 @@ import {
   Activity,
   AlertTriangle,
   Calendar,
+  Camera,
   CheckCircle2,
   ClipboardList,
+  CreditCard,
   Edit3,
   FileText,
   FlaskConical,
   HeartPulse,
+  LayoutGrid,
+  List,
   Lock,
   MessageSquare,
   Pill,
@@ -22,6 +26,7 @@ import {
   UserPlus,
   X,
 } from 'lucide-react';
+import { BankStylePatientCard, PatientCardModal } from '../components/BankStylePatientCard';
 import { ErpEmptyState, ErpPageHero, ErpStatCard } from '../components/ErpUi';
 import {
   amendFinalizedConsultation,
@@ -46,7 +51,7 @@ import {
 } from '../lib/healthcareEngines';
 import { auth } from '../lib/firebase';
 import { generateRequestId, safeFetchJson } from '../lib/apiClient';
-import { formatMoney, todayIsoDate } from '../lib/format';
+import { compressImageToDataUrl, formatMoney, isSafeMediaUrl, todayIsoDate } from '../lib/format';
 import type {
   AppointmentQueueItem,
   AppointmentStatus,
@@ -126,6 +131,7 @@ export const PatientsClinicView: React.FC<PatientsClinicViewProps> = ({
   const departments = tenant.departments && tenant.departments.length > 0 ? tenant.departments : DEFAULT_DEPARTMENTS;
 
   const [tab, setTab] = useState<ClinicTab>('registry');
+  const [registryViewMode, setRegistryViewMode] = useState<'cards' | 'table'>('cards');
   const [search, setSearch] = useState('');
   const [queueDeptFilter, setQueueDeptFilter] = useState('all');
   const [busy, setBusy] = useState(false);
@@ -135,6 +141,8 @@ export const PatientsClinicView: React.FC<PatientsClinicViewProps> = ({
   const [patModalOpen, setPatModalOpen] = useState(false);
   const [editingPatient, setEditingPatient] = useState<PatientRecord | null>(null);
   const [pFullName, setPFullName] = useState('');
+  const [pPhotoUrl, setPPhotoUrl] = useState('');
+  const [uploadingPhoto, setUploadingPhoto] = useState(false);
   const [pDob, setPDob] = useState('');
   const [pSex, setPSex] = useState<PatientRecord['sex']>('female');
   const [pPhone, setPPhone] = useState('');
@@ -295,6 +303,7 @@ export const PatientsClinicView: React.FC<PatientsClinicViewProps> = ({
   const openRegisterPatient = () => {
     setEditingPatient(null);
     setPFullName('');
+    setPPhotoUrl('');
     setPDob('');
     setPSex('female');
     setPPhone('');
@@ -322,6 +331,7 @@ export const PatientsClinicView: React.FC<PatientsClinicViewProps> = ({
   const openEditPatient = (p: PatientRecord) => {
     setEditingPatient(p);
     setPFullName(p.fullName);
+    setPPhotoUrl(p.photoUrl || '');
     setPDob(p.dateOfBirth || '');
     setPSex(p.sex);
     setPPhone(p.phone || '');
@@ -346,6 +356,21 @@ export const PatientsClinicView: React.FC<PatientsClinicViewProps> = ({
     setPatModalOpen(true);
   };
 
+  const handlePatientPhotoUpload = async (file: File) => {
+    setUploadingPhoto(true);
+    try {
+      const dataUrl = await compressImageToDataUrl(file, 320, 0.8);
+      setPPhotoUrl(dataUrl);
+    } catch (err) {
+      setFeedback({
+        type: 'err',
+        text: err instanceof Error ? err.message : 'Could not process patient photo.',
+      });
+    } finally {
+      setUploadingPhoto(false);
+    }
+  };
+
   const handleSavePatient = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!canWrite || !canManagePatients || !pFullName.trim()) return;
@@ -355,6 +380,7 @@ export const PatientsClinicView: React.FC<PatientsClinicViewProps> = ({
       const selectedInsurer = insurers.find((ins) => ins.id === pInsurerId);
       const payload = {
         fullName: pFullName.trim(),
+        photoUrl: pPhotoUrl,
         dateOfBirth: pDob,
         sex: pSex,
         phone: pPhone.trim(),
@@ -1040,9 +1066,9 @@ export const PatientsClinicView: React.FC<PatientsClinicViewProps> = ({
         ))}
       </div>
 
-      {/* TAB 1: PATIENT REGISTRY */}
+      {/* TAB 1: PATIENT REGISTRY (Premium Bank-Style Patient Cards + Optional Table View) */}
       {tab === 'registry' && (
-        <div className="erp-card p-5 space-y-4">
+        <div className="erp-card p-5 space-y-5">
           <div className="flex flex-wrap items-center justify-between gap-3">
             <div className="relative flex-1 min-w-[240px]">
               <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
@@ -1054,23 +1080,99 @@ export const PatientsClinicView: React.FC<PatientsClinicViewProps> = ({
                 className="w-full pl-9 pr-3 py-2 text-xs bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl"
               />
             </div>
-            {canWrite && canManagePatients && (
-              <button
-                type="button"
-                onClick={openRegisterPatient}
-                className="px-3.5 py-2 rounded-xl bg-[#132B67] text-white text-xs font-semibold flex items-center gap-1.5 hover:bg-[#0E2152]"
-              >
-                <UserPlus className="w-3.5 h-3.5" /> New Patient
-              </button>
-            )}
+
+            <div className="flex items-center gap-2">
+              <div className="inline-flex items-center rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 p-0.5">
+                <button
+                  type="button"
+                  onClick={() => setRegistryViewMode('cards')}
+                  className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold transition-colors ${
+                    registryViewMode === 'cards'
+                      ? 'bg-[#132B67] text-white shadow-xs'
+                      : 'text-slate-600 dark:text-slate-300 hover:text-slate-900'
+                  }`}
+                >
+                  <LayoutGrid className="w-3.5 h-3.5" />
+                  Bank Cards
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setRegistryViewMode('table')}
+                  className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold transition-colors ${
+                    registryViewMode === 'table'
+                      ? 'bg-[#132B67] text-white shadow-xs'
+                      : 'text-slate-600 dark:text-slate-300 hover:text-slate-900'
+                  }`}
+                >
+                  <List className="w-3.5 h-3.5" />
+                  Table
+                </button>
+              </div>
+
+              {canWrite && canManagePatients && (
+                <button
+                  type="button"
+                  onClick={openRegisterPatient}
+                  className="px-3.5 py-2 rounded-xl bg-[#132B67] text-white text-xs font-semibold flex items-center gap-1.5 hover:bg-[#0E2152]"
+                >
+                  <UserPlus className="w-3.5 h-3.5" /> New Patient
+                </button>
+              )}
+            </div>
           </div>
 
           {filteredPatients.length === 0 ? (
             <ErpEmptyState
               icon={<UserPlus className="w-6 h-6" />}
               title="No patients registered yet"
-              description="Register your first patient to generate a unique Patient ID, printable electronic card, and unified medical record."
+              description="Register your first patient to generate a unique Patient ID, premium digital bank-style card with QR & barcode, and unified medical record."
             />
+          ) : registryViewMode === 'cards' ? (
+            <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-5">
+              {filteredPatients.map((p) => (
+                <BankStylePatientCard
+                  key={p.id}
+                  patient={p}
+                  tenant={tenant}
+                  onClick={() => setCardPatient(p)}
+                  actions={
+                    <>
+                      <button
+                        type="button"
+                        onClick={() => setCardPatient(p)}
+                        className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-[#132B67] hover:bg-[#0F2557] text-white text-[11px] font-semibold transition-colors"
+                      >
+                        <CreditCard className="w-3.5 h-3.5" />
+                        View / Print Card
+                      </button>
+                      <div className="flex items-center gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            handleSelectEmrPatient(p.id);
+                            setTab('emr');
+                          }}
+                          className="px-2.5 py-1.5 rounded-lg bg-sky-50 dark:bg-sky-950/40 text-sky-700 dark:text-sky-300 border border-sky-200 dark:border-sky-800 text-[11px] font-semibold hover:bg-sky-100"
+                        >
+                          EMR
+                        </button>
+                        {canWrite && canManagePatients && (
+                          <button
+                            type="button"
+                            onClick={() => openEditPatient(p)}
+                            className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 text-[11px] font-semibold"
+                            title="Edit Patient"
+                          >
+                            <Edit3 className="w-3 h-3" />
+                            Edit
+                          </button>
+                        )}
+                      </div>
+                    </>
+                  }
+                />
+              ))}
+            </div>
           ) : (
             <div className="overflow-x-auto">
               <table className="w-full text-left text-xs">
@@ -1138,9 +1240,9 @@ export const PatientsClinicView: React.FC<PatientsClinicViewProps> = ({
                             type="button"
                             onClick={() => setCardPatient(p)}
                             className="px-2 py-1 rounded-lg border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 text-[11px] font-semibold inline-flex items-center gap-1"
-                            title="Printable Electronic Patient Card"
+                            title="Digital Patient Card"
                           >
-                            <Printer className="w-3 h-3" /> Card
+                            <CreditCard className="w-3 h-3" /> Card
                           </button>
                           <button
                             type="button"
@@ -1941,29 +2043,41 @@ export const PatientsClinicView: React.FC<PatientsClinicViewProps> = ({
             />
           ) : (
             <div className="space-y-4">
-              <div className="grid grid-cols-1 md:grid-cols-3 gap-3 p-4 rounded-xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700 text-xs">
-                <div>
-                  <div className="text-[11px] uppercase font-bold text-slate-400">Patient Identity</div>
-                  <div className="font-bold text-slate-900 dark:text-white text-sm">{emrPatient.fullName}</div>
-                  <div className="font-mono text-[#132B67] dark:text-sky-300">{emrPatient.patientNumber}</div>
-                  <div className="text-slate-500">
-                    DOB: {emrPatient.dateOfBirth || '—'} · {emrPatient.sex} · Blood: {emrPatient.bloodGroup || '—'}
-                  </div>
+              <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-start">
+                <div className="lg:col-span-5">
+                  <BankStylePatientCard
+                    patient={emrPatient}
+                    tenant={tenant}
+                    compact
+                    onClick={() => setCardPatient(emrPatient)}
+                  />
                 </div>
-                <div>
-                  <div className="text-[11px] uppercase font-bold text-slate-400">Medical Alerts</div>
-                  <div className="text-rose-700 dark:text-rose-300 font-semibold">
-                    Allergies: {emrPatient.allergies || 'None reported'}
+                <div className="lg:col-span-7 grid grid-cols-1 sm:grid-cols-2 gap-3 p-4 rounded-2xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700 text-xs">
+                  <div className="space-y-1">
+                    <div className="text-[11px] uppercase font-bold text-slate-400">Medical Alerts</div>
+                    <div className="text-rose-700 dark:text-rose-300 font-semibold">
+                      Allergies: {emrPatient.allergies || 'None reported'}
+                    </div>
+                    <div className="text-slate-600 dark:text-slate-300">
+                      Chronic: {emrPatient.chronicConditions || 'None reported'}
+                    </div>
+                    {emrPatient.medicalHistory && (
+                      <div className="text-slate-500 pt-1">
+                        History: {emrPatient.medicalHistory}
+                      </div>
+                    )}
                   </div>
-                  <div className="text-slate-600 dark:text-slate-300">
-                    Chronic: {emrPatient.chronicConditions || 'None reported'}
-                  </div>
-                </div>
-                <div>
-                  <div className="text-[11px] uppercase font-bold text-slate-400">Insurance &amp; Emergency</div>
-                  <div>{emrPatient.insurerName ? `${emrPatient.insurerName} (${emrPatient.insuranceMembershipNo})` : 'Cash / Self-pay'}</div>
-                  <div className="text-slate-500">
-                    Emergency: {emrPatient.emergencyContactName || '—'} {emrPatient.emergencyContactPhone}
+                  <div className="space-y-1">
+                    <div className="text-[11px] uppercase font-bold text-slate-400">Insurance &amp; Emergency</div>
+                    <div className="font-semibold text-slate-900 dark:text-white">
+                      {emrPatient.insurerName ? `${emrPatient.insurerName} (${emrPatient.insuranceMembershipNo})` : 'Cash / Self-pay'}
+                    </div>
+                    <div className="text-slate-600 dark:text-slate-300">
+                      Emergency: {emrPatient.emergencyContactName || '—'} {emrPatient.emergencyContactPhone}
+                    </div>
+                    <div className="text-slate-500">
+                      Residence: {emrPatient.address || '—'}
+                    </div>
                   </div>
                 </div>
               </div>
@@ -2036,6 +2150,55 @@ export const PatientsClinicView: React.FC<PatientsClinicViewProps> = ({
                 ))}
               </div>
             )}
+
+            {/* Optional Patient Photograph for Digital Bank-Style Card */}
+            <div className="flex flex-wrap items-center gap-4 p-3.5 rounded-xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700">
+              <div className="w-14 h-14 rounded-2xl overflow-hidden bg-[#132B67]/10 dark:bg-sky-950/60 border border-slate-200 dark:border-slate-700 flex items-center justify-center shrink-0">
+                {pPhotoUrl && isSafeMediaUrl(pPhotoUrl) ? (
+                  <img
+                    src={pPhotoUrl}
+                    alt={pFullName || 'Patient portrait'}
+                    referrerPolicy="no-referrer"
+                    className="w-full h-full object-cover"
+                  />
+                ) : (
+                  <Camera className="w-5 h-5 text-slate-400" />
+                )}
+              </div>
+              <div className="flex-1 min-w-[180px] space-y-1 text-xs">
+                <div className="font-bold text-slate-900 dark:text-white">
+                  Patient Photograph (Optional)
+                </div>
+                <p className="text-[11px] text-slate-500">
+                  Displayed on the digital bank-style patient card alongside QR &amp; barcode.
+                </p>
+                <div className="flex items-center gap-2 pt-0.5">
+                  <label className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-[11px] font-semibold text-[#132B67] dark:text-sky-300 cursor-pointer hover:bg-slate-50">
+                    <Camera className="w-3.5 h-3.5" />
+                    {uploadingPhoto ? 'Processing...' : pPhotoUrl ? 'Change Photo' : 'Upload Photo'}
+                    <input
+                      type="file"
+                      accept="image/*"
+                      className="hidden"
+                      onChange={(e) => {
+                        const f = e.target.files?.[0];
+                        if (f) handlePatientPhotoUpload(f);
+                        e.target.value = '';
+                      }}
+                    />
+                  </label>
+                  {pPhotoUrl && (
+                    <button
+                      type="button"
+                      onClick={() => setPPhotoUrl('')}
+                      className="text-[11px] font-semibold text-rose-600 hover:underline"
+                    >
+                      Remove
+                    </button>
+                  )}
+                </div>
+              </div>
+            </div>
 
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
               <div>
@@ -2698,79 +2861,13 @@ export const PatientsClinicView: React.FC<PatientsClinicViewProps> = ({
         </div>
       )}
 
-      {/* MODAL: PRINTABLE ELECTRONIC PATIENT CARD */}
+      {/* MODAL: PREMIUM BANK-STYLE DIGITAL PATIENT CARD */}
       {cardPatient && (
-        <div className="fixed inset-0 z-50 bg-slate-950/60 backdrop-blur-xs flex items-center justify-center p-4">
-          <div className="bg-white dark:bg-slate-900 rounded-2xl w-full max-w-md p-6 space-y-4 shadow-2xl border border-slate-200 dark:border-slate-800">
-            <div className="flex items-center justify-between print:hidden">
-              <h3 className="text-sm font-bold">Electronic Patient Card</h3>
-              <button type="button" onClick={() => setCardPatient(null)}>
-                <X className="w-5 h-5 text-slate-400" />
-              </button>
-            </div>
-            <div className="rounded-2xl overflow-hidden border-2 border-[#132B67] bg-white text-slate-900">
-              <div className="bg-[#132B67] text-white px-5 py-3.5 flex items-center justify-between">
-                <div>
-                  <div className="text-[10px] tracking-widest uppercase opacity-80">ELECTRONIC PATIENT CARD</div>
-                  <div className="text-sm font-bold">{tenant.name}</div>
-                </div>
-                <div className="text-right font-mono text-xs font-bold bg-white/15 px-2.5 py-1 rounded">
-                  {cardPatient.patientNumber}
-                </div>
-              </div>
-              <div className="p-5 space-y-2.5 text-xs">
-                <div>
-                  <div className="text-[10px] uppercase text-slate-400">Patient Full Name</div>
-                  <div className="text-base font-bold text-slate-900">{cardPatient.fullName}</div>
-                </div>
-                <div className="grid grid-cols-3 gap-2">
-                  <div>
-                    <div className="text-[10px] uppercase text-slate-400">DOB</div>
-                    <div className="font-semibold">{cardPatient.dateOfBirth || '—'}</div>
-                  </div>
-                  <div>
-                    <div className="text-[10px] uppercase text-slate-400">Sex</div>
-                    <div className="font-semibold capitalize">{cardPatient.sex}</div>
-                  </div>
-                  <div>
-                    <div className="text-[10px] uppercase text-slate-400">Blood Group</div>
-                    <div className="font-bold text-rose-700">{cardPatient.bloodGroup || '—'}</div>
-                  </div>
-                </div>
-                <div className="grid grid-cols-2 gap-2 pt-1 border-t border-slate-100">
-                  <div>
-                    <div className="text-[10px] uppercase text-slate-400">Phone</div>
-                    <div className="font-mono">{cardPatient.phone || '—'}</div>
-                  </div>
-                  <div>
-                    <div className="text-[10px] uppercase text-slate-400">Insurance</div>
-                    <div className="font-semibold">
-                      {cardPatient.insurerName ? `${cardPatient.insurerName} · ${cardPatient.insuranceMembershipNo}` : 'Self-Pay'}
-                    </div>
-                  </div>
-                </div>
-                {cardPatient.allergies && (
-                  <div className="p-2 rounded bg-rose-50 border border-rose-200 text-rose-800 text-[11px] font-semibold">
-                    ALLERGIES: {cardPatient.allergies}
-                  </div>
-                )}
-                <div className="text-[10px] text-slate-400 pt-1 flex justify-between">
-                  <span>Registered: {cardPatient.registrationDate}</span>
-                  <span>{tenant.phone || tenant.address}</span>
-                </div>
-              </div>
-            </div>
-            <div className="flex justify-end gap-2 print:hidden">
-              <button
-                type="button"
-                onClick={() => window.print()}
-                className="px-4 py-2 rounded-xl bg-[#132B67] text-white text-xs font-bold inline-flex items-center gap-1.5"
-              >
-                <Printer className="w-3.5 h-3.5" /> Print Card
-              </button>
-            </div>
-          </div>
-        </div>
+        <PatientCardModal
+          patient={cardPatient}
+          tenant={tenant}
+          onClose={() => setCardPatient(null)}
+        />
       )}
 
       {/* MODAL: PRINTABLE CONSULTATION SUMMARY / REFERRAL LETTER */}

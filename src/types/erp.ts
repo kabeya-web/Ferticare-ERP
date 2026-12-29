@@ -1468,6 +1468,7 @@ export interface PatientRecord {
   tenantId: string;
   patientNumber: string; // e.g. PAT-2026-0001
   fullName: string;
+  photoUrl?: string;
   dateOfBirth: string;
   sex: GenderType;
   phone: string;

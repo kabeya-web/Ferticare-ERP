@@ -117,6 +117,7 @@ export async function createPatient(
   tenantId: string,
   input: {
     fullName: string;
+    photoUrl?: string;
     dateOfBirth: string;
     sex: PatientRecord['sex'];
     phone: string;
@@ -151,6 +152,7 @@ export async function createPatient(
     tenantId,
     patientNumber,
     fullName: clampStr(input.fullName, 140),
+    photoUrl: clampStr(input.photoUrl || '', 120000),
     dateOfBirth: clampStr(input.dateOfBirth, 32),
     sex: input.sex,
     phone: clampStr(input.phone, 40),
@@ -195,6 +197,7 @@ export async function updatePatient(
     Pick<
       PatientRecord,
       | 'fullName'
+      | 'photoUrl'
       | 'dateOfBirth'
       | 'sex'
       | 'phone'
@@ -224,6 +227,7 @@ export async function updatePatient(
   try {
     const clean: Record<string, unknown> = { updatedAt: serverTimestamp() };
     if (patch.fullName !== undefined) clean.fullName = clampStr(patch.fullName, 140);
+    if (patch.photoUrl !== undefined) clean.photoUrl = clampStr(patch.photoUrl, 120000);
     if (patch.dateOfBirth !== undefined) clean.dateOfBirth = clampStr(patch.dateOfBirth, 32);
     if (patch.sex !== undefined) clean.sex = patch.sex;
     if (patch.phone !== undefined) clean.phone = clampStr(patch.phone, 40);

@@ -1580,7 +1580,7 @@ service cloud.firestore {
           'createdBy', 'createdAt', 'updatedAt'
         ])
         && data.keys().hasOnly([
-          'tenantId', 'patientNumber', 'fullName', 'dateOfBirth', 'sex', 'phone',
+          'tenantId', 'patientNumber', 'fullName', 'photoUrl', 'dateOfBirth', 'sex', 'phone',
           'altPhone', 'email', 'address', 'emergencyContactName', 'emergencyContactPhone',
           'nextOfKinName', 'nextOfKinRelation', 'bloodGroup', 'allergies',
           'chronicConditions', 'medicalHistory', 'insurerId', 'insurerName',
@@ -1591,6 +1591,7 @@ service cloud.firestore {
         && data.tenantId == tenantId
         && isValidString(data.patientNumber, 2, 64)
         && isValidString(data.fullName, 1, 140)
+        && isOptString(data, 'photoUrl', 120000)
         && isValidString(data.dateOfBirth, 0, 32)
         && data.sex in ['male', 'female', 'other']
         && isValidString(data.phone, 0, 40)
@@ -3270,7 +3271,7 @@ service cloud.firestore {
           && isValidPatient(incoming(), tenantId)
           && (
             (resource == null && canTenantWriteAny(tenantId, 'canManagePatients', 'canManageConsultations', 'canManageDental', ''))
-            || (resource != null && canTenantWriteAny(tenantId, 'canManagePatients', 'canManageConsultations', 'canManageTriage', 'canManageInsurance') && incoming().diff(existing()).affectedKeys().hasOnly(['fullName', 'dateOfBirth', 'sex', 'phone', 'altPhone', 'email', 'address', 'emergencyContactName', 'emergencyContactPhone', 'nextOfKinName', 'nextOfKinRelation', 'bloodGroup', 'allergies', 'chronicConditions', 'medicalHistory', 'insurerId', 'insurerName', 'insuranceMembershipNo', 'insuranceMemberType', 'insuranceValidUntil', 'insuranceCoverageCategory', 'insuranceVerificationStatus', 'linkedUserUid', 'updatedAt']))
+            || (resource != null && canTenantWriteAny(tenantId, 'canManagePatients', 'canManageConsultations', 'canManageTriage', 'canManageInsurance') && incoming().diff(existing()).affectedKeys().hasOnly(['fullName', 'photoUrl', 'dateOfBirth', 'sex', 'phone', 'altPhone', 'email', 'address', 'emergencyContactName', 'emergencyContactPhone', 'nextOfKinName', 'nextOfKinRelation', 'bloodGroup', 'allergies', 'chronicConditions', 'medicalHistory', 'insurerId', 'insurerName', 'insuranceMembershipNo', 'insuranceMemberType', 'insuranceValidUntil', 'insuranceCoverageCategory', 'insuranceVerificationStatus', 'linkedUserUid', 'updatedAt']))
           );
         allow delete: if canAdminDelete(tenantId, patientId);
       }

@@ -222,4 +222,14 @@
     padding: 1.5mm !important;
     font-size: 9px !important;
   }
+  .bank-patient-card,
+  .bank-patient-card * {
+    -webkit-print-color-adjust: exact !important;
+    print-color-adjust: exact !important;
+    color-adjust: exact !important;
+  }
+  .bank-patient-card {
+    break-inside: avoid !important;
+    page-break-inside: avoid !important;
+  }
 }
