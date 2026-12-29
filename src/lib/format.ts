@@ -102,15 +102,68 @@ export function daysUntil(ts: Timestamp | null | undefined): number {
 }
 
 export function normalizeTanzanianPhone(raw: string): string {
-  const digits = raw.replace(/[^0-9]/g, '');
+  const trimmed = String(raw || '').trim();
+  if (!trimmed || /[a-zA-Z]/.test(trimmed)) return '';
+  const hasPlus = trimmed.startsWith('+');
+  const digits = trimmed.replace(/[^0-9]/g, '');
   if (!digits) return '';
-  if (digits.startsWith('0') && digits.length === 10) {
-    return `255${digits.slice(1)}`;
+  if (digits.startsWith('00255')) {
+    const stripped = digits.slice(2);
+    if (stripped.length === 12 && ['6', '7', '2'].includes(stripped[3])) return stripped;
+    return '';
   }
-  if (digits.startsWith('255') && digits.length >= 12) {
-    return digits.slice(0, 12);
+  if (digits.startsWith('255')) {
+    if (digits.length === 12 && ['6', '7', '2'].includes(digits[3])) return digits;
+    return '';
   }
-  return digits;
+  if (digits.startsWith('0')) {
+    if (digits.length === 10 && ['6', '7', '2'].includes(digits[1])) {
+      return `255${digits.slice(1)}`;
+    }
+    return '';
+  }
+  if (!hasPlus && digits.length === 9 && (digits.startsWith('6') || digits.startsWith('7'))) {
+    return `255${digits}`;
+  }
+  if (hasPlus && digits.length >= 10 && digits.length <= 15) {
+    return digits;
+  }
+  if (!hasPlus && digits.length >= 11 && digits.length <= 15 && !digits.startsWith('0')) {
+    return digits;
+  }
+  return '';
+}
+
+export function normalizeLoginPhone(raw: string): string | null {
+  const normalized = normalizeTanzanianPhone(raw);
+  return normalized.length >= 10 && normalized.length <= 15 ? normalized : null;
+}
+
+export function detectLoginIdentifier(
+  raw: string
+): { type: 'email'; normalized: string } | { type: 'phone'; normalized: string } | { type: 'invalid'; normalized: string } {
+  const trimmed = String(raw || '').trim();
+  if (!trimmed) return { type: 'invalid', normalized: '' };
+  if (trimmed.includes('@')) {
+    const email = trimmed.toLowerCase();
+    const emailValid = /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email);
+    return emailValid ? { type: 'email', normalized: email } : { type: 'invalid', normalized: email };
+  }
+  const phone = normalizeLoginPhone(trimmed);
+  if (phone) {
+    return { type: 'phone', normalized: phone };
+  }
+  return { type: 'invalid', normalized: trimmed };
+}
+
+export function maskEmailAddress(email: string): string {
+  const clean = String(email || '').trim().toLowerCase();
+  const atIdx = clean.indexOf('@');
+  if (atIdx <= 1) return clean;
+  const local = clean.slice(0, atIdx);
+  const domain = clean.slice(atIdx + 1);
+  const visible = local.slice(0, Math.min(2, local.length));
+  return `${visible}${'*'.repeat(Math.max(2, local.length - visible.length))}@${domain}`;
 }
 
 export function calculateSmsParts(text: string): { chars: number; parts: number; isUnicode: boolean } {

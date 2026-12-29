@@ -409,22 +409,6 @@ export default function App() {
     }
   }, [authReady, firebaseUser, appRoute, navigateRoute]);
 
-  // If the user signed in with an existing account specifically to Claim an Existing Shop,
-  // route them directly to the Claim Existing Shop request form (even if they are a customer or own another shop).
-  useEffect(() => {
-    if (
-      authReady &&
-      !loadingContext &&
-      firebaseUser &&
-      firebaseUser.emailVerified &&
-      !isSuperAdmin &&
-      profile?.role !== 'shop_staff' &&
-      pendingOwnershipClaim?.claimIntent
-    ) {
-      setShowShopOnboarding(true);
-    }
-  }, [authReady, loadingContext, firebaseUser, isSuperAdmin, profile?.role, pendingOwnershipClaim]);
-
   const handleSignOutToHome = useCallback(async () => {
     setShowShopOnboarding(false);
     await signOut();
@@ -1232,7 +1216,7 @@ export default function App() {
     );
   }
 
-  // Authenticated, verified, no shop (or explicitly opened Claim Existing Shop) -> Onboarding / Claim Shop on /dashboard
+  // Authenticated, verified, no shop -> Onboarding on /dashboard
   const isPureCustomer = profile?.role === 'customer' || customerBrowseOnly;
   if (
     (!tenant && !isSuperAdmin && !isPureCustomer) ||
@@ -1240,7 +1224,6 @@ export default function App() {
   ) {
     return (
       <AuthScreen
-        initialOnboardTab={showShopOnboarding || pendingOwnershipClaim?.claimIntent ? 'claim_shop' : undefined}
         onBackToWorkspace={
           tenant || isPureCustomer
             ? () => {
@@ -1971,19 +1954,6 @@ export default function App() {
                       })}
                     </div>
                   )}
-                  {!isSuperAdmin && profile?.role !== 'shop_staff' && (
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setProfileOpen(false);
-                        setShowShopOnboarding(true);
-                      }}
-                      className="w-full text-left px-2.5 py-2 rounded-lg hover:bg-emerald-50 dark:hover:bg-emerald-950/30 flex items-center gap-2 text-emerald-700 dark:text-emerald-300 font-medium"
-                    >
-                      <UserCheck className="w-3.5 h-3.5" />
-                      Claim Existing Shop
-                    </button>
-                  )}
                   <button
                     type="button"
                     onClick={() => {
@@ -2403,12 +2373,14 @@ export default function App() {
                 {activeTab === 'savings' && (
                   <SavingsView
                     tenant={tenant}
+                    settings={settings}
                     activities={savingsActivities}
                     transactions={savingsTransactions}
                     canWrite={
                       !isSubscriptionExpired &&
                       (canViewAdminFinancials || Boolean(permissions.canManageSavings))
                     }
+                    isOwner={canViewAdminFinancials}
                     readOnlyReason={readOnlyReason}
                     onRefresh={loadTenantData}
                   />

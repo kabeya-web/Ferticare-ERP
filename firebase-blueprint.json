@@ -257,6 +257,7 @@
         "sellingPrice": { "type": "number" },
         "currency": { "type": "string", "minLength": 3, "maxLength": 10 },
         "isAvailable": { "type": "boolean" },
+        "availableStock": { "type": "number" },
         "requiresPrescription": { "type": "boolean" },
         "unit": { "type": "string", "maxLength": 32 },
         "updatedAt": { "type": "string", "format": "date-time" }
@@ -495,6 +496,8 @@
       "type": "object",
       "properties": {
         "tenantId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "savingsAccountId": { "type": "string", "enum": ["account_1", "account_2", "account_3"] },
+        "savingsAccountName": { "type": "string", "maxLength": 120 },
         "name": { "type": "string", "minLength": 1, "maxLength": 160 },
         "description": { "type": "string", "maxLength": 400 },
         "account": { "type": "string", "enum": ["cash", "bank_transfer", "mobile_money", "other"] },
@@ -520,6 +523,8 @@
       "type": "object",
       "properties": {
         "tenantId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "savingsAccountId": { "type": "string", "enum": ["account_1", "account_2", "account_3"] },
+        "savingsAccountName": { "type": "string", "maxLength": 120 },
         "activityId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
         "activityName": { "type": "string", "minLength": 1, "maxLength": 160 },
         "type": { "type": "string", "enum": ["contribution", "principal_return", "profit", "withdrawal"] },
@@ -657,6 +662,7 @@
         "receiptFooter": { "type": "string", "maxLength": 300 },
         "defaultTaxRate": { "type": "number" },
         "followUpDays": { "type": "integer" },
+        "savingsAccounts": { "type": "array", "maxItems": 3 },
         "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["tenantId", "whatsappProvider", "whatsappPhoneNumberId", "whatsappBusinessAccountId", "senderDisplayName", "receiptFooter", "defaultTaxRate", "followUpDays", "updatedAt"]
@@ -1012,10 +1018,20 @@
       "required": ["superAdminUid", "superAdminEmail", "tenantId", "tenantName", "reason", "restrictedInvestigation", "ownerNotified", "startedAt", "actionsSummary"]
     },
     "OwnershipTransferRequest": {
-      "title": "Shop Ownership Transfer Request",
-      "description": "Verified request by an actual shop owner to claim ownership of an existing shop tenant, subject to explicit System Admin approval.",
+      "title": "Shop Ownership Transfer Request or Invitation",
+      "description": "Shop ownership transfer workflow supporting System Admin invitations (Option 2) and owner requests (Option 3), always subject to final System Admin approval.",
       "type": "object",
       "properties": {
+        "transferMethod": { "type": "string", "enum": ["direct_admin", "invitation", "owner_request"] },
+        "inviteCode": { "type": "string", "maxLength": 40 },
+        "inviteeEmail": { "type": "string", "maxLength": 200 },
+        "inviteePhone": { "type": "string", "maxLength": 40 },
+        "initiatedByUid": { "type": "string", "maxLength": 128 },
+        "initiatedByEmail": { "type": "string", "maxLength": 200 },
+        "acceptedAtIso": { "type": "string", "maxLength": 64 },
+        "currentOwnerInfo": { "type": "string", "maxLength": 200 },
+        "reason": { "type": "string", "maxLength": 500 },
+        "supportingInfo": { "type": "string", "maxLength": 500 },
         "requestedShopName": { "type": "string", "minLength": 2, "maxLength": 120 },
         "normalizedShopName": { "type": "string", "minLength": 1, "maxLength": 120, "pattern": "^[a-zA-Z0-9_\\-]+$" },
         "matchedTenantId": { "type": "string", "maxLength": 128 },
@@ -1023,13 +1039,13 @@
         "previousOwnerUid": { "type": "string", "maxLength": 128 },
         "previousOwnerEmail": { "type": "string", "maxLength": 200 },
         "previousOwnerName": { "type": "string", "maxLength": 120 },
-        "requestedByUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
-        "requestedByEmail": { "type": "string", "minLength": 3, "maxLength": 200 },
+        "requestedByUid": { "type": "string", "maxLength": 128 },
+        "requestedByEmail": { "type": "string", "maxLength": 200 },
         "requestedByEmailVerified": { "type": "boolean" },
-        "requestedFullName": { "type": "string", "minLength": 2, "maxLength": 120 },
-        "contactPhone": { "type": "string", "minLength": 5, "maxLength": 40 },
+        "requestedFullName": { "type": "string", "maxLength": 120 },
+        "contactPhone": { "type": "string", "maxLength": 40 },
         "notes": { "type": "string", "maxLength": 500 },
-        "status": { "type": "string", "enum": ["pending", "approved", "rejected", "cancelled"] },
+        "status": { "type": "string", "enum": ["invited", "accepted_by_recipient", "pending", "approved", "rejected", "cancelled"] },
         "rejectionReason": { "type": "string", "maxLength": 500 },
         "approvedByUid": { "type": "string", "maxLength": 128 },
         "approvedByEmail": { "type": "string", "maxLength": 200 },
@@ -1052,11 +1068,24 @@
         "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["normalizedShopName", "requestId", "requestedByUid", "status", "updatedAt"]
+    },
+    "PhoneLoginIndex": {
+      "title": "Phone-to-Email Login Lookup Index",
+      "description": "Unique normalized mobile phone number mapping to user UID and Firebase Auth email (exact lookup only, no list enumeration).",
+      "type": "object",
+      "properties": {
+        "phoneKey": { "type": "string", "minLength": 6, "maxLength": 20 },
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "email": { "type": "string", "format": "email", "maxLength": 200 },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["phoneKey", "uid", "email", "updatedAt"]
     }
   },
   "firestore": {
     "/admins/{adminId}": { "schema": { "$ref": "#/entities/Admin" }, "description": "Super Admin allowlist." },
     "/users/{userId}": { "schema": { "$ref": "#/entities/UserProfile" }, "description": "Private user account profiles." },
+    "/phoneLoginIndex/{phoneKey}": { "schema": { "$ref": "#/entities/PhoneLoginIndex" }, "description": "Unique phone-to-email login lookup index." },
     "/platformSettings/{settingId}": { "schema": { "$ref": "#/entities/PlatformSettings" }, "description": "Global platform branding and payment instructions." },
     "/platformSecrets/{secretId}": { "schema": { "$ref": "#/entities/EncryptedSecret" }, "description": "Server-encrypted platform SMS credentials (Super Admin only)." },
     "/subscriptionPlans/{planId}": { "schema": { "$ref": "#/entities/SubscriptionPlan" }, "description": "Available SaaS subscription plans." },
@@ -1066,8 +1095,8 @@
     "/contactInquiries/{inquiryId}": { "schema": { "$ref": "#/entities/ContactInquiry" }, "description": "Public contact form inquiries (Super Admin readable only)." },
     "/loginAds/{adId}": { "schema": { "$ref": "#/entities/LoginAd" }, "description": "Paid, approved business advertisements shown on the Login showcase panel." },
     "/supportAccessLogs/{sessionId}": { "schema": { "$ref": "#/entities/SupportAccessLog" }, "description": "Audited Super Admin tenant support access sessions." },
-    "/ownershipTransferRequests/{requestId}": { "schema": { "$ref": "#/entities/OwnershipTransferRequest" }, "description": "Pending and processed shop ownership transfer requests (Super Admin review)." },
-    "/ownershipTransferLocks/{lockId}": { "schema": { "$ref": "#/entities/OwnershipTransferLock" }, "description": "Non-PII lock preventing duplicate pending ownership transfer requests per shop." },
+    "/ownershipTransferRequests/{requestId}": { "schema": { "$ref": "#/entities/OwnershipTransferRequest" }, "description": "Pending, invited, accepted, and processed shop ownership transfers (Super Admin final approval)." },
+    "/ownershipTransferLocks/{lockId}": { "schema": { "$ref": "#/entities/OwnershipTransferLock" }, "description": "Non-PII lock preventing duplicate pending ownership transfers per shop." },
     "/tenants/{tenantId}": { "schema": { "$ref": "#/entities/Tenant" }, "description": "Independent shop tenants." },
     "/staffInvites/{inviteId}": { "schema": { "$ref": "#/entities/StaffInvite" }, "description": "Staff invitation codes for joining a tenant." },
     "/tenants/{tenantId}/employees/{employeeId}": { "schema": { "$ref": "#/entities/Employee" }, "description": "Active tenant staff records." },

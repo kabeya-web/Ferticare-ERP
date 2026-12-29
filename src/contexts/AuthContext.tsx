@@ -13,15 +13,18 @@ import {
 import { doc, getDoc, serverTimestamp, setDoc } from 'firebase/firestore';
 import { auth, db, googleProvider } from '../lib/firebase';
 import {
+  checkPhoneAvailability,
   claimStaffInvite,
   endSupportAccessSession,
   listAuthorizedShopsForUser,
   listMyOwnershipTransferRequests,
+  resolveLoginIdentifierToEmail,
   startSupportAccessSession,
   switchUserActiveTenant,
+  syncPhoneLoginIndex,
   type AuthorizedShopSummary,
 } from '../lib/firestoreService';
-import { clampStr, isTimestampExpired } from '../lib/format';
+import { clampStr, isTimestampExpired, maskEmailAddress, normalizeLoginPhone } from '../lib/format';
 import {
   FIELD_LIMITS,
   type Employee,
@@ -49,8 +52,12 @@ export interface ActiveSupportSession {
 }
 
 import { EMPTY_STAFF_PERMISSIONS, FULL_OWNER_PERMISSIONS } from '../lib/industryModules';
+import {
+  AUTHORIZED_SYSTEM_ADMIN_EMAIL,
+  isAuthorizedSystemAdminIdentity,
+} from '../lib/systemAdmin';
 
-const BOOTSTRAPPED_ADMIN_EMAIL = 'mzakiruramadhan95@gmail.com';
+const BOOTSTRAPPED_ADMIN_EMAIL = AUTHORIZED_SYSTEM_ADMIN_EMAIL;
 const OWNER_FULL_PERMISSIONS: StaffPermissions = FULL_OWNER_PERMISSIONS;
 const EMPTY_PERMISSIONS: StaffPermissions = EMPTY_STAFF_PERMISSIONS;
 
@@ -71,6 +78,7 @@ interface AuthContextValue {
   refreshMyOwnershipRequests: () => Promise<void>;
   switchShop: (targetTenantId: string) => Promise<void>;
   isSuperAdmin: boolean;
+  canApproveOwnershipTransfers: boolean;
   isTenantOwner: boolean;
   canViewAdminFinancials: boolean;
   isSubscriptionExpired: boolean;
@@ -83,6 +91,7 @@ interface AuthContextValue {
   refreshAccount: () => Promise<void>;
   signInGoogle: () => Promise<void>;
   signInEmail: (email: string, password: string) => Promise<void>;
+  signInWithEmailOrPhone: (identifier: string, password: string) => Promise<void>;
   registerEmail: (params: {
     email: string;
     password: string;
@@ -91,6 +100,9 @@ interface AuthContextValue {
     role: 'shop_owner' | 'shop_staff' | 'customer';
   }) => Promise<void>;
   sendResetPassword: (email: string) => Promise<void>;
+  sendPasswordResetByIdentifier: (
+    identifier: string
+  ) => Promise<{ maskedEmail: string; usedPhone: boolean }>;
   resendVerificationEmail: () => Promise<void>;
   signOut: () => Promise<void>;
 }
@@ -188,19 +200,38 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
     setLoadingContext(true);
     try {
-      let adminFlag =
+      const normalizedEmail = (user.email || '').trim().toLowerCase();
+      const isBootstrappedEmail =
         user.emailVerified &&
-        (user.email || '').toLowerCase() === BOOTSTRAPPED_ADMIN_EMAIL.toLowerCase();
+        normalizedEmail === BOOTSTRAPPED_ADMIN_EMAIL.toLowerCase();
+      let adminFlag = isBootstrappedEmail;
 
-      if (!adminFlag && user.emailVerified) {
+      if (user.emailVerified) {
         try {
-          const adminSnap = await getDoc(doc(db, 'admins', user.uid));
-          if (adminSnap.exists()) adminFlag = true;
+          const adminRef = doc(db, 'admins', user.uid);
+          const adminSnap = await getDoc(adminRef);
+          if (adminSnap.exists()) {
+            adminFlag = true;
+          } else if (isBootstrappedEmail) {
+            // Ensure the bootstrapped System Admin's authenticated UID is permanently registered in /admins/{uid}
+            try {
+              await setDoc(adminRef, {
+                uid: user.uid,
+                email: clampStr(normalizedEmail, FIELD_LIMITS.EMAIL_MAX),
+                displayName: clampStr(
+                  user.displayName || normalizedEmail.split('@')[0] || 'System Admin',
+                  FIELD_LIMITS.NAME_MAX
+                ),
+                createdAt: serverTimestamp(),
+              });
+            } catch {
+              // Non-blocking: bootstrapped email rule still authorizes access
+            }
+          }
         } catch {
-          // Not an admin
+          // Not an admin or unable to read /admins/{uid}
         }
       }
-      setIsSuperAdmin(adminFlag);
 
       const userRef = doc(db, 'users', user.uid);
       const userSnap = await getDoc(userRef);
@@ -208,6 +239,9 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
       if (userSnap.exists()) {
         loadedProfile = { id: userSnap.id, ...userSnap.data() } as UserProfile;
+        if (!adminFlag && user.emailVerified && loadedProfile.role === 'super_admin') {
+          adminFlag = true;
+        }
       } else if (user.emailVerified) {
         const defaultRole: UserRole = adminFlag ? 'super_admin' : 'shop_owner';
         const newProfileData = {
@@ -229,6 +263,8 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
           loadedProfile = { id: refetch.id, ...refetch.data() } as UserProfile;
         }
       }
+
+      setIsSuperAdmin(adminFlag);
 
       // Auto-accept a pending invitation code if user just finished signing in / verifying email
       let storedInvite = '';
@@ -252,6 +288,16 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       }
 
       setProfile(loadedProfile);
+
+      // Keep phoneLoginIndex synchronized for verified users who have a phone number saved
+      if (user.emailVerified && user.email && loadedProfile?.phone) {
+        const normPhone = normalizeLoginPhone(loadedProfile.phone);
+        if (normPhone) {
+          syncPhoneLoginIndex(user.uid, user.email, normPhone).catch(() => {
+            // Non-blocking background backfill
+          });
+        }
+      }
 
       // Load all shops where this user is owner or active staff (enables multi-shop switching)
       const shops = user.emailVerified ? await listAuthorizedShopsForUser(user.uid, loadedProfile) : [];
@@ -373,6 +419,11 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     await signInWithEmailAndPassword(auth, email.trim(), password);
   };
 
+  const signInWithEmailOrPhone = async (identifier: string, password: string) => {
+    const resolved = await resolveLoginIdentifierToEmail(identifier);
+    await signInWithEmailAndPassword(auth, resolved.email, password);
+  };
+
   const registerEmail = async (params: {
     email: string;
     password: string;
@@ -380,6 +431,22 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     phone: string;
     role: 'shop_owner' | 'shop_staff' | 'customer';
   }) => {
+    const rawPhone = params.phone.trim();
+    const normalizedPhone = rawPhone ? normalizeLoginPhone(rawPhone) : '';
+    if (rawPhone && !normalizedPhone) {
+      throw new Error(
+        'Please enter a valid mobile phone number (e.g. 0712 345 678 or +255 712 345 678).'
+      );
+    }
+    if (normalizedPhone) {
+      const availability = await checkPhoneAvailability(normalizedPhone);
+      if (!availability.available) {
+        throw new Error(
+          'This mobile phone number is already registered to an existing account. Please sign in instead.'
+        );
+      }
+    }
+
     const cred = await createUserWithEmailAndPassword(auth, params.email.trim(), params.password);
     await updateProfile(cred.user, { displayName: params.displayName.trim() });
     await sendEmailVerification(cred.user);
@@ -388,17 +455,29 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         uid: cred.user.uid,
         email: clampStr(params.email.trim(), FIELD_LIMITS.EMAIL_MAX),
         displayName: clampStr(params.displayName.trim(), FIELD_LIMITS.NAME_MAX),
-        phone: clampStr(params.phone.trim(), FIELD_LIMITS.PHONE_MAX),
+        phone: clampStr(normalizedPhone || rawPhone, FIELD_LIMITS.PHONE_MAX),
         role: params.role,
         tenantId: '',
         createdAt: serverTimestamp(),
         updatedAt: serverTimestamp(),
       });
+      if (normalizedPhone) {
+        await syncPhoneLoginIndex(cred.user.uid, params.email.trim(), normalizedPhone).catch(() => {});
+      }
     }
   };
 
   const sendResetPassword = async (email: string) => {
     await sendPasswordResetEmail(auth, email.trim());
+  };
+
+  const sendPasswordResetByIdentifier = async (identifier: string) => {
+    const resolved = await resolveLoginIdentifierToEmail(identifier);
+    await sendPasswordResetEmail(auth, resolved.email);
+    return {
+      maskedEmail: resolved.maskedEmail || maskEmailAddress(resolved.email),
+      usedPhone: resolved.type === 'phone',
+    };
   };
 
   const resendVerificationEmail = async () => {
@@ -458,6 +537,11 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   const isTenantOwner = Boolean(
     effectiveTenant && firebaseUser && (effectiveTenant.ownerId === firebaseUser.uid || Boolean(supportSession))
   );
+  const canApproveOwnershipTransfers = isAuthorizedSystemAdminIdentity({
+    uid: firebaseUser?.uid,
+    email: firebaseUser?.email,
+    emailVerified: firebaseUser?.emailVerified,
+  });
   // Strict separation: ONLY Shop Owner & Super Admin can view buying prices, stock valuation at cost, and profit
   const canViewAdminFinancials = isSuperAdmin || isTenantOwner;
 
@@ -517,6 +601,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         refreshMyOwnershipRequests,
         switchShop,
         isSuperAdmin,
+        canApproveOwnershipTransfers,
         isTenantOwner,
         canViewAdminFinancials,
         isSubscriptionExpired,
@@ -529,8 +614,10 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         refreshAccount,
         signInGoogle,
         signInEmail,
+        signInWithEmailOrPhone,
         registerEmail,
         sendResetPassword,
+        sendPasswordResetByIdentifier,
         resendVerificationEmail,
         signOut,
       }}

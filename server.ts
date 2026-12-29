@@ -260,6 +260,78 @@ interface VerifiedCaller {
   token: string;
 }
 
+type AdminVerificationSource =
+  | 'bootstrapped_email'
+  | 'admins_collection'
+  | 'users_super_admin_role'
+  | 'none';
+
+interface AdminAuthDiagnostics {
+  uid: string;
+  email: string;
+  emailVerified: boolean;
+  isSystemAdmin: boolean;
+  canApproveOwnershipTransfers: boolean;
+  matchedBy: AdminVerificationSource;
+  hasAdminRecord: boolean;
+  userProfileRole: string | null;
+  reason: string;
+}
+
+interface VerifiedAdminCaller extends VerifiedCaller {
+  adminVerificationSource: Exclude<AdminVerificationSource, 'none'>;
+  hasAdminRecord: boolean;
+  userProfileRole: string | null;
+}
+
+class AdminAuthError extends Error {
+  readonly errorCode: 'ADMIN_EMAIL_UNVERIFIED' | 'ADMIN_ROLE_REQUIRED';
+  readonly diagnosticMessage: string;
+  readonly diagnostics: AdminAuthDiagnostics;
+
+  constructor(
+    errorCode: 'ADMIN_EMAIL_UNVERIFIED' | 'ADMIN_ROLE_REQUIRED',
+    diagnosticMessage: string,
+    diagnostics: AdminAuthDiagnostics
+  ) {
+    // Keep message === 'FORBIDDEN' for backward compatibility with legacy catch blocks,
+    // while admin/ownership routes inspect `err instanceof AdminAuthError` for full diagnostics.
+    super('FORBIDDEN');
+    this.name = 'AdminAuthError';
+    this.errorCode = errorCode;
+    this.diagnosticMessage = diagnosticMessage;
+    this.diagnostics = diagnostics;
+  }
+}
+
+class FirestoreAccessError extends Error {
+  readonly firestoreStatus: number;
+  readonly firestorePath: string;
+  readonly firestoreDetail: string;
+
+  constructor(firestoreStatus: number, firestorePath: string, firestoreDetail: string) {
+    super('FORBIDDEN');
+    this.name = 'FirestoreAccessError';
+    this.firestoreStatus = firestoreStatus;
+    this.firestorePath = firestorePath;
+    this.firestoreDetail = firestoreDetail;
+  }
+}
+
+async function parseFirestoreHttpErrorDetail(resp: globalThis.Response): Promise<string> {
+  const errBody = await resp.text().catch(() => '');
+  let detail = errBody.slice(0, 320);
+  try {
+    const parsed = JSON.parse(errBody) as { error?: { message?: string; status?: string } };
+    if (parsed?.error?.message) {
+      detail = `${parsed.error.status || resp.status}: ${parsed.error.message}`;
+    }
+  } catch {
+    // keep raw snippet
+  }
+  return detail || `HTTP ${resp.status}`;
+}
+
 async function verifyFirebaseBearer(req: Request): Promise<VerifiedCaller> {
   const authHeader = req.headers.authorization;
   if (!authHeader || !authHeader.startsWith('Bearer ')) {
@@ -324,7 +396,7 @@ function toFirestoreValue(value: unknown): Record<string, unknown> {
   }
   if (typeof value === 'string') return { stringValue: value };
   if (Array.isArray(value)) {
-    return { arrayValue: { values: value.map(toFirestoreValue) } };
+    return value.length === 0 ? { arrayValue: {} } : { arrayValue: { values: value.map(toFirestoreValue) } };
   }
   if (typeof value === 'object') {
     const fields: Record<string, Record<string, unknown>> = {};
@@ -357,13 +429,52 @@ async function fetchFirestoreDocAsUser(docPath: string, idToken: string): Promis
   });
   if (resp.status === 404) return null;
   if (resp.status === 403 || resp.status === 401) {
-    throw new Error('FORBIDDEN');
+    const detail = await parseFirestoreHttpErrorDetail(resp);
+    throw new FirestoreAccessError(resp.status, docPath, detail);
   }
   if (!resp.ok) {
     throw new Error(`FIRESTORE_ERROR_${resp.status}`);
   }
   const json = (await resp.json()) as { name?: string; fields?: Record<string, Record<string, unknown>> };
   return parseFirestoreDoc(json);
+}
+
+async function fetchPublicFirestoreDoc(docPath: string): Promise<Record<string, unknown> | null> {
+  const url = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(PROJECT_ID)}/databases/${encodeURIComponent(DATABASE_ID)}/documents/${docPath}`;
+  const resp = await fetch(url);
+  if (resp.status === 404 || resp.status === 403 || resp.status === 401) return null;
+  if (!resp.ok) {
+    throw new Error(`FIRESTORE_ERROR_${resp.status}`);
+  }
+  const json = (await resp.json()) as { name?: string; fields?: Record<string, Record<string, unknown>> };
+  return parseFirestoreDoc(json);
+}
+
+const loginLookupRateMap = new Map<string, { count: number; resetAt: number }>();
+function checkLoginLookupRateLimit(ip: string): boolean {
+  const now = Date.now();
+  const entry = loginLookupRateMap.get(ip);
+  if (!entry || entry.resetAt <= now) {
+    if (loginLookupRateMap.size > 1000) {
+      for (const [k, v] of loginLookupRateMap.entries()) {
+        if (v.resetAt <= now) loginLookupRateMap.delete(k);
+      }
+    }
+    loginLookupRateMap.set(ip, { count: 1, resetAt: now + 60_000 });
+    return true;
+  }
+  if (entry.count >= 25) return false;
+  entry.count += 1;
+  return true;
+}
+
+function maskEmailForUi(email: string): string {
+  const clean = email.trim();
+  const at = clean.indexOf('@');
+  if (at <= 1) return clean ? '***' : '';
+  const local = clean.slice(0, at);
+  const domain = clean.slice(at + 1);
+  return `${local.slice(0, 2)}***${local.length > 3 ? local.slice(-1) : ''}@${domain}`;
 }
 
 async function fetchFirestoreCollectionAsUser(collectionPath: string, idToken: string, pageSize = 100): Promise<Record<string, unknown>[]> {
@@ -373,7 +484,8 @@ async function fetchFirestoreCollectionAsUser(collectionPath: string, idToken: s
   });
   if (resp.status === 404) return [];
   if (resp.status === 403 || resp.status === 401) {
-    throw new Error('FORBIDDEN');
+    const detail = await parseFirestoreHttpErrorDetail(resp);
+    throw new FirestoreAccessError(resp.status, collectionPath, detail);
   }
   if (!resp.ok) {
     throw new Error(`FIRESTORE_ERROR_${resp.status}`);
@@ -422,7 +534,8 @@ async function commitFirestoreDocAsUser(
   });
 
   if (resp.status === 403 || resp.status === 401) {
-    throw new Error('FORBIDDEN');
+    const detail = await parseFirestoreHttpErrorDetail(resp);
+    throw new FirestoreAccessError(resp.status, docPath, detail);
   }
   if (!resp.ok) {
     const errBody = await resp.text();
@@ -490,12 +603,24 @@ async function commitFirestoreBatchAsUser(
     body: JSON.stringify({ writes }),
   });
 
-  if (resp.status === 403 || resp.status === 401) {
-    throw new Error('FORBIDDEN');
-  }
   if (!resp.ok) {
-    const errBody = await resp.text();
-    throw new Error(`FIRESTORE_BATCH_${resp.status}: ${errBody.slice(0, 320)}`);
+    const errBody = await resp.text().catch(() => '');
+    let detail = errBody.slice(0, 360);
+    try {
+      const parsed = JSON.parse(errBody) as { error?: { message?: string; status?: string } };
+      if (parsed?.error?.message) {
+        detail = `${parsed.error.status || resp.status}: ${parsed.error.message}`;
+      }
+    } catch {
+      // keep raw snippet
+    }
+    if (resp.status === 401) {
+      throw new Error(`FIRESTORE_UNAUTHENTICATED: ${detail}`);
+    }
+    if (resp.status === 403) {
+      throw new Error(`FIRESTORE_PERMISSION_DENIED: ${detail}`);
+    }
+    throw new Error(`FIRESTORE_BATCH_${resp.status}: ${detail}`);
   }
 }
 
@@ -2646,13 +2771,149 @@ ${JSON.stringify(compactCustomers)}`;
     fs.writeFileSync(BACKUP_CONFIG_PATH, JSON.stringify(cfg, null, 2), { mode: 0o600 });
   }
 
-  async function requireSuperAdmin(req: Request): Promise<VerifiedCaller> {
+  async function evaluateSuperAdminCaller(caller: VerifiedCaller): Promise<AdminAuthDiagnostics> {
+    const emailLower = caller.email.trim().toLowerCase();
+    const hasValidUid = VALID_ID_REGEX.test(caller.uid);
+    const isBootstrappedEmail = hasValidUid && emailLower === SUPER_ADMIN_EMAIL.toLowerCase();
+
+    if (!caller.emailVerified) {
+      return {
+        uid: caller.uid,
+        email: caller.email,
+        emailVerified: false,
+        isSystemAdmin: false,
+        canApproveOwnershipTransfers: false,
+        matchedBy: 'none',
+        hasAdminRecord: false,
+        userProfileRole: null,
+        reason: `Authenticated account ${caller.email || caller.uid} (UID: ${caller.uid}) has email_verified=false in its Firebase ID token. Please verify your email and sign out/in (or refresh your session token) before retrying.`,
+      };
+    }
+
+    let hasAdminRecord = false;
+    let userProfileRole: string | null = null;
+    const firestoreLookupErrors: string[] = [];
+
+    const [adminDocResult, userDocResult] = await Promise.all([
+      fetchFirestoreDocAsUser(`admins/${caller.uid}`, caller.token)
+        .then((doc) => ({ ok: true as const, doc }))
+        .catch((err) => ({ ok: false as const, err })),
+      fetchFirestoreDocAsUser(`users/${caller.uid}`, caller.token)
+        .then((doc) => ({ ok: true as const, doc }))
+        .catch((err) => ({ ok: false as const, err })),
+    ]);
+
+    if (adminDocResult.ok && adminDocResult.doc) {
+      hasAdminRecord = true;
+    } else if (!adminDocResult.ok) {
+      const detail =
+        adminDocResult.err instanceof FirestoreAccessError
+          ? `${adminDocResult.err.firestorePath} (${adminDocResult.err.firestoreDetail})`
+          : String(adminDocResult.err);
+      firestoreLookupErrors.push(detail);
+    }
+
+    if (userDocResult.ok && userDocResult.doc) {
+      const rawRole = userDocResult.doc.role;
+      userProfileRole = typeof rawRole === 'string' && rawRole.trim() ? rawRole.trim() : null;
+    } else if (!userDocResult.ok) {
+      const detail =
+        userDocResult.err instanceof FirestoreAccessError
+          ? `${userDocResult.err.firestorePath} (${userDocResult.err.firestoreDetail})`
+          : String(userDocResult.err);
+      firestoreLookupErrors.push(detail);
+    }
+
+    if (isBootstrappedEmail) {
+      return {
+        uid: caller.uid,
+        email: caller.email,
+        emailVerified: true,
+        isSystemAdmin: true,
+        canApproveOwnershipTransfers: true,
+        matchedBy: 'bootstrapped_email',
+        hasAdminRecord,
+        userProfileRole,
+        reason: `Authorized as System Admin via verified email (${SUPER_ADMIN_EMAIL}) and authenticated UID (${caller.uid}).`,
+      };
+    }
+
+    if (hasAdminRecord) {
+      return {
+        uid: caller.uid,
+        email: caller.email,
+        emailVerified: true,
+        isSystemAdmin: true,
+        canApproveOwnershipTransfers: false,
+        matchedBy: 'admins_collection',
+        hasAdminRecord: true,
+        userProfileRole,
+        reason: `Authorized for general admin via /admins/${caller.uid} record (ownership transfers require ${SUPER_ADMIN_EMAIL}).`,
+      };
+    }
+
+    if (userProfileRole === 'super_admin') {
+      return {
+        uid: caller.uid,
+        email: caller.email,
+        emailVerified: true,
+        isSystemAdmin: true,
+        canApproveOwnershipTransfers: false,
+        matchedBy: 'users_super_admin_role',
+        hasAdminRecord: false,
+        userProfileRole: 'super_admin',
+        reason: `Authorized for general admin via /users/${caller.uid} role='super_admin' (ownership transfers require ${SUPER_ADMIN_EMAIL}).`,
+      };
+    }
+
+    const extraErr = firestoreLookupErrors.length > 0 ? ` Lookup details: ${firestoreLookupErrors.join('; ')}.` : '';
+    return {
+      uid: caller.uid,
+      email: caller.email,
+      emailVerified: true,
+      isSystemAdmin: false,
+      canApproveOwnershipTransfers: false,
+      matchedBy: 'none',
+      hasAdminRecord: false,
+      userProfileRole,
+      reason: `Authenticated account ${caller.email || caller.uid} (UID: ${caller.uid}) is not authorized as System Admin. Found /admins/${caller.uid}: missing; /users/${caller.uid}.role: ${userProfileRole ?? 'not set'}.${extraErr}`,
+    };
+  }
+
+  async function requireSuperAdmin(req: Request): Promise<VerifiedAdminCaller> {
     const caller = await verifyFirebaseBearer(req);
-    if (!caller.emailVerified) throw new Error('FORBIDDEN');
-    if (caller.email.toLowerCase() === SUPER_ADMIN_EMAIL) return caller;
-    const adminDoc = await fetchFirestoreDocAsUser(`admins/${caller.uid}`, caller.token);
-    if (!adminDoc) throw new Error('FORBIDDEN');
-    return caller;
+    const diag = await evaluateSuperAdminCaller(caller);
+    if (!diag.isSystemAdmin) {
+      const code = diag.emailVerified ? 'ADMIN_ROLE_REQUIRED' : 'ADMIN_EMAIL_UNVERIFIED';
+      throw new AdminAuthError(code, diag.reason, diag);
+    }
+    return {
+      ...caller,
+      adminVerificationSource: diag.matchedBy as Exclude<AdminVerificationSource, 'none'>,
+      hasAdminRecord: diag.hasAdminRecord,
+      userProfileRole: diag.userProfileRole,
+    };
+  }
+
+  async function requireAuthorizedOwnershipAdmin(req: Request): Promise<VerifiedAdminCaller> {
+    const caller = await verifyFirebaseBearer(req);
+    const diag = await evaluateSuperAdminCaller(caller);
+    if (!diag.emailVerified) {
+      throw new AdminAuthError('ADMIN_EMAIL_UNVERIFIED', diag.reason, diag);
+    }
+    if (!diag.canApproveOwnershipTransfers) {
+      throw new AdminAuthError(
+        'ADMIN_ROLE_REQUIRED',
+        `Only the explicitly authorized System Admin account (${SUPER_ADMIN_EMAIL}) with a verified email and valid Firebase UID can approve or change shop ownership. Signed-in account: ${caller.email || 'unknown'} (UID: ${caller.uid}).`,
+        diag
+      );
+    }
+    return {
+      ...caller,
+      adminVerificationSource: 'bootstrapped_email',
+      hasAdminRecord: diag.hasAdminRecord,
+      userProfileRole: diag.userProfileRole,
+    };
   }
 
   async function fetchAllFirestoreCollectionAsUser(
@@ -2669,7 +2930,10 @@ ${JSON.stringify(compactCustomers)}`;
         headers: { Authorization: `Bearer ${idToken}` },
       });
       if (resp.status === 404) break;
-      if (resp.status === 403 || resp.status === 401) throw new Error('FORBIDDEN');
+      if (resp.status === 403 || resp.status === 401) {
+        const detail = await parseFirestoreHttpErrorDetail(resp);
+        throw new FirestoreAccessError(resp.status, collectionPath, detail);
+      }
       if (!resp.ok) break;
       const json = (await resp.json()) as {
         documents?: Array<{ name?: string; fields?: Record<string, Record<string, unknown>> }>;
@@ -3187,10 +3451,88 @@ ${JSON.stringify(compactCustomers)}`;
   });
 
   // =========================================================================
+  // LOGIN IDENTIFIER RESOLVER (Email OR Registered Mobile Phone Number)
+  // =========================================================================
+  app.post('/api/auth/resolve-login-identifier', async (req: Request, res: Response) => {
+    try {
+      const clientIp = String(req.headers['x-forwarded-for'] || req.ip || 'unknown').split(',')[0].trim();
+      if (!checkLoginLookupRateLimit(clientIp)) {
+        res.status(429).json({
+          success: false,
+          error: 'Too many login lookup attempts. Please wait a minute and try again.',
+        });
+        return;
+      }
+
+      const body = (req.body || {}) as { identifier?: unknown };
+      const raw = typeof body.identifier === 'string' ? body.identifier.trim() : '';
+      if (!raw || raw.length > 200) {
+        res.status(400).json({
+          success: false,
+          error: 'Please enter a valid email address or mobile phone number.',
+        });
+        return;
+      }
+
+      // Direct email path
+      if (raw.includes('@')) {
+        const emailLower = raw.toLowerCase();
+        if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(emailLower)) {
+          res.status(400).json({ success: false, error: 'Please enter a valid email address.' });
+          return;
+        }
+        res.json({
+          success: true,
+          type: 'email',
+          email: emailLower,
+          maskedEmail: maskEmailForUi(emailLower),
+        });
+        return;
+      }
+
+      // Mobile phone path (supports +255..., 255..., 07..., 06..., 7..., etc.)
+      const normalizedPhone = normalizeTzPhone(raw);
+      if (!normalizedPhone || !VALID_ID_REGEX.test(normalizedPhone)) {
+        res.status(400).json({
+          success: false,
+          error: 'Invalid phone number format. Use 07XXXXXXXX, 06XXXXXXXX, +2557XXXXXXXX, or your email address.',
+        });
+        return;
+      }
+
+      const phoneDoc = await fetchPublicFirestoreDoc(`phoneLoginIndex/${normalizedPhone}`);
+      const resolvedEmail =
+        phoneDoc && typeof phoneDoc.email === 'string' ? phoneDoc.email.trim().toLowerCase() : '';
+
+      if (!resolvedEmail) {
+        res.status(404).json({
+          success: false,
+          errorCode: 'PHONE_NOT_LINKED',
+          error:
+            'No account was found for that mobile phone number. If you registered earlier with email, sign in once with your email to link your phone number automatically.',
+        });
+        return;
+      }
+
+      res.json({
+        success: true,
+        type: 'phone',
+        phoneKey: normalizedPhone,
+        email: resolvedEmail,
+        maskedEmail: maskEmailForUi(resolvedEmail),
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Unable to verify login identifier.';
+      res.status(500).json({ success: false, error: msg });
+    }
+  });
+
+  // =========================================================================
   // SECURE SHOP OWNERSHIP TRANSFER WORKFLOW (Server-Side Verified & Atomic)
+  // Supports Option 1 (Direct Admin), Option 2 (Admin Invitation), Option 3 (Owner Request)
   // =========================================================================
 
-  // 1. Verified non-staff user submits a request to claim ownership of an existing shop
+  // 1. Option 3 — Verified non-staff user submits a request to claim ownership of an existing shop
   app.post('/api/ownership-transfers/request', async (req: Request, res: Response) => {
     try {
       const caller = await verifyFirebaseBearer(req);
@@ -3206,11 +3548,17 @@ ${JSON.stringify(compactCustomers)}`;
         shopName?: unknown;
         fullName?: unknown;
         contactPhone?: unknown;
+        currentOwnerInfo?: unknown;
+        reason?: unknown;
+        supportingInfo?: unknown;
         notes?: unknown;
       };
       const shopName = typeof body.shopName === 'string' ? body.shopName.trim().slice(0, 120) : '';
       const fullName = typeof body.fullName === 'string' ? body.fullName.trim().slice(0, 120) : '';
       const contactPhone = typeof body.contactPhone === 'string' ? body.contactPhone.trim().slice(0, 40) : '';
+      const currentOwnerInfo = typeof body.currentOwnerInfo === 'string' ? body.currentOwnerInfo.trim().slice(0, 200) : '';
+      const reason = typeof body.reason === 'string' ? body.reason.trim().slice(0, 500) : '';
+      const supportingInfo = typeof body.supportingInfo === 'string' ? body.supportingInfo.trim().slice(0, 500) : '';
       const notes = typeof body.notes === 'string' ? body.notes.trim().slice(0, 500) : '';
 
       if (shopName.length < 2) {
@@ -3265,7 +3613,7 @@ ${JSON.stringify(compactCustomers)}`;
       if (existingLock && String(existingLock.status || '') === 'pending') {
         res.status(409).json({
           success: false,
-          error: 'A pending ownership transfer request already exists for this shop. Please wait for System Admin review.',
+          error: 'A pending ownership transfer request or invitation already exists for this shop. Please wait for System Admin review.',
         });
         return;
       }
@@ -3274,6 +3622,7 @@ ${JSON.stringify(compactCustomers)}`;
       const auditId = `aud_otr_${Date.now().toString(36)}_${crypto.randomBytes(3).toString('hex')}`;
 
       const reqFields: Record<string, unknown> = {
+        transferMethod: 'owner_request',
         requestedShopName: shopName,
         normalizedShopName,
         requestedByUid: caller.uid,
@@ -3283,6 +3632,9 @@ ${JSON.stringify(compactCustomers)}`;
         contactPhone,
         status: 'pending',
       };
+      if (currentOwnerInfo) reqFields.currentOwnerInfo = currentOwnerInfo;
+      if (reason) reqFields.reason = reason;
+      if (supportingInfo) reqFields.supportingInfo = supportingInfo;
       if (notes) reqFields.notes = notes;
 
       await commitFirestoreBatchAsUser(
@@ -3313,7 +3665,7 @@ ${JSON.stringify(compactCustomers)}`;
               action: 'REQUEST_SHOP_OWNERSHIP_TRANSFER',
               entityType: 'ownershipTransfer',
               entityId: requestId,
-              summary: `Ownership transfer requested for "${shopName}" by ${fullName} (${caller.email})`.slice(0, 400),
+              summary: `Option 3 ownership transfer requested for "${shopName}" by ${fullName} (${caller.email})`.slice(0, 400),
             },
             serverTimestampFields: ['createdAt'],
             mustNotExist: true,
@@ -3339,6 +3691,318 @@ ${JSON.stringify(compactCustomers)}`;
         res.status(403).json({
           success: false,
           error: 'Permission denied. Only verified non-staff accounts can submit ownership transfer requests, and duplicate pending requests for the same shop are blocked.',
+        });
+        return;
+      }
+      res.status(500).json({ success: false, error: msg });
+    }
+  });
+
+  // 1b. Option 2 (Step 1) — System Admin creates an Ownership Transfer Invitation with a secure invite code
+  app.post('/api/admin/ownership-transfers/invite', async (req: Request, res: Response) => {
+    try {
+      const caller = await requireAuthorizedOwnershipAdmin(req);
+      const body = (req.body || {}) as {
+        tenantId?: unknown;
+        inviteeIdentifier?: unknown;
+        inviteeEmail?: unknown;
+        inviteePhone?: unknown;
+        notes?: unknown;
+      };
+      const tenantId = typeof body.tenantId === 'string' ? body.tenantId.trim() : '';
+      const rawIdentifier = typeof body.inviteeIdentifier === 'string' ? body.inviteeIdentifier.trim() : '';
+      let inviteeEmail = typeof body.inviteeEmail === 'string' ? body.inviteeEmail.trim().toLowerCase().slice(0, 200) : '';
+      let inviteePhone = typeof body.inviteePhone === 'string' ? body.inviteePhone.trim().slice(0, 40) : '';
+      const notes = typeof body.notes === 'string' ? body.notes.trim().slice(0, 500) : '';
+
+      if (!VALID_ID_REGEX.test(tenantId)) {
+        res.status(400).json({ success: false, error: 'Please select a valid shop.' });
+        return;
+      }
+
+      if (rawIdentifier) {
+        if (rawIdentifier.includes('@')) {
+          inviteeEmail = rawIdentifier.toLowerCase().slice(0, 200);
+        } else {
+          const norm = normalizeTzPhone(rawIdentifier);
+          if (!norm) {
+            res.status(400).json({
+              success: false,
+              error: 'Please enter a valid recipient email address or mobile phone number.',
+            });
+            return;
+          }
+          inviteePhone = norm;
+          const phoneDoc = await fetchPublicFirestoreDoc(`phoneLoginIndex/${norm}`).catch(() => null);
+          if (phoneDoc && typeof phoneDoc.email === 'string' && phoneDoc.email.trim()) {
+            inviteeEmail = phoneDoc.email.trim().toLowerCase().slice(0, 200);
+          }
+        }
+      }
+
+      if (!inviteeEmail && !inviteePhone) {
+        res.status(400).json({
+          success: false,
+          error: 'Please enter the recipient email address or mobile phone number.',
+        });
+        return;
+      }
+
+      const tenantDoc = await fetchFirestoreDocAsUser(`tenants/${tenantId}`, caller.token);
+      if (!tenantDoc) {
+        res.status(404).json({ success: false, error: `Shop (${tenantId}) was not found.` });
+        return;
+      }
+      const tenantName = String(tenantDoc.name || tenantId).trim().slice(0, 120);
+      const normalizedShopName = normalizeShopNameKey(tenantName) || tenantId;
+
+      const existingLock = await fetchFirestoreDocAsUser(`ownershipTransferLocks/${normalizedShopName}`, caller.token).catch(() => null);
+      if (existingLock && String(existingLock.status || '') === 'pending') {
+        res.status(409).json({
+          success: false,
+          error: `An active ownership transfer request or invitation already exists for "${tenantName}". Resolve or cancel it first.`,
+        });
+        return;
+      }
+
+      const codeSuffix = crypto.randomBytes(3).toString('hex').toUpperCase();
+      const inviteCode = `OWN-${codeSuffix}`;
+      const requestId = `inv_own_${codeSuffix.toLowerCase()}`;
+      const auditId = `aud_oti_${Date.now().toString(36)}_${crypto.randomBytes(3).toString('hex')}`;
+
+      const reqFields: Record<string, unknown> = {
+        transferMethod: 'invitation',
+        inviteCode,
+        inviteeEmail,
+        inviteePhone,
+        initiatedByUid: caller.uid,
+        initiatedByEmail: caller.email,
+        requestedShopName: tenantName,
+        normalizedShopName,
+        matchedTenantId: tenantId,
+        matchedTenantName: tenantName,
+        previousOwnerUid: String(tenantDoc.ownerId || '').slice(0, 128),
+        previousOwnerEmail: String(tenantDoc.ownerEmail || '').slice(0, 200),
+        previousOwnerName: String(tenantDoc.ownerName || '').slice(0, 120),
+        requestedByUid: '',
+        requestedByEmail: '',
+        requestedByEmailVerified: false,
+        requestedFullName: '',
+        contactPhone: '',
+        status: 'invited',
+      };
+      if (notes) reqFields.notes = notes;
+
+      await commitFirestoreBatchAsUser(
+        [
+          {
+            docPath: `ownershipTransferRequests/${requestId}`,
+            fields: reqFields,
+            serverTimestampFields: ['createdAt', 'updatedAt'],
+            mustNotExist: true,
+          },
+          {
+            docPath: `ownershipTransferLocks/${normalizedShopName}`,
+            fields: {
+              normalizedShopName,
+              requestId,
+              requestedByUid: caller.uid,
+              status: 'pending',
+            },
+            serverTimestampFields: ['updatedAt'],
+          },
+          {
+            docPath: `auditLogs/${auditId}`,
+            fields: {
+              tenantId,
+              actorUid: caller.uid,
+              actorEmail: caller.email,
+              actorName: caller.email,
+              action: 'INVITE_SHOP_OWNERSHIP_TRANSFER',
+              entityType: 'ownershipTransfer',
+              entityId: requestId,
+              summary: `Option 2 ownership transfer invitation (${inviteCode}) created for "${tenantName}" targeting ${inviteeEmail || inviteePhone}`.slice(0, 400),
+            },
+            serverTimestampFields: ['createdAt'],
+            mustNotExist: true,
+          },
+        ],
+        caller.token
+      );
+
+      res.status(201).json({
+        success: true,
+        requestId,
+        inviteCode,
+        tenantId,
+        tenantName,
+        inviteeEmail,
+        inviteePhone,
+        status: 'invited',
+        message: `Invitation ${inviteCode} created for "${tenantName}". Share this code with the recipient. After they sign in and accept, give final approval to complete the transfer.`,
+      });
+    } catch (err) {
+      if (err instanceof AdminAuthError) {
+        res.status(403).json({
+          success: false,
+          errorCode: err.errorCode,
+          error: err.diagnosticMessage,
+          diagnostics: err.diagnostics,
+        });
+        return;
+      }
+      const msg = err instanceof Error ? err.message : 'Unable to create ownership transfer invitation.';
+      if (msg === 'UNAUTHENTICATED') {
+        res.status(401).json({ success: false, error: 'Authentication required.' });
+        return;
+      }
+      res.status(500).json({ success: false, error: msg });
+    }
+  });
+
+  // 1c. Option 2 (Step 2) — Invited verified recipient accepts invitation (awaits System Admin Final Approval)
+  app.post('/api/ownership-transfers/accept-invitation', async (req: Request, res: Response) => {
+    try {
+      const caller = await verifyFirebaseBearer(req);
+      if (!caller.emailVerified || !caller.email) {
+        res.status(403).json({
+          success: false,
+          error: 'Please verify your email address before accepting a shop ownership invitation.',
+        });
+        return;
+      }
+
+      const body = (req.body || {}) as {
+        inviteCode?: unknown;
+        requestId?: unknown;
+        fullName?: unknown;
+        contactPhone?: unknown;
+      };
+      const rawCode = typeof body.inviteCode === 'string' ? body.inviteCode.trim().toUpperCase() : '';
+      let requestId = typeof body.requestId === 'string' ? body.requestId.trim() : '';
+      if (!requestId && rawCode) {
+        const cleanHex = rawCode.replace(/^OWN-?/i, '').replace(/[^A-Z0-9]/g, '').toLowerCase();
+        if (cleanHex.length >= 4) {
+          requestId = `inv_own_${cleanHex}`;
+        }
+      }
+      if (!VALID_ID_REGEX.test(requestId)) {
+        res.status(400).json({ success: false, error: 'Please enter a valid invitation code (e.g., OWN-A1B2C3).' });
+        return;
+      }
+
+      const userDoc = await fetchFirestoreDocAsUser(`users/${caller.uid}`, caller.token);
+      if (!userDoc) {
+        res.status(400).json({ success: false, error: 'Your user profile is still initializing. Please refresh and try again.' });
+        return;
+      }
+      if (String(userDoc.role || '') === 'shop_staff') {
+        res.status(403).json({ success: false, error: 'Staff accounts cannot accept shop ownership invitations.' });
+        return;
+      }
+
+      const reqDoc = await fetchFirestoreDocAsUser(`ownershipTransferRequests/${requestId}`, caller.token);
+      if (!reqDoc) {
+        res.status(404).json({
+          success: false,
+          error: 'Invitation not found or your email does not match the invited recipient.',
+        });
+        return;
+      }
+      if (String(reqDoc.status || '') !== 'invited') {
+        res.status(400).json({
+          success: false,
+          error: `This invitation can no longer be accepted (current status: ${String(reqDoc.status)}).`,
+        });
+        return;
+      }
+
+      const expectedEmail = String(reqDoc.inviteeEmail || '').trim().toLowerCase();
+      if (expectedEmail && expectedEmail !== caller.email.toLowerCase()) {
+        res.status(403).json({
+          success: false,
+          error: 'This invitation was issued to a different email address.',
+        });
+        return;
+      }
+
+      const fullName =
+        (typeof body.fullName === 'string' && body.fullName.trim()) ||
+        (typeof userDoc.displayName === 'string' && userDoc.displayName.trim()) ||
+        caller.email;
+      const contactPhone =
+        (typeof body.contactPhone === 'string' && body.contactPhone.trim()) ||
+        (typeof userDoc.phone === 'string' && userDoc.phone.trim()) ||
+        String(reqDoc.inviteePhone || '');
+
+      if (contactPhone.length < 5) {
+        res.status(400).json({ success: false, error: 'Please provide your contact phone number to accept this invitation.' });
+        return;
+      }
+
+      const nowIso = new Date().toISOString();
+      const auditId = `aud_ota_${Date.now().toString(36)}_${crypto.randomBytes(3).toString('hex')}`;
+
+      await commitFirestoreBatchAsUser(
+        [
+          {
+            docPath: `ownershipTransferRequests/${requestId}`,
+            fields: {
+              requestedByUid: caller.uid,
+              requestedByEmail: caller.email,
+              requestedByEmailVerified: true,
+              requestedFullName: fullName.slice(0, 120),
+              contactPhone: contactPhone.slice(0, 40),
+              acceptedAtIso: nowIso,
+              status: 'accepted_by_recipient',
+            },
+            updateMaskFields: [
+              'requestedByUid',
+              'requestedByEmail',
+              'requestedByEmailVerified',
+              'requestedFullName',
+              'contactPhone',
+              'acceptedAtIso',
+              'status',
+            ],
+            serverTimestampFields: ['updatedAt'],
+          },
+          {
+            docPath: `auditLogs/${auditId}`,
+            fields: {
+              tenantId: String(reqDoc.matchedTenantId || ''),
+              actorUid: caller.uid,
+              actorEmail: caller.email,
+              actorName: fullName.slice(0, 120),
+              action: 'ACCEPT_OWNERSHIP_INVITATION',
+              entityType: 'ownershipTransfer',
+              entityId: requestId,
+              summary: `Recipient ${fullName} (${caller.email}) accepted ownership invitation for "${String(reqDoc.requestedShopName || '')}". Awaiting System Admin final approval.`.slice(0, 400),
+            },
+            serverTimestampFields: ['createdAt'],
+            mustNotExist: true,
+          },
+        ],
+        caller.token
+      );
+
+      res.json({
+        success: true,
+        requestId,
+        status: 'accepted_by_recipient',
+        shopName: String(reqDoc.requestedShopName || ''),
+        message: `You have accepted the ownership invitation for "${String(reqDoc.requestedShopName || '')}". System Admin will now perform final approval to activate your Shop Owner access.`,
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Unable to accept invitation.';
+      if (msg === 'UNAUTHENTICATED') {
+        res.status(401).json({ success: false, error: 'Authentication required.' });
+        return;
+      }
+      if (msg === 'FORBIDDEN' || msg.startsWith('FIRESTORE_PERMISSION_DENIED')) {
+        res.status(403).json({
+          success: false,
+          error: 'Permission denied. Verify you are signed in with the invited non-staff account.',
         });
         return;
       }
@@ -3415,10 +4079,10 @@ ${JSON.stringify(compactCustomers)}`;
     }
   });
 
-  // 3. System Admin ONLY approves and atomically transfers ownership of an existing shop
+  // 3. Authorized System Admin ONLY approves and atomically transfers ownership of an existing shop
   app.post('/api/admin/ownership-transfers/:requestId/approve', async (req: Request, res: Response) => {
     try {
-      const caller = await requireSuperAdmin(req);
+      const caller = await requireAuthorizedOwnershipAdmin(req);
       const requestId = String(req.params.requestId || '').trim();
       if (!VALID_ID_REGEX.test(requestId)) {
         res.status(400).json({ success: false, error: 'Invalid request ID.' });
@@ -3433,10 +4097,11 @@ ${JSON.stringify(compactCustomers)}`;
         res.status(404).json({ success: false, error: 'Ownership transfer request not found.' });
         return;
       }
-      if (String(reqDoc.status || '') !== 'pending') {
+      const currentStatus = String(reqDoc.status || '');
+      if (currentStatus !== 'pending' && currentStatus !== 'accepted_by_recipient') {
         res.status(400).json({
           success: false,
-          error: `This request has already been processed (status: ${String(reqDoc.status)}).`,
+          error: `This transfer cannot be approved from status "${currentStatus}". Only pending requests or recipient-accepted invitations can be given final approval.`,
         });
         return;
       }
@@ -3463,39 +4128,39 @@ ${JSON.stringify(compactCustomers)}`;
         return;
       }
 
-      // Verify requesting user account exists in /users and is not a staff-locked account
-      const newOwnerUserDoc = await fetchFirestoreDocAsUser(`users/${newOwnerUid}`, caller.token);
-      if (!newOwnerUserDoc) {
-        res.status(404).json({
-          success: false,
-          error: 'The requesting user profile does not exist in Firestore.',
-        });
-        return;
-      }
-      if (String(newOwnerUserDoc.email || '').toLowerCase() !== newOwnerEmail.toLowerCase()) {
-        res.status(400).json({
-          success: false,
-          error: 'Request email does not match the registered user profile.',
-        });
-        return;
-      }
-      if (String(newOwnerUserDoc.role || '') === 'shop_staff') {
-        res.status(403).json({
-          success: false,
-          error: 'Staff accounts cannot receive shop ownership via transfer.',
-        });
-        return;
+      // Verify requesting user profile (create atomically during transfer if newly verified without a profile doc yet)
+      const newOwnerUserDoc = await fetchFirestoreDocAsUser(`users/${newOwnerUid}`, caller.token).catch(() => null);
+      if (newOwnerUserDoc) {
+        if (
+          typeof newOwnerUserDoc.email === 'string' &&
+          newOwnerUserDoc.email.trim() &&
+          newOwnerUserDoc.email.trim().toLowerCase() !== newOwnerEmail.toLowerCase()
+        ) {
+          res.status(400).json({
+            success: false,
+            error: 'Request email does not match the registered user profile.',
+          });
+          return;
+        }
+        if (String(newOwnerUserDoc.role || '') === 'shop_staff') {
+          res.status(403).json({
+            success: false,
+            error: 'Staff accounts cannot receive shop ownership via transfer.',
+          });
+          return;
+        }
       }
 
       // Load all tenants so we can validate exact shop match and check previous owner's other shops
       const allTenants = await fetchAllFirestoreCollectionAsUser('tenants', caller.token);
       let targetTenant: Record<string, unknown> | null = null;
-      if (explicitTenantId) {
-        if (!VALID_ID_REGEX.test(explicitTenantId)) {
+      const resolvedTenantId = explicitTenantId || String(reqDoc.matchedTenantId || '').trim();
+      if (resolvedTenantId) {
+        if (!VALID_ID_REGEX.test(resolvedTenantId)) {
           res.status(400).json({ success: false, error: 'Invalid target shop ID.' });
           return;
         }
-        targetTenant = allTenants.find((t) => String(t.id || '') === explicitTenantId) || null;
+        targetTenant = allTenants.find((t) => String(t.id || '') === resolvedTenantId) || null;
       } else {
         const reqNorm = String(reqDoc.normalizedShopName || '');
         const matches = allTenants.filter((t) => normalizeShopNameKey(String(t.name || '')) === reqNorm);
@@ -3565,42 +4230,58 @@ ${JSON.stringify(compactCustomers)}`;
       const nowIso = new Date().toISOString();
 
       // Compute new owner's updated authorizedTenantIds (preserve any existing shops they already access)
-      const existingNewOwnerAuth = Array.isArray(newOwnerUserDoc.authorizedTenantIds)
+      const existingNewOwnerAuth = Array.isArray(newOwnerUserDoc?.authorizedTenantIds)
         ? (newOwnerUserDoc.authorizedTenantIds as unknown[]).filter(
             (id): id is string => typeof id === 'string' && VALID_ID_REGEX.test(id)
           )
         : [];
       const newOwnerAuthSet = Array.from(new Set([...existingNewOwnerAuth, tenantId])).slice(0, 20);
-      const newOwnerRole = String(newOwnerUserDoc.role || '') === 'super_admin' ? 'super_admin' : 'shop_owner';
+      const newOwnerRole =
+        newOwnerEmail.toLowerCase() === SUPER_ADMIN_EMAIL.toLowerCase() ? 'super_admin' : 'shop_owner';
       const resolvedNewDisplayName =
-        (typeof newOwnerUserDoc.displayName === 'string' && newOwnerUserDoc.displayName.trim()) || newOwnerFullName;
+        (typeof newOwnerUserDoc?.displayName === 'string' && newOwnerUserDoc.displayName.trim()) || newOwnerFullName;
       const resolvedNewPhone =
-        (typeof newOwnerUserDoc.phone === 'string' && newOwnerUserDoc.phone.trim()) || newOwnerPhone;
+        (typeof newOwnerUserDoc?.phone === 'string' && newOwnerUserDoc.phone.trim()) || newOwnerPhone;
 
       const writes: FirestoreBatchWriteSpec[] = [
-        // A. Update ONLY ownerId, ownerName, updatedAt on existing tenant — ZERO existing data touched!
+        // A. Update ONLY ownerId, ownerName, ownerEmail, updatedAt on existing tenant — ZERO existing data touched!
         {
           docPath: `tenants/${tenantId}`,
           fields: {
             ownerId: newOwnerUid,
             ownerName: newOwnerFullName.slice(0, 120),
+            ownerEmail: newOwnerEmail.toLowerCase().slice(0, 200),
           },
-          updateMaskFields: ['ownerId', 'ownerName'],
+          updateMaskFields: ['ownerId', 'ownerName', 'ownerEmail'],
           serverTimestampFields: ['updatedAt'],
         },
         // B. Grant Shop Owner role & link existing tenantId to new owner
-        {
-          docPath: `users/${newOwnerUid}`,
-          fields: {
-            role: newOwnerRole,
-            tenantId,
-            authorizedTenantIds: newOwnerAuthSet,
-            displayName: resolvedNewDisplayName.slice(0, 120),
-            phone: resolvedNewPhone.slice(0, 40),
-          },
-          updateMaskFields: ['role', 'tenantId', 'authorizedTenantIds', 'displayName', 'phone'],
-          serverTimestampFields: ['updatedAt'],
-        },
+        newOwnerUserDoc
+          ? {
+              docPath: `users/${newOwnerUid}`,
+              fields: {
+                role: newOwnerRole,
+                tenantId,
+                authorizedTenantIds: newOwnerAuthSet,
+                displayName: resolvedNewDisplayName.slice(0, 120),
+                phone: resolvedNewPhone.slice(0, 40),
+              },
+              updateMaskFields: ['role', 'tenantId', 'authorizedTenantIds', 'displayName', 'phone'],
+              serverTimestampFields: ['updatedAt'],
+            }
+          : {
+              docPath: `users/${newOwnerUid}`,
+              fields: {
+                uid: newOwnerUid,
+                email: newOwnerEmail.slice(0, 200),
+                displayName: resolvedNewDisplayName.slice(0, 120),
+                phone: resolvedNewPhone.slice(0, 40),
+                role: newOwnerRole,
+                tenantId,
+                authorizedTenantIds: newOwnerAuthSet,
+              },
+              serverTimestampFields: ['createdAt', 'updatedAt'],
+            },
       ];
 
       // C. Update previous owner safely:
@@ -3640,6 +4321,22 @@ ${JSON.stringify(compactCustomers)}`;
           updateMaskFields: ['role', 'tenantId', 'authorizedTenantIds'],
           serverTimestampFields: ['updatedAt'],
         });
+
+        // Also deactivate any residual employee record for the previous owner on this shop
+        const prevEmpDoc = await fetchFirestoreDocAsUser(
+          `tenants/${tenantId}/employees/${previousOwnerUid}`,
+          caller.token
+        ).catch(() => null);
+        if (prevEmpDoc && prevEmpDoc.isActive === true) {
+          writes.push({
+            docPath: `tenants/${tenantId}/employees/${previousOwnerUid}`,
+            fields: {
+              isActive: false,
+            },
+            updateMaskFields: ['isActive'],
+            serverTimestampFields: ['updatedAt'],
+          });
+        }
       }
 
       // D. Mark transfer request approved with full audit metadata
@@ -3767,23 +4464,48 @@ ${JSON.stringify(compactCustomers)}`;
         transferredAtIso: nowIso,
       });
     } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Ownership transfer failed.';
-      if (msg === 'UNAUTHENTICATED') {
-        res.status(401).json({ success: false, error: 'Authentication required.' });
+      if (err instanceof AdminAuthError) {
+        res.status(403).json({
+          success: false,
+          errorCode: err.errorCode,
+          error: err.diagnosticMessage,
+          diagnostics: err.diagnostics,
+        });
         return;
       }
-      if (msg === 'FORBIDDEN') {
-        res.status(403).json({ success: false, error: 'Only System Admin can approve shop ownership transfers.' });
+      if (err instanceof FirestoreAccessError) {
+        res.status(err.firestoreStatus === 401 ? 401 : 403).json({
+          success: false,
+          errorCode: err.firestoreStatus === 401 ? 'FIRESTORE_UNAUTHENTICATED' : 'FIRESTORE_PERMISSION_DENIED',
+          error: `Firestore rejected access to "${err.firestorePath}" (${err.firestoreDetail}). Confirm your System Admin session token is fresh and Firestore security rules are deployed.`,
+        });
+        return;
+      }
+      const msg = err instanceof Error ? err.message : 'Ownership transfer failed.';
+      if (msg === 'UNAUTHENTICATED' || msg.startsWith('FIRESTORE_UNAUTHENTICATED')) {
+        res.status(401).json({
+          success: false,
+          errorCode: 'UNAUTHENTICATED',
+          error: 'Authentication required. Please sign in again as System Admin.',
+        });
+        return;
+      }
+      if (msg.startsWith('FIRESTORE_PERMISSION_DENIED')) {
+        res.status(403).json({
+          success: false,
+          errorCode: 'FIRESTORE_PERMISSION_DENIED',
+          error: `Firestore denied one of the ownership transfer updates (${msg.replace('FIRESTORE_PERMISSION_DENIED: ', '')}).`,
+        });
         return;
       }
       res.status(500).json({ success: false, error: msg });
     }
   });
 
-  // 4. System Admin ONLY rejects a pending ownership transfer request with a mandatory reason
+  // 4. Authorized System Admin ONLY rejects a pending ownership transfer request with a mandatory reason
   app.post('/api/admin/ownership-transfers/:requestId/reject', async (req: Request, res: Response) => {
     try {
-      const caller = await requireSuperAdmin(req);
+      const caller = await requireAuthorizedOwnershipAdmin(req);
       const requestId = String(req.params.requestId || '').trim();
       if (!VALID_ID_REGEX.test(requestId)) {
         res.status(400).json({ success: false, error: 'Invalid request ID.' });
@@ -3802,10 +4524,11 @@ ${JSON.stringify(compactCustomers)}`;
         res.status(404).json({ success: false, error: 'Ownership transfer request not found.' });
         return;
       }
-      if (String(reqDoc.status || '') !== 'pending') {
+      const rejStatus = String(reqDoc.status || '');
+      if (rejStatus !== 'pending' && rejStatus !== 'accepted_by_recipient' && rejStatus !== 'invited') {
         res.status(400).json({
           success: false,
-          error: `This request has already been processed (status: ${String(reqDoc.status)}).`,
+          error: `This transfer has already been processed (status: ${rejStatus}).`,
         });
         return;
       }
@@ -3876,13 +4599,379 @@ ${JSON.stringify(compactCustomers)}`;
         reviewedAtIso: nowIso,
       });
     } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Unable to reject request.';
-      if (msg === 'UNAUTHENTICATED') {
-        res.status(401).json({ success: false, error: 'Authentication required.' });
+      if (err instanceof AdminAuthError) {
+        res.status(403).json({
+          success: false,
+          errorCode: err.errorCode,
+          error: err.diagnosticMessage,
+          diagnostics: err.diagnostics,
+        });
         return;
       }
-      if (msg === 'FORBIDDEN') {
-        res.status(403).json({ success: false, error: 'Only System Admin can reject shop ownership transfers.' });
+      if (err instanceof FirestoreAccessError) {
+        res.status(err.firestoreStatus === 401 ? 401 : 403).json({
+          success: false,
+          errorCode: err.firestoreStatus === 401 ? 'FIRESTORE_UNAUTHENTICATED' : 'FIRESTORE_PERMISSION_DENIED',
+          error: `Firestore rejected access to "${err.firestorePath}" (${err.firestoreDetail}).`,
+        });
+        return;
+      }
+      const msg = err instanceof Error ? err.message : 'Unable to reject request.';
+      if (msg === 'UNAUTHENTICATED' || msg.startsWith('FIRESTORE_UNAUTHENTICATED')) {
+        res.status(401).json({
+          success: false,
+          errorCode: 'UNAUTHENTICATED',
+          error: 'Authentication required. Please sign in again as System Admin.',
+        });
+        return;
+      }
+      if (msg.startsWith('FIRESTORE_PERMISSION_DENIED')) {
+        res.status(403).json({
+          success: false,
+          errorCode: 'FIRESTORE_PERMISSION_DENIED',
+          error: `Firestore denied the rejection update (${msg.replace('FIRESTORE_PERMISSION_DENIED: ', '')}).`,
+        });
+        return;
+      }
+      res.status(500).json({ success: false, error: msg });
+    }
+  });
+
+  // 5. System Admin Auth Diagnostics (strictly inspects only the authenticated caller's own claims & records)
+  app.get('/api/admin/auth-status', async (req: Request, res: Response) => {
+    try {
+      const caller = await verifyFirebaseBearer(req);
+      const diagnostics = await evaluateSuperAdminCaller(caller);
+      res.json({
+        success: true,
+        ...diagnostics,
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Authentication verification failed.';
+      if (msg === 'UNAUTHENTICATED') {
+        res.status(401).json({
+          success: false,
+          errorCode: 'UNAUTHENTICATED',
+          error: 'Missing, expired, or invalid Firebase ID token. Please sign in again.',
+        });
+        return;
+      }
+      res.status(500).json({ success: false, error: msg });
+    }
+  });
+
+  // 6. Direct Authorized System Admin "Change Shop Owner" backend endpoint (atomic commit + live verification)
+  app.post('/api/admin/change-shop-owner', async (req: Request, res: Response) => {
+    try {
+      const caller = await requireAuthorizedOwnershipAdmin(req);
+      const body = (req.body || {}) as {
+        tenantId?: unknown;
+        newOwnerUid?: unknown;
+        newOwnerIdentifier?: unknown;
+      };
+      const cleanTenantId = typeof body.tenantId === 'string' ? body.tenantId.trim() : '';
+      let cleanNewOwnerUid = typeof body.newOwnerUid === 'string' ? body.newOwnerUid.trim() : '';
+      const rawOwnerIdentifier = typeof body.newOwnerIdentifier === 'string' ? body.newOwnerIdentifier.trim() : '';
+
+      if (!VALID_ID_REGEX.test(cleanTenantId)) {
+        res.status(400).json({ success: false, error: 'Invalid Shop ID.' });
+        return;
+      }
+
+      if (!cleanNewOwnerUid && rawOwnerIdentifier) {
+        const allUsers = await fetchAllFirestoreCollectionAsUser('users', caller.token);
+        const lowerIdent = rawOwnerIdentifier.toLowerCase();
+        const normPhone = normalizeTzPhone(rawOwnerIdentifier);
+        const found = allUsers.find((u) => {
+          const uEmail = String(u.email || '').trim().toLowerCase();
+          const uPhoneNorm = normalizeTzPhone(String(u.phone || ''));
+          return (
+            (uEmail && uEmail === lowerIdent) ||
+            (normPhone && uPhoneNorm && uPhoneNorm === normPhone)
+          );
+        });
+        if (!found || !VALID_ID_REGEX.test(String(found.id || ''))) {
+          res.status(404).json({
+            success: false,
+            error: `No registered user found matching "${rawOwnerIdentifier}".`,
+          });
+          return;
+        }
+        cleanNewOwnerUid = String(found.id);
+      }
+
+      if (!VALID_ID_REGEX.test(cleanNewOwnerUid)) {
+        res.status(400).json({ success: false, error: 'Invalid new owner user UID.' });
+        return;
+      }
+
+      const [tenantDoc, newOwnerDoc, allTenants] = await Promise.all([
+        fetchFirestoreDocAsUser(`tenants/${cleanTenantId}`, caller.token),
+        fetchFirestoreDocAsUser(`users/${cleanNewOwnerUid}`, caller.token),
+        fetchAllFirestoreCollectionAsUser('tenants', caller.token),
+      ]);
+
+      if (!tenantDoc) {
+        res.status(404).json({ success: false, error: `Shop (${cleanTenantId}) was not found.` });
+        return;
+      }
+      if (!newOwnerDoc) {
+        res.status(404).json({ success: false, error: 'Selected user account was not found in registered users.' });
+        return;
+      }
+
+      const tenantName = String(tenantDoc.name || cleanTenantId).trim() || cleanTenantId;
+      const previousOwnerUid = String(tenantDoc.ownerId || '').trim();
+      const newOwnerEmail = String(newOwnerDoc.email || '').trim().toLowerCase();
+      const newOwnerName =
+        (typeof newOwnerDoc.displayName === 'string' && newOwnerDoc.displayName.trim()) ||
+        newOwnerEmail ||
+        'Shop Owner';
+      const newOwnerPhone = typeof newOwnerDoc.phone === 'string' ? newOwnerDoc.phone.trim() : '';
+
+      if (!newOwnerEmail) {
+        res.status(400).json({ success: false, error: 'Selected user does not have a valid registered email address.' });
+        return;
+      }
+      if (previousOwnerUid === cleanNewOwnerUid) {
+        res.status(400).json({
+          success: false,
+          error: `${newOwnerEmail} is already the current owner of "${tenantName}".`,
+        });
+        return;
+      }
+
+      let previousOwnerDoc: Record<string, unknown> | null = null;
+      let previousOwnerIsAdmin = false;
+      let prevEmpDoc: Record<string, unknown> | null = null;
+      if (previousOwnerUid && VALID_ID_REGEX.test(previousOwnerUid)) {
+        const [pDoc, pAdminDoc, pEmp] = await Promise.all([
+          fetchFirestoreDocAsUser(`users/${previousOwnerUid}`, caller.token).catch(() => null),
+          fetchFirestoreDocAsUser(`admins/${previousOwnerUid}`, caller.token).catch(() => null),
+          fetchFirestoreDocAsUser(`tenants/${cleanTenantId}/employees/${previousOwnerUid}`, caller.token).catch(
+            () => null
+          ),
+        ]);
+        previousOwnerDoc = pDoc;
+        prevEmpDoc = pEmp;
+        const prevEmailLower = String(previousOwnerDoc?.email || tenantDoc.ownerEmail || '').trim().toLowerCase();
+        previousOwnerIsAdmin = Boolean(
+          prevEmailLower === SUPER_ADMIN_EMAIL.toLowerCase() ||
+            String(previousOwnerDoc?.role || '') === 'super_admin' ||
+            Boolean(pAdminDoc)
+        );
+      }
+
+      // Strictly NEVER grant System Admin privileges to ordinary shop owners or staff
+      const newOwnerIsAuthorizedSystemAdmin = newOwnerEmail === SUPER_ADMIN_EMAIL.toLowerCase();
+      const assignedNewOwnerRole = newOwnerIsAuthorizedSystemAdmin ? 'super_admin' : 'shop_owner';
+
+      const existingNewAuth = Array.isArray(newOwnerDoc.authorizedTenantIds)
+        ? (newOwnerDoc.authorizedTenantIds as unknown[]).filter(
+            (id): id is string => typeof id === 'string' && VALID_ID_REGEX.test(id)
+          )
+        : [];
+      const nextNewOwnerAuth = Array.from(new Set([...existingNewAuth, cleanTenantId])).slice(0, 20);
+      const nowIso = new Date().toISOString();
+
+      const writes: FirestoreBatchWriteSpec[] = [
+        {
+          docPath: `tenants/${cleanTenantId}`,
+          fields: {
+            ownerId: cleanNewOwnerUid,
+            ownerName: newOwnerName.slice(0, 120),
+            ownerEmail: newOwnerEmail.slice(0, 200),
+          },
+          updateMaskFields: ['ownerId', 'ownerName', 'ownerEmail'],
+          serverTimestampFields: ['updatedAt'],
+        },
+        {
+          docPath: `users/${cleanNewOwnerUid}`,
+          fields: {
+            role: assignedNewOwnerRole,
+            tenantId: cleanTenantId,
+            authorizedTenantIds: nextNewOwnerAuth,
+            displayName: newOwnerName.slice(0, 120),
+            phone: newOwnerPhone.slice(0, 40),
+          },
+          updateMaskFields: ['role', 'tenantId', 'authorizedTenantIds', 'displayName', 'phone'],
+          serverTimestampFields: ['updatedAt'],
+        },
+      ];
+
+      const prevOwnerEmail = String(previousOwnerDoc?.email || tenantDoc.ownerEmail || '').trim();
+      if (previousOwnerDoc && previousOwnerUid && previousOwnerUid !== cleanNewOwnerUid) {
+        const prevAuthRaw = Array.isArray(previousOwnerDoc.authorizedTenantIds)
+          ? (previousOwnerDoc.authorizedTenantIds as unknown[]).filter(
+              (id): id is string => typeof id === 'string' && VALID_ID_REGEX.test(id) && id !== cleanTenantId
+            )
+          : [];
+        const otherOwnedTenants = allTenants
+          .filter((t) => String(t.id || '') !== cleanTenantId && String(t.ownerId || '') === previousOwnerUid)
+          .map((t) => String(t.id));
+        const nextPrevAuth = Array.from(new Set([...prevAuthRaw, ...otherOwnedTenants])).slice(0, 20);
+        const prevCurrentTenant = String(previousOwnerDoc.tenantId || '');
+        const nextPrevTenantId = prevCurrentTenant === cleanTenantId ? nextPrevAuth[0] || '' : prevCurrentTenant;
+
+        let nextPrevRole = String(previousOwnerDoc.role || 'customer');
+        if (previousOwnerIsAdmin) {
+          nextPrevRole = 'super_admin';
+        } else if (otherOwnedTenants.length > 0) {
+          nextPrevRole = 'shop_owner';
+        } else if (nextPrevRole === 'shop_owner') {
+          nextPrevRole = 'customer';
+        }
+
+        writes.push({
+          docPath: `users/${previousOwnerUid}`,
+          fields: {
+            role: nextPrevRole,
+            tenantId: nextPrevTenantId,
+            authorizedTenantIds: nextPrevAuth,
+          },
+          updateMaskFields: ['role', 'tenantId', 'authorizedTenantIds'],
+          serverTimestampFields: ['updatedAt'],
+        });
+      }
+
+      if (prevEmpDoc && prevEmpDoc.isActive === true) {
+        writes.push({
+          docPath: `tenants/${cleanTenantId}/employees/${previousOwnerUid}`,
+          fields: { isActive: false },
+          updateMaskFields: ['isActive'],
+          serverTimestampFields: ['updatedAt'],
+        });
+      }
+
+      const platformAuditId = `aud_own_${Date.now().toString(36)}_${crypto.randomBytes(3).toString('hex')}`;
+      const tenantAuditId = `aud_ownt_${Date.now().toString(36)}_${crypto.randomBytes(3).toString('hex')}`;
+      const notifId = `ntf_own_${Date.now().toString(36)}_${crypto.randomBytes(3).toString('hex')}`;
+      const auditSummary = `Changed owner of "${tenantName}" (${cleanTenantId}) from ${prevOwnerEmail || previousOwnerUid || 'previous_owner'} to ${newOwnerEmail} (${cleanNewOwnerUid})`.slice(
+        0,
+        400
+      );
+
+      writes.push(
+        {
+          docPath: `auditLogs/${platformAuditId}`,
+          fields: {
+            tenantId: cleanTenantId,
+            actorUid: caller.uid,
+            actorEmail: caller.email.slice(0, 200),
+            actorName: caller.email.slice(0, 120),
+            action: 'CHANGE_SHOP_OWNER',
+            entityType: 'tenant',
+            entityId: cleanTenantId,
+            summary: auditSummary,
+            previousValue: previousOwnerUid.slice(0, 400),
+            newValue: cleanNewOwnerUid.slice(0, 400),
+          },
+          serverTimestampFields: ['createdAt'],
+          mustNotExist: true,
+        },
+        {
+          docPath: `tenants/${cleanTenantId}/auditLogs/${tenantAuditId}`,
+          fields: {
+            tenantId: cleanTenantId,
+            actorUid: caller.uid,
+            actorEmail: caller.email.slice(0, 200),
+            actorName: caller.email.slice(0, 120),
+            action: 'CHANGE_SHOP_OWNER',
+            entityType: 'tenant',
+            entityId: cleanTenantId,
+            summary: auditSummary,
+            previousValue: previousOwnerUid.slice(0, 400),
+            newValue: cleanNewOwnerUid.slice(0, 400),
+          },
+          serverTimestampFields: ['createdAt'],
+          mustNotExist: true,
+        },
+        {
+          docPath: `platformNotifications/${notifId}`,
+          fields: {
+            title: 'Shop Ownership Assigned',
+            message: `You have been assigned as the Shop Owner of "${tenantName}" (${newOwnerEmail}). All existing shop records, inventory, sales, customers, SMS settings, and subscription data have been preserved.`.slice(
+              0,
+              800
+            ),
+            targetTenantId: cleanTenantId,
+            severity: 'info',
+            createdBy: caller.uid,
+          },
+          serverTimestampFields: ['createdAt'],
+          mustNotExist: true,
+        }
+      );
+
+      await commitFirestoreBatchAsUser(writes, caller.token);
+
+      // Post-commit live verification read-back
+      const [verifiedTenant, verifiedNewOwner] = await Promise.all([
+        fetchFirestoreDocAsUser(`tenants/${cleanTenantId}`, caller.token).catch(() => null),
+        fetchFirestoreDocAsUser(`users/${cleanNewOwnerUid}`, caller.token).catch(() => null),
+      ]);
+
+      const tenantOwnerMatches =
+        verifiedTenant?.ownerId === cleanNewOwnerUid &&
+        String(verifiedTenant?.ownerEmail || '').toLowerCase() === newOwnerEmail;
+      const userProfileMatches =
+        verifiedNewOwner?.tenantId === cleanTenantId &&
+        Array.isArray(verifiedNewOwner?.authorizedTenantIds) &&
+        (verifiedNewOwner.authorizedTenantIds as unknown[]).includes(cleanTenantId) &&
+        (verifiedNewOwner?.role === 'shop_owner' || verifiedNewOwner?.role === 'super_admin');
+      const verified = Boolean(tenantOwnerMatches && userProfileMatches);
+
+      res.json({
+        success: true,
+        tenantId: cleanTenantId,
+        tenantName,
+        newOwnerUid: cleanNewOwnerUid,
+        newOwnerEmail,
+        newOwnerName,
+        newOwnerRole: assignedNewOwnerRole,
+        previousOwnerUid,
+        previousOwnerEmail: prevOwnerEmail,
+        previousOwnerPreservedAsAdmin: previousOwnerIsAdmin,
+        reassignedAtIso: nowIso,
+        verified,
+        verificationSummary: verified
+          ? `Verified: ${newOwnerEmail} (UID: ${cleanNewOwnerUid}) now owns "${tenantName}" (${cleanTenantId}) with full Shop Owner permissions.`
+          : 'Reassignment saved, but live verification read-back could not confirm every field. Please refresh and inspect the shop row.',
+        authorizedBy: caller.adminVerificationSource,
+      });
+    } catch (err) {
+      if (err instanceof AdminAuthError) {
+        res.status(403).json({
+          success: false,
+          errorCode: err.errorCode,
+          error: err.diagnosticMessage,
+          diagnostics: err.diagnostics,
+        });
+        return;
+      }
+      if (err instanceof FirestoreAccessError) {
+        res.status(err.firestoreStatus === 401 ? 401 : 403).json({
+          success: false,
+          errorCode: err.firestoreStatus === 401 ? 'FIRESTORE_UNAUTHENTICATED' : 'FIRESTORE_PERMISSION_DENIED',
+          error: `Firestore rejected access to "${err.firestorePath}" (${err.firestoreDetail}). Confirm your System Admin session is fresh and Firestore security rules are deployed.`,
+        });
+        return;
+      }
+      const msg = err instanceof Error ? err.message : 'Unable to change shop owner.';
+      if (msg === 'UNAUTHENTICATED' || msg.startsWith('FIRESTORE_UNAUTHENTICATED')) {
+        res.status(401).json({
+          success: false,
+          errorCode: 'UNAUTHENTICATED',
+          error: 'Authentication required. Please sign in again as System Admin.',
+        });
+        return;
+      }
+      if (msg.startsWith('FIRESTORE_PERMISSION_DENIED')) {
+        res.status(403).json({
+          success: false,
+          errorCode: 'FIRESTORE_PERMISSION_DENIED',
+          error: `Firestore denied the shop owner update (${msg.replace('FIRESTORE_PERMISSION_DENIED: ', '')}).`,
+        });
         return;
       }
       res.status(500).json({ success: false, error: msg });

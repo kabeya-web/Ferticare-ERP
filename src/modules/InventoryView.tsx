@@ -15,10 +15,8 @@ import {
 } from 'lucide-react';
 import {
   adjustProductStock,
-  bulkUpdateProductsOutOfStockDisplay,
   createProduct,
   deleteProduct,
-  saveTenantSettings,
   updateProduct,
 } from '../lib/firestoreService';
 import { compressImageToDataUrl, formatDateTime, formatMoney, isSafeMediaUrl } from '../lib/format';
@@ -100,8 +98,6 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
   const [isPublic, setIsPublic] = useState(true);
   const [requiresPrescription, setRequiresPrescription] = useState(false);
   const [hideWhenOutOfStock, setHideWhenOutOfStock] = useState(false);
-  const [showOutOfStock, setShowOutOfStock] = useState(false);
-  const [togglingOos, setTogglingOos] = useState(false);
 
   // Stock Adjustment Modal
   const [adjProduct, setAdjProduct] = useState<Product | null>(null);
@@ -118,48 +114,6 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
     () => (isTabasamu ? getTabasamuCatalogMissingCount(products) : 0),
     [isTabasamu, products]
   );
-
-  const shopShowOutOfStock = Boolean(settings?.showOutOfStock);
-
-  const handleToggleShopOutOfStock = async () => {
-    if (!canWrite || togglingOos) return;
-    const nextValue = !shopShowOutOfStock;
-    setTogglingOos(true);
-    setFeedback(null);
-    try {
-      if (isOwner) {
-        await saveTenantSettings(tenant.id, {
-          whatsappProvider: settings?.whatsappProvider || 'wa_me_direct',
-          whatsappPhoneNumberId: settings?.whatsappPhoneNumberId || '',
-          whatsappBusinessAccountId: settings?.whatsappBusinessAccountId || '',
-          senderDisplayName: settings?.senderDisplayName || tenant.name,
-          receiptFooter: settings?.receiptFooter || 'Thank you for choosing us.',
-          defaultTaxRate: settings?.defaultTaxRate || 0,
-          followUpDays: settings?.followUpDays ?? 14,
-          showOutOfStock: nextValue,
-        });
-      }
-      await bulkUpdateProductsOutOfStockDisplay(
-        { id: tenant.id, name: tenant.name, currency: tenant.currency || 'TZS' },
-        products,
-        nextValue
-      );
-      await onRefresh();
-      setFeedback({
-        type: 'ok',
-        text: nextValue
-          ? 'Out-of-stock badges are now SHOWN when stock reaches 0 (catalog & customer shop updated).'
-          : 'Out-of-stock badges are now HIDDEN — all products show as Available even with 0 stock.',
-      });
-    } catch (err) {
-      setFeedback({
-        type: 'err',
-        text: err instanceof Error ? err.message : 'Failed to update out-of-stock display setting.',
-      });
-    } finally {
-      setTogglingOos(false);
-    }
-  };
 
   const handleSyncTabasamuCatalog = async () => {
     if (!canWrite || !isOwner || syncingCatalog) return;
@@ -296,7 +250,6 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
     setIsPublic(true);
     setRequiresPrescription(false);
     setHideWhenOutOfStock(false);
-    setShowOutOfStock(shopShowOutOfStock);
     setModalOpen(true);
   };
 
@@ -333,7 +286,6 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
     setIsPublic(Boolean(p.isPublic));
     setRequiresPrescription(Boolean(p.requiresPrescription));
     setHideWhenOutOfStock(Boolean(p.hideWhenOutOfStock));
-    setShowOutOfStock(p.showOutOfStock !== undefined ? Boolean(p.showOutOfStock) : shopShowOutOfStock);
     setModalOpen(true);
   };
 
@@ -380,7 +332,7 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
         isPublic,
         requiresPrescription,
         hideWhenOutOfStock,
-        showOutOfStock,
+        showOutOfStock: false,
       };
       const tenantMeta = { id: tenant.id, name: tenant.name, currency: tenant.currency };
       if (editing) {
@@ -654,35 +606,6 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
                 </option>
               ))}
             </select>
-
-            {canWrite && (
-              <button
-                type="button"
-                disabled={togglingOos}
-                onClick={handleToggleShopOutOfStock}
-                className={`inline-flex items-center gap-2 px-3 py-2 text-xs font-semibold rounded-lg border transition-colors ${
-                  shopShowOutOfStock
-                    ? 'bg-rose-50 dark:bg-rose-950/30 text-rose-700 dark:text-rose-300 border-rose-200 dark:border-rose-800'
-                    : 'bg-emerald-50 dark:bg-emerald-950/30 text-emerald-700 dark:text-emerald-300 border-emerald-200 dark:border-emerald-800'
-                }`}
-                title="Toggle whether products with 0 stock display 'Out of Stock' or stay 'Available'"
-              >
-                <span
-                  className={`w-7 h-4 rounded-full relative transition-colors inline-flex items-center px-0.5 ${
-                    shopShowOutOfStock ? 'bg-rose-500 justify-end' : 'bg-emerald-600 justify-start'
-                  }`}
-                >
-                  <span className="w-3 h-3 rounded-full bg-white shadow-sm" />
-                </span>
-                <span>
-                  {togglingOos
-                    ? 'Updating...'
-                    : shopShowOutOfStock
-                      ? 'Showing "Out of Stock" at 0'
-                      : 'Show as Available even at 0 stock'}
-                </span>
-              </button>
-            )}
           </div>
 
           {filtered.length === 0 ? (
@@ -762,36 +685,18 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
                           </div>
                         )}
                         <div className="flex items-center justify-between">
-                          <span className="text-slate-500">Availability</span>
-                          {(() => {
-                            const effectiveShowOos =
-                              p.showOutOfStock !== undefined ? p.showOutOfStock : shopShowOutOfStock;
-                            if (p.stockQuantity <= 0 && !effectiveShowOos) {
-                              return (
-                                <span className="font-semibold text-emerald-700 dark:text-emerald-400">
-                                  Available
-                                </span>
-                              );
-                            }
-                            if (p.stockQuantity <= 0 && effectiveShowOos) {
-                              return (
-                                <span className="font-mono-num font-semibold text-rose-600">
-                                  Out of stock (0 {p.unit})
-                                </span>
-                              );
-                            }
-                            return (
-                              <span
-                                className={`font-mono-num font-semibold ${
-                                  isLow
-                                    ? 'text-amber-600'
-                                    : 'text-emerald-700 dark:text-emerald-400'
-                                }`}
-                              >
-                                {p.stockQuantity} {p.unit}
-                              </span>
-                            );
-                          })()}
+                          <span className="text-slate-500">Stock on Hand</span>
+                          <span
+                            className={`font-mono-num font-semibold ${
+                              p.stockQuantity <= 0
+                                ? 'text-slate-500 dark:text-slate-400'
+                                : isLow
+                                  ? 'text-amber-600'
+                                  : 'text-emerald-700 dark:text-emerald-400'
+                            }`}
+                          >
+                            {p.stockQuantity} {p.unit}
+                          </span>
                         </div>
                       </div>
 
@@ -1302,17 +1207,6 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
                   />
                   <span className="font-medium text-slate-800 dark:text-slate-200">
                     Prescription-only (requires pharmacist prescription approval before dispensing)
-                  </span>
-                </label>
-                <label className="flex items-center gap-2 cursor-pointer">
-                  <input
-                    type="checkbox"
-                    checked={showOutOfStock}
-                    onChange={(e) => setShowOutOfStock(e.target.checked)}
-                    className="rounded border-slate-300"
-                  />
-                  <span className="font-medium text-slate-800 dark:text-slate-200">
-                    Show &ldquo;Out of Stock&rdquo; when stock is 0 (uncheck to stay Available even with 0 stock)
                   </span>
                 </label>
                 <label className="flex items-center gap-2 cursor-pointer">

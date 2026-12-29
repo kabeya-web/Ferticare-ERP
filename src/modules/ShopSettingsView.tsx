@@ -7,24 +7,37 @@ import {
   History,
   Lock,
   LogOut,
+  Phone,
+  PiggyBank,
   Receipt,
   Save,
   Store,
   Upload,
   User,
 } from 'lucide-react';
+import { doc, updateDoc } from 'firebase/firestore';
 import { ErpPageHero } from '../components/ErpUi';
-import { saveTenantSettings, updateTenantProfile } from '../lib/firestoreService';
+import { db } from '../lib/firebase';
 import {
+  checkPhoneAvailability,
+  saveTenantSettings,
+  syncPhoneLoginIndex,
+  updateTenantProfile,
+} from '../lib/firestoreService';
+import {
+  clampStr,
   compressImageToDataUrl,
   formatMoney,
   isSafeMediaUrl,
+  normalizeLoginPhone,
 } from '../lib/format';
 import {
   BUSINESS_TYPE_LABELS,
+  getConfiguredSavingsAccounts,
   PHARMACY_SERVICES,
   type BusinessType,
   type FulfilmentMethod,
+  type SavingsAccountConfig,
   type Tenant,
   type TenantSettings,
   type UserProfile,
@@ -102,6 +115,15 @@ export function ShopSettingsView({
   const [saving, setSaving] = useState(false);
   const [banner, setBanner] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
 
+  // 3 Configurable Savings & Investment Accounts
+  const [savingsAccounts, setSavingsAccounts] = useState<SavingsAccountConfig[]>(() =>
+    getConfiguredSavingsAccounts(settings?.savingsAccounts)
+  );
+
+  // Account Login Mobile Phone Number
+  const [loginPhoneInput, setLoginPhoneInput] = useState(profile?.phone || '');
+  const [savingLoginPhone, setSavingLoginPhone] = useState(false);
+
   useEffect(() => {
     setName(tenant.name || '');
     setTagline(tenant.tagline || '');
@@ -130,7 +152,12 @@ export function ShopSettingsView({
     setWhatsappPhoneNumberId(settings.whatsappPhoneNumberId || '');
     setWhatsappBusinessAccountId(settings.whatsappBusinessAccountId || '');
     setFollowUpDays(String(settings.followUpDays ?? 14));
+    setSavingsAccounts(getConfiguredSavingsAccounts(settings.savingsAccounts));
   }, [settings]);
+
+  useEffect(() => {
+    setLoginPhoneInput(profile?.phone || '');
+  }, [profile?.phone]);
 
   const hasUnsavedChanges = useMemo(() => {
     const savedServices = JSON.stringify([...(tenant.servicesOffered || ['Over-the-counter medicines'])].sort());
@@ -240,19 +267,71 @@ export function ShopSettingsView({
         receiptFooter: receiptFooter.trim(),
         defaultTaxRate: settings?.defaultTaxRate || 0,
         followUpDays: Math.max(0, Number(followUpDays) || 14),
-        showOutOfStock: Boolean(settings?.showOutOfStock),
+        showOutOfStock: false,
         hiddenExpenseCategories: settings?.hiddenExpenseCategories || [],
+        savingsAccounts: savingsAccounts.map((acc, idx) => ({
+          id: acc.id,
+          name: clampStr(acc.name.trim() || `Savings Account ${idx + 1}`, 80),
+          description: clampStr(acc.description.trim(), 240),
+        })),
       });
 
       setBanner({
         type: 'success',
-        text: 'Shop profile, receipt settings, and marketplace configuration saved.',
+        text: 'Shop profile, 3 savings accounts, receipt settings, and marketplace configuration saved.',
       });
       await onRefresh();
     } catch (err) {
       setBanner({ type: 'error', text: err instanceof Error ? err.message : 'Failed to save settings.' });
     } finally {
       setSaving(false);
+    }
+  };
+
+  const handleSaveLoginPhone = async () => {
+    if (!profile?.uid || !userEmail) return;
+    const raw = loginPhoneInput.trim();
+    const normalized = raw ? normalizeLoginPhone(raw) : '';
+    if (raw && !normalized) {
+      setBanner({
+        type: 'error',
+        text: 'Please enter a valid mobile phone number (e.g. 0712 345 678 or +255 712 345 678).',
+      });
+      return;
+    }
+
+    setSavingLoginPhone(true);
+    setBanner(null);
+    try {
+      if (normalized) {
+        const availability = await checkPhoneAvailability(normalized, profile.uid);
+        if (!availability.available) {
+          setBanner({
+            type: 'error',
+            text: 'This mobile phone number is already registered to another account.',
+          });
+          setSavingLoginPhone(false);
+          return;
+        }
+      }
+      await updateDoc(doc(db, 'users', profile.uid), {
+        phone: normalized || '',
+      });
+      await syncPhoneLoginIndex(profile.uid, userEmail, normalized || '', profile.phone || '');
+      setBanner({
+        type: 'success',
+        text: normalized
+          ? `Login mobile number updated (${normalized}). You can now sign in with either your email or this phone number.`
+          : 'Login mobile number removed from your profile.',
+      });
+      await onRefresh();
+    } catch (err) {
+      setBanner({
+        type: 'error',
+        text: err instanceof Error ? err.message : 'Failed to update login phone number.',
+      });
+    } finally {
+      setSavingLoginPhone(false);
     }
   };
 
@@ -327,6 +406,34 @@ export function ShopSettingsView({
             <div className="col-span-2 p-3 rounded-xl bg-slate-50 dark:bg-slate-800/60">
               <div className="text-slate-500">Signed-in Email</div>
               <div className="font-mono-num font-semibold text-slate-900 dark:text-white mt-0.5">{userEmail}</div>
+            </div>
+            <div className="col-span-2 p-3 rounded-xl bg-slate-50 dark:bg-slate-800/60 space-y-2">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-slate-500 inline-flex items-center gap-1.5">
+                  <Phone className="w-3.5 h-3.5 text-[#132B67] dark:text-sky-400" />
+                  Login Mobile Phone Number
+                </span>
+                <span className="text-[10px] font-semibold text-emerald-700 dark:text-emerald-300">
+                  Works for Sign-In &amp; Password Reset
+                </span>
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                <input
+                  type="tel"
+                  value={loginPhoneInput}
+                  onChange={(e) => setLoginPhoneInput(e.target.value)}
+                  placeholder="0712 345 678 or +255712345678"
+                  className="flex-1 min-w-[180px] px-3 py-1.5 text-xs font-mono-num bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-lg"
+                />
+                <button
+                  type="button"
+                  disabled={savingLoginPhone || !profile?.uid}
+                  onClick={handleSaveLoginPhone}
+                  className="px-3 py-1.5 text-xs font-semibold text-white bg-[#132B67] hover:bg-[#0F2557] disabled:opacity-50 rounded-lg"
+                >
+                  {savingLoginPhone ? 'Saving...' : 'Save Phone'}
+                </button>
+              </div>
             </div>
             <div className="col-span-2 p-3 rounded-xl bg-slate-50 dark:bg-slate-800/60 flex items-center justify-between gap-2">
               <div>
@@ -798,6 +905,72 @@ export function ShopSettingsView({
                   />
                   <span className="text-slate-700 dark:text-slate-300">{srv}</span>
                 </label>
+              ))}
+            </div>
+          </div>
+
+          {/* F. Savings & Investment — Exactly 3 Configurable Accounts */}
+          <div className="pt-5 border-t border-slate-200 dark:border-slate-800 space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2 text-sm font-bold text-slate-900 dark:text-white">
+                <PiggyBank className="w-4 h-4 text-[#132B67] dark:text-sky-400" />
+                Savings &amp; Investment — 3 Configurable Accounts
+              </div>
+              <span className="text-[11px] text-slate-500">
+                Rename each of your 3 shop savings/investment accounts below
+              </span>
+            </div>
+            <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+              {savingsAccounts.map((acc, idx) => (
+                <div
+                  key={acc.id}
+                  className="p-4 rounded-xl bg-slate-50 dark:bg-slate-800/50 border border-slate-200 dark:border-slate-700 space-y-2.5"
+                >
+                  <div className="text-[11px] font-bold uppercase tracking-wider text-[#132B67] dark:text-sky-300">
+                    Account {idx + 1}
+                  </div>
+                  <div>
+                    <label className="block text-[11px] font-semibold text-slate-600 dark:text-slate-300 mb-1">
+                      Account Name *
+                    </label>
+                    <input
+                      type="text"
+                      required
+                      maxLength={80}
+                      disabled={!canWrite}
+                      value={acc.name}
+                      onChange={(e) => {
+                        const val = e.target.value;
+                        setSavingsAccounts((prev) =>
+                          prev.map((item) => (item.id === acc.id ? { ...item, name: val } : item))
+                        );
+                      }}
+                      placeholder={`Savings Account ${idx + 1}`}
+                      className="w-full px-3 py-2 text-xs font-semibold bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-lg"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[11px] font-semibold text-slate-600 dark:text-slate-300 mb-1">
+                      Description / Purpose
+                    </label>
+                    <input
+                      type="text"
+                      maxLength={240}
+                      disabled={!canWrite}
+                      value={acc.description}
+                      onChange={(e) => {
+                        const val = e.target.value;
+                        setSavingsAccounts((prev) =>
+                          prev.map((item) =>
+                            item.id === acc.id ? { ...item, description: val } : item
+                          )
+                        );
+                      }}
+                      placeholder="e.g. UTT AMIS, Emergency Fund, Capital Reserve"
+                      className="w-full px-3 py-2 text-xs bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-lg"
+                    />
+                  </div>
+                </div>
               ))}
             </div>
           </div>

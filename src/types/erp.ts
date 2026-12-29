@@ -94,7 +94,57 @@ export type FollowUpActionCode =
   | 'mark_completed'
   | 'no_further_action';
 export type SavingsAccount = 'cash' | 'bank_transfer' | 'mobile_money' | 'other';
+export type SavingsAccountSlotId = 'account_1' | 'account_2' | 'account_3';
 export type SavingsActivityStatus = 'active' | 'matured' | 'completed' | 'overdue';
+
+export interface SavingsAccountConfig {
+  id: SavingsAccountSlotId;
+  name: string;
+  description: string;
+}
+
+export const DEFAULT_SAVINGS_ACCOUNTS: SavingsAccountConfig[] = [
+  {
+    id: 'account_1',
+    name: 'Main Savings Account',
+    description: 'Primary business savings reserve and legacy savings balance',
+  },
+  {
+    id: 'account_2',
+    name: 'Investment & Growth Fund',
+    description: 'VICOBA, SACCOs, capital growth, and long-term investment contributions',
+  },
+  {
+    id: 'account_3',
+    name: 'Emergency Reserve Account',
+    description: 'Operational contingency and short-term emergency savings buffer',
+  },
+];
+
+export function resolveSavingsAccountId(raw?: string | null): SavingsAccountSlotId {
+  if (raw === 'account_1' || raw === 'account_2' || raw === 'account_3') {
+    return raw;
+  }
+  return 'account_1';
+}
+
+export function getConfiguredSavingsAccounts(
+  configured?: SavingsAccountConfig[] | null
+): SavingsAccountConfig[] {
+  const byId = new Map<SavingsAccountSlotId, SavingsAccountConfig>();
+  if (Array.isArray(configured)) {
+    for (const item of configured) {
+      if (item && (item.id === 'account_1' || item.id === 'account_2' || item.id === 'account_3')) {
+        byId.set(item.id, {
+          id: item.id,
+          name: (item.name || '').trim() || DEFAULT_SAVINGS_ACCOUNTS.find((d) => d.id === item.id)!.name,
+          description: (item.description || '').trim(),
+        });
+      }
+    }
+  }
+  return DEFAULT_SAVINGS_ACCOUNTS.map((def) => byId.get(def.id) || { ...def });
+}
 
 export const PRODUCT_CATEGORIES: ProductCategory[] = [
   'Fertility Medicine',
@@ -362,6 +412,7 @@ export interface Tenant {
   registrationNumber?: string;
   ownerId: string;
   ownerName: string;
+  ownerEmail?: string;
   phone: string;
   whatsappPhone?: string;
   email?: string;
@@ -528,6 +579,7 @@ export interface PublicProduct {
   sellingPrice: number;
   currency: string;
   isAvailable: boolean;
+  availableStock?: number;
   requiresPrescription: boolean;
   unit: string;
   updatedAt: Timestamp | null;
@@ -813,6 +865,8 @@ export interface SavingsActivity {
   tenantId: string;
   name: string;
   description: string;
+  savingsAccountId?: SavingsAccountSlotId;
+  savingsAccountName?: string;
   account: SavingsAccount;
   contributionAmount: number;
   dateContributed: string;
@@ -834,6 +888,8 @@ export interface SavingsTransaction {
   tenantId: string;
   activityId: string;
   activityName: string;
+  savingsAccountId?: SavingsAccountSlotId;
+  savingsAccountName?: string;
   type: 'contribution' | 'principal_return' | 'profit' | 'withdrawal';
   account: SavingsAccount;
   amount: number;
@@ -992,6 +1048,7 @@ export interface TenantSettings {
   followUpDays: number;
   showOutOfStock?: boolean;
   hiddenExpenseCategories?: string[];
+  savingsAccounts?: SavingsAccountConfig[];
   updatedAt: Timestamp | null;
 }
 
@@ -1934,14 +1991,30 @@ export interface PatientAccessLog {
   createdAt: Timestamp | null;
 }
 
-export type OwnershipTransferStatus = 'pending' | 'approved' | 'rejected' | 'cancelled';
+export type OwnershipTransferStatus =
+  | 'invited'
+  | 'accepted_by_recipient'
+  | 'pending'
+  | 'approved'
+  | 'rejected'
+  | 'cancelled';
+
+export type OwnershipTransferMethod = 'direct_admin' | 'invitation' | 'owner_request';
 
 export interface OwnershipTransferRequest {
   id: string;
+  transferMethod?: OwnershipTransferMethod;
+  inviteCode?: string;
+  inviteeEmail?: string;
+  inviteePhone?: string;
+  initiatedByUid?: string;
+  initiatedByEmail?: string;
+  acceptedAtIso?: string;
   requestedShopName: string;
   normalizedShopName: string;
   matchedTenantId?: string;
   matchedTenantName?: string;
+  currentOwnerInfo?: string;
   previousOwnerUid?: string;
   previousOwnerEmail?: string;
   previousOwnerName?: string;
@@ -1950,6 +2023,8 @@ export interface OwnershipTransferRequest {
   requestedByEmailVerified: boolean;
   requestedFullName: string;
   contactPhone: string;
+  reason?: string;
+  supportingInfo?: string;
   notes?: string;
   status: OwnershipTransferStatus;
   rejectionReason?: string;

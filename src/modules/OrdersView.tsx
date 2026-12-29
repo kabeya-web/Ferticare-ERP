@@ -4,6 +4,9 @@ import {
   ClipboardCheck,
   Eye,
   FileImage,
+  MessageCircle,
+  MessageSquare,
+  Phone,
   Search,
   ShieldAlert,
   X,
@@ -14,7 +17,7 @@ import {
   reviewOrderPrescription,
   updateOrderStatus,
 } from '../lib/firestoreService';
-import { formatDateTime, formatMoney, isSafeMediaUrl } from '../lib/format';
+import { formatDateTime, formatMoney, isSafeMediaUrl, normalizeTanzanianPhone } from '../lib/format';
 import { ErpEmptyState, ErpPageHero, ErpStatCard, ErpTablePagination } from '../components/ErpUi';
 import {
   ORDER_STATUS_LABELS,
@@ -37,7 +40,7 @@ interface OrdersViewProps {
   onRefresh: () => void;
 }
 
-type OrderFilterTab = 'open' | 'pending' | 'prescription' | 'accepted' | 'ready' | 'completed' | 'all';
+type OrderFilterTab = 'open' | 'pending' | 'prescription' | 'accepted' | 'ready' | 'completed' | 'cancelled' | 'all';
 
 export const OrdersView: React.FC<OrdersViewProps> = ({
   tenant,
@@ -58,6 +61,8 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
   const [paymentMethod, setPaymentMethod] = useState<PaymentMethod>('cash');
   const [amountPaid, setAmountPaid] = useState('');
   const [rxNotes, setRxNotes] = useState('');
+  const [rejectReason, setRejectReason] = useState('');
+  const [showRejectBox, setShowRejectBox] = useState(false);
   const [busy, setBusy] = useState(false);
   const [feedback, setFeedback] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
 
@@ -81,6 +86,7 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
       accepted: orders.filter((o) => o.status === 'accepted' || o.status === 'confirmed' || o.status === 'preparing' || o.status === 'processing').length,
       ready: orders.filter((o) => o.status === 'ready_pickup' || o.status === 'ready_delivery').length,
       completed: orders.filter((o) => o.status === 'completed').length,
+      cancelled: orders.filter((o) => o.status === 'cancelled').length,
       all: orders.length,
     };
   }, [orders]);
@@ -94,6 +100,7 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
       if (filterTab === 'accepted' && !['accepted', 'confirmed', 'preparing', 'processing'].includes(o.status)) return false;
       if (filterTab === 'ready' && !['ready_pickup', 'ready_delivery'].includes(o.status)) return false;
       if (filterTab === 'completed' && o.status !== 'completed') return false;
+      if (filterTab === 'cancelled' && o.status !== 'cancelled') return false;
       if (q) {
         const hitNum = o.orderNumber.toLowerCase().includes(q);
         const hitCust = o.customerName.toLowerCase().includes(q) || o.customerPhone.toLowerCase().includes(q);
@@ -129,13 +136,22 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
     }
   };
 
-  const handleStatusUpdate = async (order: CustomerOrder, nextStatus: OrderStatus) => {
+  const handleStatusUpdate = async (order: CustomerOrder, nextStatus: OrderStatus, customNotes?: string) => {
     if (!canWrite) return;
     setBusy(true);
     setFeedback(null);
     try {
-      await updateOrderStatus(order, { status: nextStatus });
-      setSelectedOrder({ ...order, status: nextStatus });
+      await updateOrderStatus(order, {
+        status: nextStatus,
+        ...(customNotes ? { notes: customNotes } : {}),
+      });
+      setSelectedOrder({ ...order, status: nextStatus, ...(customNotes ? { notes: customNotes } : {}) });
+      setShowRejectBox(false);
+      setRejectReason('');
+      setFeedback({
+        type: 'ok',
+        text: `Order ${order.orderNumber} updated to ${ORDER_STATUS_LABELS[nextStatus] || nextStatus}.`,
+      });
       await onRefresh();
     } catch (err) {
       setFeedback({ type: 'err', text: err instanceof Error ? err.message : 'Failed to update order status.' });
@@ -251,7 +267,8 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
               ['accepted', `Accepted (${counts.accepted})`],
               ['ready', `Ready (${counts.ready})`],
               ['completed', `Completed (${counts.completed})`],
-              ['all', `All (${counts.all})`],
+              ['cancelled', `Rejected / Cancelled (${counts.cancelled})`],
+              ['all', `Order History (${counts.all})`],
             ] as Array<[OrderFilterTab, string]>
           ).map(([key, label]) => (
             <button
@@ -384,6 +401,50 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
             </div>
 
             <div className="p-5 space-y-4">
+              {/* Direct Contact Customer Action Bar */}
+              {selectedOrder.customerPhone && (
+                <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800/60 px-3.5 py-2.5">
+                  <div className="text-xs text-slate-700 dark:text-slate-200">
+                    <span className="font-semibold">Contact Customer:</span>{' '}
+                    <span className="font-mono-num">{selectedOrder.customerPhone}</span>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <a
+                      href={`tel:${selectedOrder.customerPhone}`}
+                      className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-semibold text-slate-700 dark:text-slate-200 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 hover:bg-slate-100 rounded-lg"
+                    >
+                      <Phone className="w-3.5 h-3.5" />
+                      Call
+                    </a>
+                    {(() => {
+                      const waNum = normalizeTanzanianPhone(selectedOrder.customerPhone);
+                      if (!waNum) return null;
+                      const waMsg = encodeURIComponent(
+                        `Hello ${selectedOrder.customerName}, regarding your order ${selectedOrder.orderNumber} at ${tenant.name}.`
+                      );
+                      return (
+                        <a
+                          href={`https://wa.me/${waNum}?text=${waMsg}`}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-semibold text-emerald-700 dark:text-emerald-300 bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-800 hover:bg-emerald-100 rounded-lg"
+                        >
+                          <MessageCircle className="w-3.5 h-3.5" />
+                          WhatsApp
+                        </a>
+                      );
+                    })()}
+                    <a
+                      href={`sms:${selectedOrder.customerPhone}`}
+                      className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-semibold text-[#132B67] dark:text-sky-300 bg-sky-50 dark:bg-sky-950/40 border border-sky-200 dark:border-sky-800 hover:bg-sky-100 rounded-lg"
+                    >
+                      <MessageSquare className="w-3.5 h-3.5" />
+                      SMS
+                    </a>
+                  </div>
+                </div>
+              )}
+
               {selectedOrder.deliveryAddress && (
                 <div className="text-xs text-slate-600 dark:text-slate-300 bg-slate-50 dark:bg-slate-800/60 rounded-xl p-3">
                   <strong>Delivery Address:</strong> {selectedOrder.deliveryAddress}
@@ -547,12 +608,56 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
                     <button
                       type="button"
                       disabled={busy}
-                      onClick={() => handleStatusUpdate(selectedOrder, 'cancelled')}
-                      className="px-3 py-1.5 text-xs font-semibold text-rose-600 hover:bg-rose-50 dark:hover:bg-rose-950/40 rounded-lg"
+                      onClick={() => setShowRejectBox((v) => !v)}
+                      className="inline-flex items-center gap-1 px-3 py-1.5 text-xs font-semibold text-rose-700 dark:text-rose-300 bg-rose-50 dark:bg-rose-950/40 hover:bg-rose-100 rounded-lg"
                     >
-                      Cancel Order
+                      <XCircle className="w-3.5 h-3.5" />
+                      Reject / Cancel Order
                     </button>
                   </div>
+
+                  {showRejectBox && (
+                    <div className="rounded-xl bg-rose-50/70 dark:bg-rose-950/30 border border-rose-200 dark:border-rose-800 p-3.5 space-y-2.5">
+                      <label className="block text-xs font-semibold text-rose-900 dark:text-rose-200">
+                        Reason for rejecting / cancelling order (shared with customer)
+                      </label>
+                      <input
+                        type="text"
+                        value={rejectReason}
+                        onChange={(e) => setRejectReason(e.target.value)}
+                        placeholder="e.g., Item temporarily unavailable, incorrect prescription, customer requested cancellation..."
+                        className="w-full px-3 py-2 text-xs bg-white dark:bg-slate-900 border border-rose-200 dark:border-rose-700 rounded-lg"
+                      />
+                      <div className="flex justify-end gap-2">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setShowRejectBox(false);
+                            setRejectReason('');
+                          }}
+                          className="px-3 py-1.5 text-xs font-semibold bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-lg"
+                        >
+                          Keep Order
+                        </button>
+                        <button
+                          type="button"
+                          disabled={busy}
+                          onClick={() =>
+                            handleStatusUpdate(
+                              selectedOrder,
+                              'cancelled',
+                              rejectReason.trim()
+                                ? `Rejected by shop: ${rejectReason.trim()}`
+                                : selectedOrder.notes || 'Rejected by shop'
+                            )
+                          }
+                          className="px-3.5 py-1.5 text-xs font-semibold text-white bg-rose-600 hover:bg-rose-700 rounded-lg"
+                        >
+                          Confirm Reject Order
+                        </button>
+                      </div>
+                    </div>
+                  )}
 
                   {/* Idempotent Completion Panel */}
                   <div className="rounded-xl bg-slate-50 dark:bg-slate-800/70 border border-slate-200 dark:border-slate-700 p-4 space-y-3">

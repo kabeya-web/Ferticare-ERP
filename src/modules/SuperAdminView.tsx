@@ -30,8 +30,9 @@ import {
 import { ErpPageHero, ErpStatCard } from '../components/ErpUi';
 import { useAuth } from '../contexts/AuthContext';
 import { BackupCenterPanel } from './BackupCenterPanel';
+import { ChangeShopOwnerModal } from './ChangeShopOwnerModal';
 import { LoginAdsPanel } from './LoginAdsPanel';
-import { OwnershipTransfersPanel } from './OwnershipTransfersPanel';
+import { OwnershipTransfersHub } from './OwnershipTransfersHub';
 import { WebsiteCmsPanel } from './WebsiteCmsPanel';
 import { auth } from '../lib/firebase';
 import { generateRequestId, safeFetchJson } from '../lib/apiClient';
@@ -43,7 +44,6 @@ import {
   createSubscriptionPlan,
   DEFAULT_PLATFORM_SETTINGS,
   fetchPlatformSettings,
-  listAllOwnershipTransferRequestsAdmin,
   listAllSubscriptionPayments,
   listAllTenantsAdmin,
   listAllUsersAdmin,
@@ -71,7 +71,6 @@ import {
   type AuditLog,
   type BillingCycle,
   type BusinessType,
-  type OwnershipTransferRequest,
   type PlatformNotification,
   type PlatformSettings,
   type SubscriptionPayment,
@@ -91,7 +90,7 @@ import {
 type AdminTab =
   | 'dashboard'
   | 'pharmacies'
-  | 'transfers'
+  | 'ownership'
   | 'plans'
   | 'payments'
   | 'backups'
@@ -103,7 +102,7 @@ type AdminTab =
   | 'audit';
 
 export function SuperAdminView({ onEnteredSupportShop }: { onEnteredSupportShop?: () => void } = {}) {
-  const { enterSupportAccess } = useAuth();
+  const { enterSupportAccess, canApproveOwnershipTransfers } = useAuth();
   const [activeTab, setActiveTab] = useState<AdminTab>('dashboard');
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
@@ -117,7 +116,7 @@ export function SuperAdminView({ onEnteredSupportShop }: { onEnteredSupportShop?
   const [notifications, setNotifications] = useState<PlatformNotification[]>([]);
   const [auditLogs, setAuditLogs] = useState<AuditLog[]>([]);
   const [supportAccessLogs, setSupportAccessLogs] = useState<SupportAccessLog[]>([]);
-  const [ownershipRequests, setOwnershipRequests] = useState<OwnershipTransferRequest[]>([]);
+  const [changeOwnerTenant, setChangeOwnerTenant] = useState<Tenant | null>(null);
   const [supportModalTenant, setSupportModalTenant] = useState<Tenant | null>(null);
   const [supportReason, setSupportReason] = useState('');
   const [supportRestricted, setSupportRestricted] = useState(false);
@@ -206,7 +205,7 @@ export function SuperAdminView({ onEnteredSupportShop }: { onEnteredSupportShop?
   const loadAll = useCallback(async () => {
     setLoading(true);
     try {
-      const [tList, uList, pList, payList, tkList, nList, logList, ps, saLogs, transferReqs] = await Promise.all([
+      const [tList, uList, pList, payList, tkList, nList, logList, ps, saLogs] = await Promise.all([
         listAllTenantsAdmin(),
         listAllUsersAdmin(),
         listSubscriptionPlans(true),
@@ -216,7 +215,6 @@ export function SuperAdminView({ onEnteredSupportShop }: { onEnteredSupportShop?
         listAuditLogs(),
         fetchPlatformSettings(),
         listSupportAccessLogs(50).catch(() => []),
-        listAllOwnershipTransferRequestsAdmin().catch(() => []),
       ]);
       setTenants(tList);
       setUsers(uList);
@@ -226,7 +224,6 @@ export function SuperAdminView({ onEnteredSupportShop }: { onEnteredSupportShop?
       setNotifications(nList);
       setAuditLogs(logList);
       setSupportAccessLogs(saLogs);
-      setOwnershipRequests(transferReqs);
       setPlatformSettings(ps);
       setPsForm({
         platformName: ps.platformName,
@@ -278,7 +275,6 @@ export function SuperAdminView({ onEnteredSupportShop }: { onEnteredSupportShop?
       .filter((p) => p.status === 'approved')
       .reduce((acc, p) => acc + (p.amount || 0), 0);
     const openTickets = tickets.filter((t) => t.status !== 'resolved').length;
-    const pendingTransfers = ownershipRequests.filter((r) => r.status === 'pending').length;
     const customerAccounts = users.filter((u) => u.role === 'customer').length;
     const shopStaffAndOwners = users.length - customerAccounts;
     return {
@@ -290,11 +286,16 @@ export function SuperAdminView({ onEnteredSupportShop }: { onEnteredSupportShop?
       customerAccounts,
       shopStaffAndOwners,
       pendingPays,
-      pendingTransfers,
       approvedRevenue,
       openTickets,
     };
-  }, [tenants, users, payments, tickets, ownershipRequests]);
+  }, [tenants, users, payments, tickets]);
+
+  const usersByUid = useMemo(() => {
+    const map = new Map<string, UserProfile>();
+    for (const u of users) map.set(u.uid || u.id, u);
+    return map;
+  }, [users]);
 
   const handleCreatePharmacy = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -632,33 +633,13 @@ export function SuperAdminView({ onEnteredSupportShop }: { onEnteredSupportShop?
         </div>
       )}
 
-      {kpis.pendingTransfers > 0 && activeTab !== 'transfers' && (
-        <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-3 rounded-xl bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800 text-xs text-amber-900 dark:text-amber-200">
-          <span className="inline-flex items-center gap-2 font-semibold">
-            <Bell className="w-4 h-4 text-amber-600 shrink-0" />
-            {kpis.pendingTransfers} pending shop ownership transfer request{kpis.pendingTransfers > 1 ? 's' : ''} awaiting System Admin verification.
-          </span>
-          <button
-            type="button"
-            onClick={() => setActiveTab('transfers')}
-            className="px-3 py-1.5 font-semibold text-white bg-[#132B67] hover:bg-[#0F265C] rounded-lg"
-          >
-            Review Ownership Transfers
-          </button>
-        </div>
-      )}
-
       {/* Navigation Tabs */}
       <div className="flex flex-wrap items-center gap-2">
         {(
           [
             { id: 'dashboard', label: 'Dashboard', icon: <LayoutDashboard className="w-3.5 h-3.5" /> },
-            { id: 'pharmacies', label: `Pharmacies (${tenants.length})`, icon: <Building2 className="w-3.5 h-3.5" /> },
-            {
-              id: 'transfers',
-              label: `Ownership Transfers${kpis.pendingTransfers > 0 ? ` (${kpis.pendingTransfers} pending)` : ''}`,
-              icon: <UserCheck className="w-3.5 h-3.5" />,
-            },
+            { id: 'pharmacies', label: `Manage Shops (${tenants.length})`, icon: <Building2 className="w-3.5 h-3.5" /> },
+            { id: 'ownership', label: 'Ownership Transfers (3 Options)', icon: <UserCheck className="w-3.5 h-3.5" /> },
             { id: 'plans', label: `Plans (${plans.length})`, icon: <CreditCard className="w-3.5 h-3.5" /> },
             {
               id: 'payments',
@@ -693,6 +674,17 @@ export function SuperAdminView({ onEnteredSupportShop }: { onEnteredSupportShop?
           </button>
         ))}
       </div>
+
+      {/* OWNERSHIP TRANSFERS HUB (3 Admin-Approved Options) */}
+      {activeTab === 'ownership' && (
+        <OwnershipTransfersHub
+          tenants={tenants}
+          users={users}
+          canApproveOwnershipTransfers={canApproveOwnershipTransfers}
+          onOpenDirectTransfer={(t) => setChangeOwnerTenant(t)}
+          onRefreshAll={loadAll}
+        />
+      )}
 
       {/* TAB 1: DASHBOARD */}
       {activeTab === 'dashboard' && (
@@ -766,29 +758,10 @@ export function SuperAdminView({ onEnteredSupportShop }: { onEnteredSupportShop?
             tone="navy"
             onClick={() => setActiveTab('sms')}
           />
-          <ErpStatCard
-            label="Ownership Transfer Requests"
-            value={kpis.pendingTransfers.toLocaleString()}
-            sub={`${ownershipRequests.length} total request(s) · click to review`}
-            icon={<UserCheck className="w-5 h-5" />}
-            tone={kpis.pendingTransfers > 0 ? 'amber' : 'emerald'}
-            onClick={() => setActiveTab('transfers')}
-          />
         </div>
       )}
 
-      {/* TAB: SHOP OWNERSHIP TRANSFER REQUESTS */}
-      {activeTab === 'transfers' && (
-        <OwnershipTransfersPanel
-          requests={ownershipRequests}
-          tenants={tenants}
-          users={users}
-          onRefreshAll={loadAll}
-          onBanner={setBanner}
-        />
-      )}
-
-      {/* TAB 2: PHARMACIES */}
+      {/* TAB 2: MANAGE SHOPS */}
       {activeTab === 'pharmacies' && (
         <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-5 shadow-xs space-y-4">
           <div className="flex flex-wrap items-center justify-between gap-3">
@@ -850,12 +823,19 @@ export function SuperAdminView({ onEnteredSupportShop }: { onEnteredSupportShop?
               <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
                 {tenants
                   .filter((t) => tenantTypeFilter === 'all' || t.businessType === tenantTypeFilter)
-                  .map((t) => (
+                  .map((t) => {
+                    const ownerProfile = usersByUid.get(t.ownerId);
+                    const ownerEmailDisplay = ownerProfile?.email || t.ownerEmail || '';
+                    return (
                   <tr key={t.id} className="hover:bg-slate-50/70 dark:hover:bg-slate-800/40">
                     <td className="py-3 px-3">
                       <div className="font-bold text-slate-900 dark:text-white">{t.name}</div>
                       <div className="text-[11px] text-slate-500">
-                        {BUSINESS_TYPE_LABELS[t.businessType] || t.businessType} · {t.ownerName} · {t.phone}
+                        {BUSINESS_TYPE_LABELS[t.businessType] || t.businessType} · {t.ownerName}
+                        {ownerEmailDisplay ? ` (${ownerEmailDisplay})` : ''} · {t.phone}
+                      </div>
+                      <div className="text-[10px] font-mono-num text-slate-400">
+                        ID: {t.id}
                       </div>
                     </td>
                     <td className="py-3 px-3 text-xs">
@@ -896,6 +876,17 @@ export function SuperAdminView({ onEnteredSupportShop }: { onEnteredSupportShop?
                     <td className="py-3 px-3 font-mono-num text-xs">{t.maxStaffAccounts || 5}</td>
                     <td className="py-3 px-3 text-right">
                       <div className="inline-flex flex-wrap items-center justify-end gap-1.5">
+                        {canApproveOwnershipTransfers && (
+                          <button
+                            type="button"
+                            onClick={() => setChangeOwnerTenant(t)}
+                            className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-bold text-emerald-700 dark:text-emerald-300 bg-emerald-50 dark:bg-emerald-950/60 hover:bg-emerald-100 border border-emerald-200 dark:border-emerald-800 rounded-lg"
+                            title="Directly reassign this shop to another registered user (Authorized System Admin only)"
+                          >
+                            <UserCheck className="w-3 h-3" />
+                            Change Shop Owner
+                          </button>
+                        )}
                         <button
                           type="button"
                           onClick={() => {
@@ -962,7 +953,8 @@ export function SuperAdminView({ onEnteredSupportShop }: { onEnteredSupportShop?
                       </div>
                     </td>
                   </tr>
-                ))}
+                    );
+                  })}
               </tbody>
             </table>
           </div>
@@ -2014,6 +2006,30 @@ export function SuperAdminView({ onEnteredSupportShop }: { onEnteredSupportShop?
             </form>
           </div>
         </div>
+      )}
+
+      {/* Change Shop Owner Modal (Authorized System Admin Exclusive) */}
+      {canApproveOwnershipTransfers && changeOwnerTenant && (
+        <ChangeShopOwnerModal
+          tenant={changeOwnerTenant}
+          users={users}
+          onClose={() => setChangeOwnerTenant(null)}
+          onRefreshUsers={async () => {
+            const latestUsers = await listAllUsersAdmin();
+            setUsers(latestUsers);
+          }}
+          onSuccess={async (res) => {
+            setBanner({
+              type: 'success',
+              text: `${res.verificationSummary}${
+                res.previousOwnerPreservedAsAdmin
+                  ? ' Previous owner System Admin access remained intact.'
+                  : ''
+              }`,
+            });
+            await loadAll();
+          }}
+        />
       )}
 
       {/* Payment Proof Modal */}

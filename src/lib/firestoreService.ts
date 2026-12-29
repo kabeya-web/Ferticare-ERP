@@ -1,5 +1,6 @@
 import {
   collection,
+  collectionGroup,
   deleteDoc,
   doc,
   getDoc,
@@ -18,13 +19,21 @@ import {
 import { auth, db, handleFirestoreError, OperationType } from './firebase';
 import { safeFetchJson } from './apiClient';
 import {
+  AUTHORIZED_SYSTEM_ADMIN_EMAIL,
+  isAuthorizedSystemAdminIdentity,
+} from './systemAdmin';
+import {
   clampNonNeg,
   clampStr,
+  detectLoginIdentifier,
   generateReceiptNumber,
   generateSafeId,
+  maskEmailAddress,
+  normalizeLoginPhone,
   sanitizeId,
   todayIsoDate,
 } from './format';
+import { groupCartByShop, type MultiShopCartItem } from './cartStorage';
 import { calculateVat, carryForwardVatWithoutDuplication } from './vatEngine';
 import { computeDosageMilestones } from './followUpEngine';
 import {
@@ -83,8 +92,13 @@ import {
   type SalePaymentRecord,
   type SaleStatus,
   type SavingsAccount,
+  type SavingsAccountConfig,
+  type SavingsAccountSlotId,
   type SavingsActivity,
   type SavingsTransaction,
+  DEFAULT_SAVINGS_ACCOUNTS,
+  getConfiguredSavingsAccounts,
+  resolveSavingsAccountId,
   type SiteLanguage,
   type SmsCampaign,
   type SmsConfig,
@@ -511,6 +525,13 @@ export async function saveTenantSettings(
     const cleanHidden = Array.isArray(data.hiddenExpenseCategories)
       ? Array.from(new Set(data.hiddenExpenseCategories.map((c) => clampStr(String(c || '').trim(), 80)).filter(Boolean))).slice(0, 50)
       : [];
+    const normalizedAccounts: SavingsAccountConfig[] = getConfiguredSavingsAccounts(
+      data.savingsAccounts
+    ).map((acc, idx) => ({
+      id: (['account_1', 'account_2', 'account_3'][idx] as SavingsAccountSlotId),
+      name: clampStr(acc.name || DEFAULT_SAVINGS_ACCOUNTS[idx].name, 80),
+      description: clampStr(acc.description || '', 200),
+    }));
     await setDoc(doc(db, 'tenants', tenantId, 'settings', 'default'), {
       tenantId,
       whatsappProvider: data.whatsappProvider,
@@ -522,6 +543,7 @@ export async function saveTenantSettings(
       followUpDays: Math.min(365, Math.max(0, Math.round(Number(data.followUpDays) || 0))),
       showOutOfStock: Boolean(data.showOutOfStock),
       hiddenExpenseCategories: cleanHidden,
+      savingsAccounts: normalizedAccounts,
       updatedAt: serverTimestamp(),
     });
   } catch (err) {
@@ -579,10 +601,25 @@ export async function saveProductCost(
   }
 }
 
-// Customer-safe public marketplace catalog (NEVER exposes buying prices or raw stock quantities)
+// Customer-safe public marketplace catalog (NEVER exposes buying prices)
 export async function listPublicProductsForShop(tenantId: string, maxRows = 200): Promise<PublicProduct[]> {
   try {
     const q = query(collection(db, 'tenants', tenantId, 'publicProducts'), limit(maxRows));
+    const snap = await getDocs(q);
+    return mapDocs<PublicProduct>(snap);
+  } catch {
+    return [];
+  }
+}
+
+// Public landing & multi-shop marketplace query across all participating shops (zero PII / zero buying prices)
+export async function listAllPublicMarketplaceProducts(maxRows = 240): Promise<PublicProduct[]> {
+  try {
+    const q = query(
+      collectionGroup(db, 'publicProducts'),
+      where('sellingPrice', '>=', 0),
+      limit(maxRows)
+    );
     const snap = await getDocs(q);
     return mapDocs<PublicProduct>(snap);
   } catch {
@@ -614,7 +651,8 @@ export async function syncPublicProductDoc(
   }
 ): Promise<void> {
   const pubRef = doc(db, 'tenants', tenant.id, 'publicProducts', product.id);
-  const shouldPublish = product.isPublic && !(product.hideWhenOutOfStock && product.stockQuantity <= 0);
+  const cleanStock = Math.max(0, Math.floor(Number(product.stockQuantity) || 0));
+  const shouldPublish = product.isPublic && !(product.hideWhenOutOfStock && cleanStock <= 0);
   if (!shouldPublish) {
     try {
       await deleteDoc(pubRef);
@@ -639,7 +677,9 @@ export async function syncPublicProductDoc(
     imageUrl: clampStr(product.imageUrl || '', FIELD_LIMITS.MEDIA_DATA_MAX),
     sellingPrice: clampNonNeg(product.sellingPrice),
     currency: clampStr(tenant.currency || 'TZS', FIELD_LIMITS.CURRENCY_MAX),
-    isAvailable: product.stockQuantity > 0 || product.showOutOfStock === false,
+    // STRICT: Never mark 0-stock items as available!
+    isAvailable: cleanStock > 0,
+    availableStock: cleanStock,
     requiresPrescription: Boolean(product.requiresPrescription),
     unit: clampStr(product.unit || 'pcs', 32),
     updatedAt: serverTimestamp(),
@@ -2315,6 +2355,8 @@ export async function listSavingsTransactions(tenantId: string, maxRows = 300): 
 export async function createSavingsActivity(
   tenantId: string,
   input: {
+    savingsAccountId: SavingsAccountSlotId;
+    savingsAccountName?: string;
     name: string;
     description: string;
     account: SavingsAccount;
@@ -2331,6 +2373,13 @@ export async function createSavingsActivity(
   const activityId = generateSafeId('sav');
   const txId = generateSafeId('savtx');
   const contribution = clampNonNeg(input.contributionAmount);
+  const slotId = resolveSavingsAccountId(input.savingsAccountId);
+  const slotName = clampStr(
+    input.savingsAccountName ||
+      DEFAULT_SAVINGS_ACCOUNTS.find((a) => a.id === slotId)?.name ||
+      'Savings Account 1',
+    120
+  );
   const path = `tenants/${tenantId}/savingsActivities/${activityId}`;
   const recordedByName = clampStr(user.displayName || user.email || 'Admin', FIELD_LIMITS.NAME_MAX);
 
@@ -2338,6 +2387,8 @@ export async function createSavingsActivity(
     const batch = writeBatch(db);
     batch.set(doc(db, 'tenants', tenantId, 'savingsActivities', activityId), {
       tenantId,
+      savingsAccountId: slotId,
+      savingsAccountName: slotName,
       name: clampStr(input.name, 160),
       description: clampStr(input.description, FIELD_LIMITS.NOTES_MAX),
       account: input.account,
@@ -2359,6 +2410,8 @@ export async function createSavingsActivity(
     if (contribution > 0) {
       batch.set(doc(db, 'tenants', tenantId, 'savingsTransactions', txId), {
         tenantId,
+        savingsAccountId: slotId,
+        savingsAccountName: slotName,
         activityId,
         activityName: clampStr(input.name, 160),
         type: 'contribution',
@@ -2380,7 +2433,7 @@ export async function createSavingsActivity(
       action: 'SAVINGS_CONTRIBUTION',
       entityType: 'savingsActivity',
       entityId: activityId,
-      summary: `Recorded savings/investment "${input.name}" (${contribution} via ${input.account})`,
+      summary: `Recorded savings/investment "${input.name}" in ${slotName} (${contribution} via ${input.account})`,
     });
     return activityId;
   } catch (err) {
@@ -2396,6 +2449,7 @@ export async function addSavingsContribution(
     account: SavingsAccount;
     transactionDate: string;
     notes: string;
+    savingsAccountName?: string;
   }
 ): Promise<void> {
   const user = auth.currentUser;
@@ -2403,6 +2457,14 @@ export async function addSavingsContribution(
   const amt = clampNonNeg(params.amount);
   if (amt <= 0) throw new Error('Contribution must be greater than 0.');
   const txId = generateSafeId('savtx');
+  const slotId = resolveSavingsAccountId(activity.savingsAccountId);
+  const slotName = clampStr(
+    params.savingsAccountName ||
+      activity.savingsAccountName ||
+      DEFAULT_SAVINGS_ACCOUNTS.find((a) => a.id === slotId)?.name ||
+      'Savings Account 1',
+    120
+  );
   const newContrib = clampNonNeg(activity.contributionAmount + amt);
   const newOutstanding = clampNonNeg(newContrib - activity.principalReturned);
   const path = `tenants/${tenantId}/savingsActivities/${activity.id}`;
@@ -2410,6 +2472,8 @@ export async function addSavingsContribution(
   try {
     const batch = writeBatch(db);
     batch.update(doc(db, 'tenants', tenantId, 'savingsActivities', activity.id), {
+      savingsAccountId: slotId,
+      savingsAccountName: slotName,
       contributionAmount: newContrib,
       outstandingBalance: newOutstanding,
       status: 'active',
@@ -2417,6 +2481,8 @@ export async function addSavingsContribution(
     });
     batch.set(doc(db, 'tenants', tenantId, 'savingsTransactions', txId), {
       tenantId,
+      savingsAccountId: slotId,
+      savingsAccountName: slotName,
       activityId: activity.id,
       activityName: activity.name,
       type: 'contribution',
@@ -2436,7 +2502,7 @@ export async function addSavingsContribution(
       action: 'SAVINGS_TOP_UP',
       entityType: 'savingsActivity',
       entityId: activity.id,
-      summary: `Added contribution of ${amt} to "${activity.name}"`,
+      summary: `Added contribution of ${amt} to "${activity.name}" (${slotName})`,
     });
   } catch (err) {
     handleFirestoreError(err, OperationType.UPDATE, path);
@@ -2453,12 +2519,22 @@ export async function recordSavingsReturnOrWithdrawal(
     transactionDate: string;
     notes: string;
     isProfitOnly?: boolean;
+    savingsAccountName?: string;
   }
 ): Promise<void> {
   const user = auth.currentUser;
   if (!user) throw new Error('Not signed in');
   const amt = clampNonNeg(params.amount);
   if (amt <= 0) throw new Error('Withdrawal or return amount must be greater than 0.');
+
+  const slotId = resolveSavingsAccountId(activity.savingsAccountId);
+  const slotName = clampStr(
+    params.savingsAccountName ||
+      activity.savingsAccountName ||
+      DEFAULT_SAVINGS_ACCOUNTS.find((a) => a.id === slotId)?.name ||
+      'Savings Account 1',
+    120
+  );
 
   const remainingPrincipal = clampNonNeg(activity.contributionAmount - activity.principalReturned);
   const principalPortion = params.isProfitOnly ? 0 : Math.min(amt, remainingPrincipal);
@@ -2482,6 +2558,8 @@ export async function recordSavingsReturnOrWithdrawal(
   try {
     const batch = writeBatch(db);
     batch.update(doc(db, 'tenants', tenantId, 'savingsActivities', activity.id), {
+      savingsAccountId: slotId,
+      savingsAccountName: slotName,
       principalReturned: newPrincipalReturned,
       profitReceived: newProfitReceived,
       outstandingBalance: newOutstanding,
@@ -2490,6 +2568,8 @@ export async function recordSavingsReturnOrWithdrawal(
     });
     batch.set(doc(db, 'tenants', tenantId, 'savingsTransactions', txId), {
       tenantId,
+      savingsAccountId: slotId,
+      savingsAccountName: slotName,
       activityId: activity.id,
       activityName: activity.name,
       type: txType,
@@ -2509,7 +2589,7 @@ export async function recordSavingsReturnOrWithdrawal(
       action: 'SAVINGS_WITHDRAWAL',
       entityType: 'savingsActivity',
       entityId: activity.id,
-      summary: `Recorded withdrawal/return of ${amt} from "${activity.name}" (Principal: ${principalPortion}, Profit: ${profitPortion})`,
+      summary: `Recorded withdrawal/return of ${amt} from "${activity.name}" (${slotName}; Principal: ${principalPortion}, Profit: ${profitPortion})`,
     });
   } catch (err) {
     handleFirestoreError(err, OperationType.UPDATE, path);
@@ -3825,6 +3905,132 @@ export async function placeCustomerOrder(params: {
   }
 }
 
+export interface MultiShopOrderConfirmation {
+  orderId: string;
+  orderNumber: string;
+  tenantId: string;
+  tenantName: string;
+  itemCount: number;
+  totalAmount: number;
+  currency: string;
+}
+
+/**
+ * Validates live product availability & stock against each shop's publicProducts catalog,
+ * then automatically splits a multi-shop cart into separate tenant-isolated orders.
+ * Each shop receives ONLY the items belonging to that shop.
+ */
+export async function placeMultiShopCustomerOrders(params: {
+  items: MultiShopCartItem[];
+  customerName: string;
+  customerPhone: string;
+  deliveryAddress: string;
+  fulfilmentType?: 'collection' | 'delivery';
+  prescriptionUrl?: string;
+  prescriptionNotes?: string;
+  notes: string;
+}): Promise<MultiShopOrderConfirmation[]> {
+  const user = auth.currentUser;
+  if (!user) throw new Error('Must be signed in to place an order.');
+  if (!params.items.length) throw new Error('Your shopping cart is empty.');
+
+  // 1. Live availability & stock check for every product in the cart
+  const liveDocs = await Promise.all(
+    params.items.map(async (item) => {
+      const snap = await getDoc(doc(db, 'tenants', item.tenantId, 'publicProducts', item.productId));
+      return { item, snap };
+    })
+  );
+
+  for (const { item, snap } of liveDocs) {
+    if (!snap.exists()) {
+      throw new Error(`"${item.name}" from ${item.tenantName} is no longer available. Please remove it from your cart.`);
+    }
+    const data = snap.data() as PublicProduct;
+    const avail = data.isAvailable === true && (typeof data.availableStock !== 'number' || data.availableStock > 0);
+    if (!avail) {
+      throw new Error(`"${item.name}" from ${item.tenantName} is currently unavailable. Please remove it to proceed.`);
+    }
+    if (typeof data.availableStock === 'number' && item.qty > data.availableStock) {
+      throw new Error(
+        `Only ${data.availableStock} ${data.unit || item.unit} of "${item.name}" available at ${item.tenantName}. Please adjust the quantity.`
+      );
+    }
+  }
+
+  // 2. Group strictly by tenantId so each shop only receives its own items
+  const groups = groupCartByShop(params.items);
+  const confirmations: MultiShopOrderConfirmation[] = [];
+  const batch = writeBatch(db);
+  const baseTs = Date.now().toString().slice(-5);
+
+  groups.forEach((group, idx) => {
+    const orderId = generateSafeId('ord');
+    const orderNumber = `ORD-${baseTs}-${idx + 1}`;
+    const lineItems: LineItem[] = group.items.map((item) => {
+      const safeQty = Math.max(1, Math.floor(item.qty));
+      return {
+        productId: item.productId,
+        sku: clampStr(item.sku || '', FIELD_LIMITS.SKU_MAX),
+        name: clampStr(item.name, FIELD_LIMITS.PRODUCT_NAME_MAX),
+        qty: safeQty,
+        unitPrice: clampNonNeg(item.unitPrice),
+        costPrice: 0,
+        total: clampNonNeg(item.unitPrice * safeQty),
+        requiresPrescription: Boolean(item.requiresPrescription),
+      };
+    });
+    const totalAmount = clampNonNeg(lineItems.reduce((acc, li) => acc + li.total, 0));
+    const requiresRx = lineItems.some((li) => li.requiresPrescription);
+
+    const payload = {
+      tenantId: group.tenantId,
+      tenantName: clampStr(group.tenantName, FIELD_LIMITS.NAME_MAX),
+      orderNumber,
+      customerUid: user.uid,
+      customerName: clampStr(params.customerName || user.displayName || 'Customer', FIELD_LIMITS.NAME_MAX),
+      customerPhone: clampStr(params.customerPhone, FIELD_LIMITS.PHONE_MAX),
+      deliveryAddress: clampStr(params.deliveryAddress, FIELD_LIMITS.ADDRESS_MAX),
+      fulfilmentType: params.fulfilmentType || 'collection',
+      items: lineItems,
+      totalAmount,
+      amountPaid: 0,
+      paymentStatus: 'unpaid',
+      status: requiresRx ? 'prescription_review' : 'pending',
+      requiresPrescription: requiresRx,
+      prescriptionUrl: requiresRx ? clampStr(params.prescriptionUrl || '', FIELD_LIMITS.MEDIA_DATA_MAX) : '',
+      prescriptionNotes: requiresRx ? clampStr(params.prescriptionNotes || '', FIELD_LIMITS.NOTES_MAX) : '',
+      prescriptionStatus: requiresRx ? 'pending' : 'not_required',
+      prescriptionReviewedBy: '',
+      prescriptionReviewedAt: '',
+      completedSaleId: '',
+      completedReceiptNumber: '',
+      notes: clampStr(params.notes, FIELD_LIMITS.NOTES_MAX),
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    };
+
+    batch.set(doc(db, 'tenants', group.tenantId, 'orders', orderId), payload);
+    batch.set(doc(db, 'users', user.uid, 'orders', orderId), payload);
+    confirmations.push({
+      orderId,
+      orderNumber,
+      tenantId: group.tenantId,
+      tenantName: group.tenantName,
+      itemCount: lineItems.reduce((sum, li) => sum + li.qty, 0),
+      totalAmount,
+      currency: group.currency,
+    });
+  });
+
+  try {
+    await batch.commit();
+    return confirmations;
+  } catch (err) {
+    handleFirestoreError(err, OperationType.CREATE, `users/${user.uid}/orders`);
+  }
+}
+
 export async function listTenantOrders(tenantId: string, maxRows = 200): Promise<CustomerOrder[]> {
   const path = `tenants/${tenantId}/orders`;
   try {
@@ -4475,9 +4681,16 @@ export async function listAllTenantsAdmin(): Promise<Tenant[]> {
 export async function listAllUsersAdmin(): Promise<UserProfile[]> {
   const path = 'users';
   try {
-    const q = query(collection(db, 'users'), orderBy('createdAt', 'desc'), limit(200));
+    // Query without orderBy('createdAt') so legacy user docs missing createdAt are never excluded
+    const q = query(collection(db, 'users'), limit(500));
     const snap = await getDocs(q);
-    return mapDocs<UserProfile>(snap);
+    const rows = mapDocs<UserProfile>(snap);
+    return rows.sort((a, b) => {
+      const aMs = a.createdAt?.toDate ? a.createdAt.toDate().getTime() : 0;
+      const bMs = b.createdAt?.toDate ? b.createdAt.toDate().getTime() : 0;
+      if (bMs !== aMs) return bMs - aMs;
+      return (a.email || '').localeCompare(b.email || '');
+    });
   } catch (err) {
     handleFirestoreError(err, OperationType.LIST, path);
   }
@@ -6067,7 +6280,150 @@ export async function writeAuditLog(
 }
 
 // =========================================================================
-// SHOP OWNERSHIP TRANSFER REQUESTS
+// PHONE-TO-EMAIL LOGIN INDEX (Email OR Mobile Phone Number Authentication)
+// =========================================================================
+
+export async function checkPhoneAvailability(
+  rawPhone: string,
+  excludeUid?: string
+): Promise<{ available: boolean; normalizedPhone: string | null }> {
+  const normalizedPhone = normalizeLoginPhone(rawPhone);
+  if (!normalizedPhone) {
+    return { available: false, normalizedPhone: null };
+  }
+  try {
+    const snap = await getDoc(doc(db, 'phoneLoginIndex', normalizedPhone));
+    if (!snap.exists()) return { available: true, normalizedPhone };
+    const data = snap.data() as { uid?: string };
+    if (excludeUid && data.uid === excludeUid) {
+      return { available: true, normalizedPhone };
+    }
+    return { available: false, normalizedPhone };
+  } catch {
+    return { available: true, normalizedPhone };
+  }
+}
+
+export async function syncPhoneLoginIndex(
+  uid: string,
+  email: string,
+  rawPhone: string,
+  previousRawPhone?: string
+): Promise<string | null> {
+  const cleanEmail = email.trim().toLowerCase();
+  if (!uid || !cleanEmail) return null;
+  const newKey = normalizeLoginPhone(rawPhone);
+  const oldKey = previousRawPhone ? normalizeLoginPhone(previousRawPhone) : null;
+
+  if (oldKey && oldKey !== newKey) {
+    try {
+      const oldSnap = await getDoc(doc(db, 'phoneLoginIndex', oldKey));
+      if (oldSnap.exists() && String(oldSnap.data()?.uid || '') === uid) {
+        await deleteDoc(doc(db, 'phoneLoginIndex', oldKey));
+      }
+    } catch {
+      // Non-fatal cleanup
+    }
+  }
+
+  if (!newKey) return null;
+
+  try {
+    const existingSnap = await getDoc(doc(db, 'phoneLoginIndex', newKey));
+    if (existingSnap.exists()) {
+      const existingUid = String(existingSnap.data()?.uid || '');
+      if (existingUid && existingUid !== uid) {
+        throw new Error('This mobile phone number is already registered to another account.');
+      }
+    }
+    await setDoc(doc(db, 'phoneLoginIndex', newKey), {
+      phoneKey: newKey,
+      uid,
+      email: cleanEmail,
+      updatedAt: serverTimestamp(),
+    });
+    return newKey;
+  } catch (err) {
+    if (err instanceof Error && err.message.includes('already registered')) {
+      throw err;
+    }
+    return null;
+  }
+}
+
+export async function resolveLoginIdentifierToEmail(
+  rawIdentifier: string
+): Promise<{ email: string; type: 'email' | 'phone'; maskedEmail: string; phoneKey?: string }> {
+  const detected = detectLoginIdentifier(rawIdentifier);
+  if (detected.type === 'invalid') {
+    throw new Error(
+      'Please enter a valid email address or mobile phone number (e.g., 0712 345 678 or +255712345678).'
+    );
+  }
+  if (detected.type === 'email') {
+    return {
+      email: detected.normalized,
+      type: 'email',
+      maskedEmail: maskEmailAddress(detected.normalized),
+    };
+  }
+
+  // Prefer rate-limited server endpoint first, with direct Firestore exact-key fallback
+  const res = await safeFetchJson<{
+    success?: boolean;
+    email?: string;
+    maskedEmail?: string;
+    phoneKey?: string;
+    errorCode?: string;
+    error?: string;
+  }>('/api/auth/resolve-login-identifier', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ identifier: rawIdentifier.trim() }),
+  });
+
+  if (res.ok && res.data?.success && res.data.email) {
+    return {
+      email: res.data.email.trim().toLowerCase(),
+      type: 'phone',
+      phoneKey: res.data.phoneKey || detected.normalized,
+      maskedEmail: res.data.maskedEmail || maskEmailAddress(res.data.email),
+    };
+  }
+
+  if (res.status === 404 || res.data?.errorCode === 'PHONE_NOT_LINKED') {
+    throw new Error(
+      res.data?.error ||
+        'No account found for that mobile phone number. If you created your account earlier with email, sign in once with your email to link your phone number automatically.'
+    );
+  }
+
+  if (res.status === 429) {
+    throw new Error(res.data?.error || 'Too many attempts. Please wait a minute and try again.');
+  }
+
+  // Direct exact-key fallback if /api route is unreachable
+  const phoneKey = detected.normalized;
+  const snap = await getDoc(doc(db, 'phoneLoginIndex', phoneKey));
+  if (!snap.exists()) {
+    throw new Error(
+      'No account found for that mobile phone number. If you created your account earlier with email, sign in once with your email to link your phone number automatically.'
+    );
+  }
+  const email = String(snap.data()?.email || '').trim().toLowerCase();
+  if (!email) {
+    throw new Error('This phone number is not linked to a valid login email yet.');
+  }
+  return {
+    email,
+    type: 'phone',
+    phoneKey,
+    maskedEmail: maskEmailAddress(email),
+  };
+}
+
+// =========================================================================
+// SHOP OWNERSHIP TRANSFER REQUESTS & INVITATIONS (Options 1, 2 & 3)
 // =========================================================================
 
 export async function listMyOwnershipTransferRequests(uid: string): Promise<OwnershipTransferRequest[]> {
@@ -6085,6 +6441,23 @@ export async function listMyOwnershipTransferRequests(uid: string): Promise<Owne
       const bMs = b.createdAt?.toDate ? b.createdAt.toDate().getTime() : 0;
       return bMs - aMs;
     });
+  } catch {
+    return [];
+  }
+}
+
+export async function listMyOwnershipInvitations(email: string): Promise<OwnershipTransferRequest[]> {
+  const cleanEmail = email.trim().toLowerCase();
+  if (!cleanEmail) return [];
+  try {
+    const q = query(
+      collection(db, 'ownershipTransferRequests'),
+      where('status', '==', 'invited'),
+      where('inviteeEmail', '==', cleanEmail),
+      limit(20)
+    );
+    const snap = await getDocs(q);
+    return mapDocs<OwnershipTransferRequest>(snap);
   } catch {
     return [];
   }
@@ -6108,11 +6481,14 @@ export async function submitOwnershipTransferRequest(params: {
   shopName: string;
   fullName: string;
   contactPhone: string;
+  currentOwnerInfo?: string;
+  reason?: string;
+  supportingInfo?: string;
   notes?: string;
 }): Promise<{ requestId: string; status: 'pending'; message: string }> {
   const user = auth.currentUser;
   if (!user) throw new Error('Please sign in before submitting an ownership transfer request.');
-  if (!user.emailVerified) {
+  if (!user.emailVerified || !user.email) {
     throw new Error('Please verify your email address before submitting an ownership transfer request.');
   }
   const idToken = await user.getIdToken();
@@ -6132,19 +6508,325 @@ export async function submitOwnershipTransferRequest(params: {
       shopName: params.shopName.trim(),
       fullName: params.fullName.trim(),
       contactPhone: params.contactPhone.trim(),
+      currentOwnerInfo: (params.currentOwnerInfo || '').trim(),
+      reason: (params.reason || '').trim(),
+      supportingInfo: (params.supportingInfo || '').trim(),
       notes: (params.notes || '').trim(),
     }),
   });
-  if (!res.ok || !res.data?.success || !res.data.requestId) {
-    throw new Error(res.error || res.data?.error || 'Could not submit ownership transfer request.');
+  if (res.ok && res.data?.success && res.data.requestId) {
+    return {
+      requestId: res.data.requestId,
+      status: 'pending',
+      message:
+        res.data.message ||
+        'Your ownership transfer request has been submitted successfully. Your account will receive Shop Owner access after System Admin approval.',
+    };
   }
-  return {
-    requestId: res.data.requestId,
-    status: 'pending',
-    message:
-      res.data.message ||
-      'Your ownership transfer request has been submitted successfully. Your account will receive Shop Owner access after System Admin approval.',
-  };
+
+  // Fallback to direct atomic Firestore write if /api route is unreachable
+  if (shouldFallbackToFirestoreTransaction(res.errorCode, res.status)) {
+    const shopName = clampStr(params.shopName.trim(), 120);
+    const fullName = clampStr(params.fullName.trim(), 120);
+    const contactPhone = clampStr(params.contactPhone.trim(), 40);
+    const normalizedShopName = normalizeTransferShopNameKey(shopName);
+    if (shopName.length < 2 || !normalizedShopName) {
+      throw new Error('Please enter a valid existing shop name.');
+    }
+    const lockRef = doc(db, 'ownershipTransferLocks', normalizedShopName);
+    const lockSnap = await getDoc(lockRef);
+    if (lockSnap.exists() && String(lockSnap.data()?.status || '') === 'pending') {
+      throw new Error('A pending ownership transfer request or invitation already exists for this shop.');
+    }
+    const requestId = generateSafeId('otr');
+    const auditId = generateSafeId('aud_otr');
+    const batch = writeBatch(db);
+    const payload: Record<string, unknown> = {
+      transferMethod: 'owner_request',
+      requestedShopName: shopName,
+      normalizedShopName,
+      requestedByUid: user.uid,
+      requestedByEmail: user.email,
+      requestedByEmailVerified: true,
+      requestedFullName: fullName,
+      contactPhone,
+      status: 'pending',
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    };
+    if (params.currentOwnerInfo?.trim()) payload.currentOwnerInfo = clampStr(params.currentOwnerInfo.trim(), 200);
+    if (params.reason?.trim()) payload.reason = clampStr(params.reason.trim(), 500);
+    if (params.supportingInfo?.trim()) payload.supportingInfo = clampStr(params.supportingInfo.trim(), 500);
+    if (params.notes?.trim()) payload.notes = clampStr(params.notes.trim(), 500);
+
+    batch.set(doc(db, 'ownershipTransferRequests', requestId), payload);
+    batch.set(lockRef, {
+      normalizedShopName,
+      requestId,
+      requestedByUid: user.uid,
+      status: 'pending',
+      updatedAt: serverTimestamp(),
+    });
+    batch.set(doc(db, 'auditLogs', auditId), {
+      tenantId: '',
+      actorUid: user.uid,
+      actorEmail: clampStr(user.email, 200),
+      actorName: fullName,
+      action: 'REQUEST_SHOP_OWNERSHIP_TRANSFER',
+      entityType: 'ownershipTransfer',
+      entityId: requestId,
+      summary: clampStr(`Option 3 ownership transfer requested for "${shopName}" by ${fullName} (${user.email})`, 400),
+      createdAt: serverTimestamp(),
+    });
+    await batch.commit();
+    return {
+      requestId,
+      status: 'pending',
+      message:
+        'Your ownership transfer request has been submitted successfully. Your account will receive Shop Owner access after System Admin approval.',
+    };
+  }
+
+  throw new Error(res.data?.error || res.error || 'Could not submit ownership transfer request.');
+}
+
+// Option 2 (Step 1): System Admin creates an invitation code for a specific shop
+export async function createOwnershipTransferInvitationAdmin(params: {
+  tenantId: string;
+  inviteeIdentifier: string;
+  notes?: string;
+}): Promise<{
+  requestId: string;
+  inviteCode: string;
+  tenantId: string;
+  tenantName: string;
+  inviteeEmail: string;
+  inviteePhone: string;
+  message: string;
+}> {
+  const session = await verifySystemAdminSession('creating a shop ownership transfer invitation');
+  const { signal, cleanup } = createTimeoutAbortController(20_000);
+  let res;
+  try {
+    res = await safeFetchJson<{
+      success?: boolean;
+      requestId?: string;
+      inviteCode?: string;
+      tenantId?: string;
+      tenantName?: string;
+      inviteeEmail?: string;
+      inviteePhone?: string;
+      message?: string;
+      error?: string;
+    }>('/api/admin/ownership-transfers/invite', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${session.idToken}`,
+      },
+      body: JSON.stringify({
+        tenantId: params.tenantId.trim(),
+        inviteeIdentifier: params.inviteeIdentifier.trim(),
+        notes: (params.notes || '').trim(),
+      }),
+      signal,
+    });
+  } finally {
+    cleanup();
+  }
+
+  if (res.ok && res.data?.success && res.data.inviteCode) {
+    return {
+      requestId: res.data.requestId || '',
+      inviteCode: res.data.inviteCode,
+      tenantId: res.data.tenantId || params.tenantId,
+      tenantName: res.data.tenantName || '',
+      inviteeEmail: res.data.inviteeEmail || '',
+      inviteePhone: res.data.inviteePhone || '',
+      message: res.data.message || `Invitation ${res.data.inviteCode} created.`,
+    };
+  }
+
+  if (shouldFallbackToFirestoreTransaction(res.errorCode, res.status)) {
+    const cleanTenantId = params.tenantId.trim();
+    const tenantSnap = await getDoc(doc(db, 'tenants', cleanTenantId));
+    if (!tenantSnap.exists()) throw new Error(`Shop (${cleanTenantId}) not found.`);
+    const tenantData = tenantSnap.data() as Record<string, unknown>;
+    const tenantName = clampStr(String(tenantData.name || cleanTenantId), 120);
+    const normalizedShopName = normalizeTransferShopNameKey(tenantName) || cleanTenantId;
+
+    const detected = detectLoginIdentifier(params.inviteeIdentifier);
+    if (detected.type === 'invalid') {
+      throw new Error('Please enter a valid recipient email address or mobile phone number.');
+    }
+    let inviteeEmail = detected.type === 'email' ? detected.normalized : '';
+    const inviteePhone = detected.type === 'phone' ? detected.normalized : '';
+    if (!inviteeEmail && inviteePhone) {
+      const pSnap = await getDoc(doc(db, 'phoneLoginIndex', inviteePhone));
+      if (pSnap.exists() && typeof pSnap.data()?.email === 'string') {
+        inviteeEmail = String(pSnap.data()?.email).trim().toLowerCase();
+      }
+    }
+
+    const lockRef = doc(db, 'ownershipTransferLocks', normalizedShopName);
+    const lockSnap = await getDoc(lockRef);
+    if (lockSnap.exists() && String(lockSnap.data()?.status || '') === 'pending') {
+      throw new Error(`An active ownership transfer already exists for "${tenantName}".`);
+    }
+
+    const codeSuffix = Math.random().toString(36).slice(2, 8).toUpperCase().padEnd(6, 'X');
+    const inviteCode = `OWN-${codeSuffix}`;
+    const requestId = `inv_own_${codeSuffix.toLowerCase()}`;
+    const auditId = generateSafeId('aud_oti');
+
+    const batch = writeBatch(db);
+    const payload: Record<string, unknown> = {
+      transferMethod: 'invitation',
+      inviteCode,
+      inviteeEmail,
+      inviteePhone,
+      initiatedByUid: session.callerUid,
+      initiatedByEmail: session.callerEmail,
+      requestedShopName: tenantName,
+      normalizedShopName,
+      matchedTenantId: cleanTenantId,
+      matchedTenantName: tenantName,
+      previousOwnerUid: clampStr(String(tenantData.ownerId || ''), 128),
+      previousOwnerEmail: clampStr(String(tenantData.ownerEmail || ''), 200),
+      previousOwnerName: clampStr(String(tenantData.ownerName || ''), 120),
+      requestedByUid: '',
+      requestedByEmail: '',
+      requestedByEmailVerified: false,
+      requestedFullName: '',
+      contactPhone: '',
+      status: 'invited',
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    };
+    if (params.notes?.trim()) payload.notes = clampStr(params.notes.trim(), 500);
+
+    batch.set(doc(db, 'ownershipTransferRequests', requestId), payload);
+    batch.set(lockRef, {
+      normalizedShopName,
+      requestId,
+      requestedByUid: session.callerUid,
+      status: 'pending',
+      updatedAt: serverTimestamp(),
+    });
+    batch.set(doc(db, 'auditLogs', auditId), {
+      tenantId: cleanTenantId,
+      actorUid: session.callerUid,
+      actorEmail: session.callerEmail,
+      actorName: session.callerEmail,
+      action: 'INVITE_SHOP_OWNERSHIP_TRANSFER',
+      entityType: 'ownershipTransfer',
+      entityId: requestId,
+      summary: clampStr(
+        `Option 2 ownership invitation (${inviteCode}) created for "${tenantName}" targeting ${inviteeEmail || inviteePhone}`,
+        400
+      ),
+      createdAt: serverTimestamp(),
+    });
+    await batch.commit();
+
+    return {
+      requestId,
+      inviteCode,
+      tenantId: cleanTenantId,
+      tenantName,
+      inviteeEmail,
+      inviteePhone,
+      message: `Invitation ${inviteCode} created for "${tenantName}".`,
+    };
+  }
+
+  throw new Error(res.data?.error || res.error || 'Could not create ownership transfer invitation.');
+}
+
+// Option 2 (Step 2): Recipient accepts invitation (still awaits System Admin Final Approval!)
+export async function acceptOwnershipTransferInvitation(params: {
+  inviteCode?: string;
+  requestId?: string;
+  fullName?: string;
+  contactPhone: string;
+}): Promise<{ requestId: string; shopName: string; message: string }> {
+  const user = auth.currentUser;
+  if (!user) throw new Error('Please sign in to accept this invitation.');
+  if (!user.emailVerified || !user.email) {
+    throw new Error('Please verify your email address before accepting a shop ownership invitation.');
+  }
+  const idToken = await user.getIdToken();
+  const res = await safeFetchJson<{
+    success?: boolean;
+    requestId?: string;
+    shopName?: string;
+    message?: string;
+    error?: string;
+  }>('/api/ownership-transfers/accept-invitation', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${idToken}`,
+    },
+    body: JSON.stringify({
+      inviteCode: (params.inviteCode || '').trim().toUpperCase(),
+      requestId: (params.requestId || '').trim(),
+      fullName: (params.fullName || user.displayName || '').trim(),
+      contactPhone: params.contactPhone.trim(),
+    }),
+  });
+
+  if (res.ok && res.data?.success) {
+    return {
+      requestId: res.data.requestId || params.requestId || '',
+      shopName: res.data.shopName || '',
+      message:
+        res.data.message ||
+        'Invitation accepted. Awaiting System Admin final approval to activate Shop Owner access.',
+    };
+  }
+
+  if (shouldFallbackToFirestoreTransaction(res.errorCode, res.status)) {
+    let requestId = (params.requestId || '').trim();
+    if (!requestId && params.inviteCode) {
+      const cleanHex = params.inviteCode.trim().toUpperCase().replace(/^OWN-?/i, '').replace(/[^A-Z0-9]/g, '').toLowerCase();
+      requestId = `inv_own_${cleanHex}`;
+    }
+    if (!requestId || !OWNERSHIP_VALID_ID_REGEX.test(requestId)) {
+      throw new Error('Please enter a valid invitation code (e.g., OWN-A1B2C3).');
+    }
+    const reqRef = doc(db, 'ownershipTransferRequests', requestId);
+    const snap = await getDoc(reqRef);
+    if (!snap.exists()) {
+      throw new Error('Invitation not found or your email does not match the invited recipient.');
+    }
+    const data = snap.data() as Record<string, unknown>;
+    if (String(data.status || '') !== 'invited') {
+      throw new Error(`This invitation is no longer open (status: ${String(data.status)}).`);
+    }
+    const fullName = clampStr((params.fullName || user.displayName || user.email).trim(), 120);
+    const contactPhone = clampStr(params.contactPhone.trim(), 40);
+    if (contactPhone.length < 5) {
+      throw new Error('Please enter your mobile phone number.');
+    }
+    await updateDoc(reqRef, {
+      requestedByUid: user.uid,
+      requestedByEmail: user.email,
+      requestedByEmailVerified: true,
+      requestedFullName: fullName,
+      contactPhone,
+      acceptedAtIso: new Date().toISOString(),
+      status: 'accepted_by_recipient',
+      updatedAt: serverTimestamp(),
+    });
+    return {
+      requestId,
+      shopName: String(data.requestedShopName || ''),
+      message: `You accepted the invitation for "${String(data.requestedShopName || '')}". Awaiting System Admin final approval.`,
+    };
+  }
+
+  throw new Error(res.data?.error || res.error || 'Could not accept ownership invitation.');
 }
 
 export async function cancelOwnershipTransferRequest(requestId: string): Promise<void> {
@@ -6167,6 +6849,528 @@ export async function cancelOwnershipTransferRequest(requestId: string): Promise
   }
 }
 
+const OWNERSHIP_SUPER_ADMIN_EMAIL = AUTHORIZED_SYSTEM_ADMIN_EMAIL;
+const OWNERSHIP_VALID_ID_REGEX = /^[A-Za-z0-9_-]{1,128}$/;
+
+function createTimeoutAbortController(timeoutMs: number): {
+  signal: AbortSignal;
+  cleanup: () => void;
+} {
+  const controller = new AbortController();
+  const timer = globalThis.setTimeout(() => controller.abort(), timeoutMs);
+  return {
+    signal: controller.signal,
+    cleanup: () => globalThis.clearTimeout(timer),
+  };
+}
+
+function shouldFallbackToFirestoreTransaction(errorCode?: string, status?: number): boolean {
+  return (
+    status === 404 ||
+    errorCode === 'API_ENDPOINT_NOT_FOUND' ||
+    errorCode === 'NON_JSON_HTML_RESPONSE' ||
+    errorCode === 'MALFORMED_JSON_RESPONSE' ||
+    errorCode === 'NETWORK_ERROR'
+  );
+}
+
+function normalizeTransferShopNameKey(rawName: string): string {
+  return rawName
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '_')
+    .replace(/^_+|_+$/g, '')
+    .slice(0, 100);
+}
+
+interface VerifiedSystemAdminSession {
+  callerUid: string;
+  callerEmail: string;
+  idToken: string;
+  matchedBy: 'bootstrapped_email';
+}
+
+/**
+ * Strictly verifies the authenticated Firebase user's UID, verified email state, and explicit
+ * authorized System Admin email (`mzakiruramadhan95@gmail.com`) before any ownership transfer.
+ * Synchronized with `isBootstrappedAdmin()` in `firestore.rules` and `requireAuthorizedOwnershipAdmin()` in `server.ts`.
+ */
+async function verifySystemAdminSession(actionLabel: string): Promise<VerifiedSystemAdminSession> {
+  const user = auth.currentUser;
+  if (!user) {
+    throw new Error(`Authentication required. Please sign in as System Admin before ${actionLabel}.`);
+  }
+  try {
+    await user.reload();
+  } catch {
+    // Continue with current user object if reload fails transiently
+  }
+  const freshUser = auth.currentUser || user;
+  const callerUid = (freshUser.uid || '').trim();
+  const callerEmail = (freshUser.email || '').trim().toLowerCase();
+
+  let idToken = '';
+  try {
+    // Force refresh so Firebase ID token claims (e.g., email_verified) are never stale
+    idToken = await freshUser.getIdToken(true);
+  } catch {
+    idToken = await freshUser.getIdToken();
+  }
+
+  if (!OWNERSHIP_VALID_ID_REGEX.test(callerUid)) {
+    throw new Error(
+      `Authorization failed before ${actionLabel}: authenticated Firebase UID is invalid.`
+    );
+  }
+
+  if (!freshUser.emailVerified) {
+    throw new Error(
+      `Authorization failed before ${actionLabel}: signed-in account ${callerEmail || callerUid} (UID: ${callerUid}) has emailVerified=false. Please verify your email address, then sign out and sign in again.`
+    );
+  }
+
+  if (
+    !isAuthorizedSystemAdminIdentity({
+      uid: callerUid,
+      email: callerEmail,
+      emailVerified: freshUser.emailVerified,
+    })
+  ) {
+    throw new Error(
+      `Only the explicitly authorized System Admin account (${OWNERSHIP_SUPER_ADMIN_EMAIL}) with a verified email and valid Firebase UID can perform ${actionLabel}. Current signed-in account: ${callerEmail || 'unknown'} (UID: ${callerUid}).`
+    );
+  }
+
+  return {
+    callerUid,
+    callerEmail,
+    idToken,
+    matchedBy: 'bootstrapped_email',
+  };
+}
+
+function formatAdminFirestoreError(
+  err: unknown,
+  session: VerifiedSystemAdminSession,
+  actionLabel: string
+): Error {
+  const code = String((err as { code?: string })?.code || '');
+  const rawMsg = err instanceof Error ? err.message : String(err || 'Unknown error');
+  if (code === 'permission-denied' || rawMsg.toLowerCase().includes('missing or insufficient permissions')) {
+    return new Error(
+      `Firestore denied ${actionLabel} (${code || 'permission-denied'}). Authenticated as ${session.callerEmail || session.callerUid} (UID: ${session.callerUid}, matched via ${session.matchedBy}). Details: ${rawMsg}`
+    );
+  }
+  return err instanceof Error ? err : new Error(rawMsg);
+}
+
+async function approveOwnershipTransferViaTransaction(
+  requestId: string,
+  tenantId: string
+): Promise<{
+  tenantId: string;
+  tenantName: string;
+  newOwnerUid: string;
+  newOwnerEmail: string;
+  previousOwnerUid: string;
+  previousOwnerPreservedAsAdmin: boolean;
+  transferredAtIso: string;
+}> {
+  if (!OWNERSHIP_VALID_ID_REGEX.test(requestId) || !OWNERSHIP_VALID_ID_REGEX.test(tenantId)) {
+    throw new Error('Invalid transfer request ID or shop ID.');
+  }
+  const session = await verifySystemAdminSession('approving shop ownership transfers');
+  const { callerUid, callerEmail } = session;
+
+  // Pre-read tenant & pending requests outside transaction for conflict check and other-owned-shops lookup
+  const preTenantSnap = await getDoc(doc(db, 'tenants', tenantId));
+  if (!preTenantSnap.exists()) {
+    throw new Error(`Target shop (${tenantId}) was not found.`);
+  }
+  const preTenantData = preTenantSnap.data() as Record<string, unknown>;
+  const preTenantName = String(preTenantData.name || 'Shop').trim() || 'Shop';
+  const prePreviousOwnerUid = String(preTenantData.ownerId || '').trim();
+  const targetNorm = normalizeTransferShopNameKey(preTenantName);
+
+  // Prevent conflicting duplicate pending requests for the same shop
+  const pendingSnap = await getDocs(
+    query(collection(db, 'ownershipTransferRequests'), where('status', '==', 'pending'), limit(200))
+  );
+  const conflictingPending = pendingSnap.docs.find((d) => {
+    if (d.id === requestId) return false;
+    const data = d.data() as Record<string, unknown>;
+    return (
+      String(data.matchedTenantId || '') === tenantId ||
+      String(data.normalizedShopName || '') === targetNorm
+    );
+  });
+  if (conflictingPending) {
+    throw new Error(
+      `Another pending transfer request (${conflictingPending.id}) exists for "${preTenantName}". Reject or resolve it first.`
+    );
+  }
+
+  // Find any other shops still owned by the previous owner (so we do not strip their role if they own other shops)
+  let otherOwnedTenantIds: string[] = [];
+  if (prePreviousOwnerUid && OWNERSHIP_VALID_ID_REGEX.test(prePreviousOwnerUid)) {
+    const ownedSnap = await getDocs(
+      query(collection(db, 'tenants'), where('ownerId', '==', prePreviousOwnerUid), limit(30))
+    );
+    otherOwnedTenantIds = ownedSnap.docs
+      .map((d) => d.id)
+      .filter((id) => id !== tenantId && OWNERSHIP_VALID_ID_REGEX.test(id));
+  }
+
+  const nowIso = new Date().toISOString();
+  const platformAuditId = generateSafeId('aud_trf');
+  const tenantAuditId = generateSafeId('aud_trft');
+  const notifId = generateSafeId('ntf_trf');
+
+  return runTransaction(db, async (tx) => {
+    // 1. ALL TRANSACTION READS FIRST
+    const reqRef = doc(db, 'ownershipTransferRequests', requestId);
+    const tenantRef = doc(db, 'tenants', tenantId);
+
+    const [reqSnap, tenantSnap] = await Promise.all([tx.get(reqRef), tx.get(tenantRef)]);
+
+    if (!reqSnap.exists()) {
+      throw new Error('Ownership transfer request not found.');
+    }
+    if (!tenantSnap.exists()) {
+      throw new Error(`Target existing shop (${tenantId}) not found.`);
+    }
+
+    const reqData = reqSnap.data() as Record<string, unknown>;
+    const tenantData = tenantSnap.data() as Record<string, unknown>;
+
+    const curStatus = String(reqData.status || '');
+    if (curStatus !== 'pending' && curStatus !== 'accepted_by_recipient') {
+      throw new Error(
+        `This ownership transfer has already been processed or is awaiting recipient acceptance (status: ${curStatus || 'unknown'}).`
+      );
+    }
+
+    const newOwnerUid = String(reqData.requestedByUid || '').trim();
+    const newOwnerEmail = String(reqData.requestedByEmail || '').trim();
+    const newOwnerFullName = String(reqData.requestedFullName || '').trim() || newOwnerEmail || 'Shop Owner';
+    const newOwnerPhone = String(reqData.contactPhone || '').trim();
+
+    if (!OWNERSHIP_VALID_ID_REGEX.test(newOwnerUid)) {
+      throw new Error('Transfer request has an invalid requesting user UID.');
+    }
+    if (newOwnerUid === callerUid) {
+      throw new Error('Self-approval of ownership transfer requests is strictly prohibited.');
+    }
+    if (reqData.requestedByEmailVerified !== true) {
+      throw new Error('The requesting user email must be verified before ownership can be transferred.');
+    }
+
+    const tenantName = String(tenantData.name || reqData.requestedShopName || 'Shop').trim() || 'Shop';
+    const previousOwnerUid = String(tenantData.ownerId || '').trim();
+    const previousOwnerName = String(tenantData.ownerName || '').trim();
+
+    if (previousOwnerUid === newOwnerUid) {
+      throw new Error('This user is already the registered owner of the selected shop.');
+    }
+
+    const newOwnerUserRef = doc(db, 'users', newOwnerUid);
+    const hasValidPrevOwner =
+      Boolean(previousOwnerUid) &&
+      previousOwnerUid !== newOwnerUid &&
+      OWNERSHIP_VALID_ID_REGEX.test(previousOwnerUid);
+    const prevOwnerUserRef = hasValidPrevOwner ? doc(db, 'users', previousOwnerUid) : null;
+    const prevOwnerAdminRef = hasValidPrevOwner ? doc(db, 'admins', previousOwnerUid) : null;
+    const prevOwnerEmpRef = hasValidPrevOwner
+      ? doc(db, 'tenants', tenantId, 'employees', previousOwnerUid)
+      : null;
+
+    const reqNormalizedKey = String(reqData.normalizedShopName || '').trim();
+    const lockRef =
+      reqNormalizedKey && OWNERSHIP_VALID_ID_REGEX.test(reqNormalizedKey)
+        ? doc(db, 'ownershipTransferLocks', reqNormalizedKey)
+        : null;
+
+    const [newOwnerSnap, prevOwnerSnap, prevOwnerAdminSnap, prevOwnerEmpSnap, lockSnap] =
+      await Promise.all([
+        tx.get(newOwnerUserRef),
+        prevOwnerUserRef ? tx.get(prevOwnerUserRef) : Promise.resolve(null),
+        prevOwnerAdminRef ? tx.get(prevOwnerAdminRef) : Promise.resolve(null),
+        prevOwnerEmpRef ? tx.get(prevOwnerEmpRef) : Promise.resolve(null),
+        lockRef ? tx.get(lockRef) : Promise.resolve(null),
+      ]);
+
+    const newOwnerData = newOwnerSnap.exists()
+      ? (newOwnerSnap.data() as Record<string, unknown>)
+      : null;
+    if (newOwnerData) {
+      if (
+        typeof newOwnerData.email === 'string' &&
+        newOwnerData.email.trim() &&
+        newOwnerData.email.trim().toLowerCase() !== newOwnerEmail.toLowerCase()
+      ) {
+        throw new Error('Request email does not match the registered user profile.');
+      }
+      if (String(newOwnerData.role || '') === 'shop_staff') {
+        throw new Error('Staff accounts cannot receive shop ownership via transfer.');
+      }
+    }
+
+    const prevOwnerData =
+      prevOwnerSnap && prevOwnerSnap.exists()
+        ? (prevOwnerSnap.data() as Record<string, unknown>)
+        : null;
+    const prevOwnerEmail = String(prevOwnerData?.email || '').trim();
+    const previousOwnerIsAdmin = Boolean(
+      prevOwnerEmail.toLowerCase() === OWNERSHIP_SUPER_ADMIN_EMAIL ||
+        String(prevOwnerData?.role || '') === 'super_admin' ||
+        (prevOwnerAdminSnap && prevOwnerAdminSnap.exists())
+    );
+
+    // 2. ALL ATOMIC TRANSACTION WRITES AFTER READS
+    // A. Update ONLY ownerId, ownerName, ownerEmail, updatedAt on existing tenant — ZERO existing shop data touched!
+    tx.update(tenantRef, {
+      ownerId: newOwnerUid,
+      ownerName: clampStr(newOwnerFullName, 120),
+      ownerEmail: clampStr(newOwnerEmail.toLowerCase(), 200),
+      updatedAt: serverTimestamp(),
+    });
+
+    // B. Grant Shop Owner permissions & link existing tenantId to new owner
+    const existingNewAuth = Array.isArray(newOwnerData?.authorizedTenantIds)
+      ? (newOwnerData.authorizedTenantIds as unknown[]).filter(
+          (id): id is string => typeof id === 'string' && OWNERSHIP_VALID_ID_REGEX.test(id)
+        )
+      : [];
+    const newOwnerAuthSet = Array.from(new Set([...existingNewAuth, tenantId])).slice(0, 20);
+    const newOwnerRole =
+      newOwnerEmail.toLowerCase() === OWNERSHIP_SUPER_ADMIN_EMAIL.toLowerCase()
+        ? 'super_admin'
+        : 'shop_owner';
+    const resolvedNewDisplayName =
+      (typeof newOwnerData?.displayName === 'string' && newOwnerData.displayName.trim()) ||
+      newOwnerFullName;
+    const resolvedNewPhone =
+      (typeof newOwnerData?.phone === 'string' && newOwnerData.phone.trim()) || newOwnerPhone;
+
+    if (newOwnerData) {
+      tx.update(newOwnerUserRef, {
+        role: newOwnerRole,
+        tenantId,
+        authorizedTenantIds: newOwnerAuthSet,
+        displayName: clampStr(resolvedNewDisplayName, 120),
+        phone: clampStr(resolvedNewPhone, 40),
+        updatedAt: serverTimestamp(),
+      });
+    } else {
+      tx.set(newOwnerUserRef, {
+        uid: newOwnerUid,
+        email: clampStr(newOwnerEmail, 200),
+        displayName: clampStr(resolvedNewDisplayName, 120),
+        phone: clampStr(resolvedNewPhone, 40),
+        role: newOwnerRole,
+        tenantId,
+        authorizedTenantIds: newOwnerAuthSet,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    }
+
+    // C. Remove previous owner's Shop Owner access to this shop (preserving super_admin if System Admin)
+    if (prevOwnerUserRef && prevOwnerData) {
+      const prevAuthRaw = Array.isArray(prevOwnerData.authorizedTenantIds)
+        ? (prevOwnerData.authorizedTenantIds as unknown[]).filter(
+            (id): id is string =>
+              typeof id === 'string' && OWNERSHIP_VALID_ID_REGEX.test(id) && id !== tenantId
+          )
+        : [];
+      const nextPrevAuth = Array.from(new Set([...prevAuthRaw, ...otherOwnedTenantIds])).slice(0, 20);
+      const prevCurrentTenant = String(prevOwnerData.tenantId || '');
+      const nextPrevTenantId =
+        prevCurrentTenant === tenantId ? nextPrevAuth[0] || '' : prevCurrentTenant;
+
+      let nextPrevRole = String(prevOwnerData.role || 'customer');
+      if (previousOwnerIsAdmin) {
+        nextPrevRole = 'super_admin';
+      } else if (otherOwnedTenantIds.length > 0) {
+        nextPrevRole = 'shop_owner';
+      } else if (nextPrevRole === 'shop_owner') {
+        nextPrevRole = 'customer';
+      }
+
+      tx.update(prevOwnerUserRef, {
+        role: nextPrevRole,
+        tenantId: nextPrevTenantId,
+        authorizedTenantIds: nextPrevAuth,
+        updatedAt: serverTimestamp(),
+      });
+    }
+
+    // Deactivate any residual employee record for previous owner on this shop
+    if (prevOwnerEmpRef && prevOwnerEmpSnap && prevOwnerEmpSnap.exists()) {
+      const prevEmpData = prevOwnerEmpSnap.data() as Record<string, unknown>;
+      if (prevEmpData.isActive === true) {
+        tx.update(prevOwnerEmpRef, {
+          isActive: false,
+          updatedAt: serverTimestamp(),
+        });
+      }
+    }
+
+    // D. Mark transfer request approved with full audit metadata
+    tx.update(reqRef, {
+      status: 'approved',
+      matchedTenantId: tenantId,
+      matchedTenantName: clampStr(tenantName, 120),
+      previousOwnerUid: clampStr(previousOwnerUid, 128),
+      previousOwnerEmail: clampStr(prevOwnerEmail, 200),
+      previousOwnerName: clampStr(
+        previousOwnerName || String(prevOwnerData?.displayName || ''),
+        120
+      ),
+      approvedByUid: callerUid,
+      approvedByEmail: clampStr(callerEmail, 200),
+      reviewedAtIso: nowIso,
+      transferredAtIso: nowIso,
+      updatedAt: serverTimestamp(),
+    });
+
+    // E. Release duplicate-prevention lock if pending
+    if (lockRef && lockSnap && lockSnap.exists()) {
+      const lockData = lockSnap.data() as Record<string, unknown>;
+      if (String(lockData.status || '') === 'pending') {
+        tx.set(lockRef, {
+          normalizedShopName: reqNormalizedKey,
+          requestId: String(lockData.requestId || requestId),
+          requestedByUid: String(lockData.requestedByUid || newOwnerUid),
+          status: 'closed',
+          updatedAt: serverTimestamp(),
+        });
+      }
+    }
+
+    // F. Immutable Platform & Tenant Audit Logs
+    const auditSummary = clampStr(
+      `Transferred ownership of "${tenantName}" from ${prevOwnerEmail || previousOwnerUid || 'previous_owner'} to ${newOwnerEmail} (Request ${requestId})`,
+      400
+    );
+    const auditPayload = {
+      tenantId,
+      actorUid: callerUid,
+      actorEmail: clampStr(callerEmail, 200),
+      actorName: clampStr(callerEmail, 120),
+      action: 'TRANSFER_SHOP_OWNERSHIP',
+      entityType: 'tenant',
+      entityId: tenantId,
+      summary: auditSummary,
+      previousValue: clampStr(previousOwnerUid, 400),
+      newValue: clampStr(newOwnerUid, 400),
+      createdAt: serverTimestamp(),
+    };
+    tx.set(doc(db, 'auditLogs', platformAuditId), auditPayload);
+    tx.set(doc(db, 'tenants', tenantId, 'auditLogs', tenantAuditId), auditPayload);
+
+    // G. Platform notification targeting the transferred shop
+    tx.set(doc(db, 'platformNotifications', notifId), {
+      title: 'Shop Ownership Transfer Approved',
+      message: clampStr(
+        `Ownership of "${tenantName}" has been officially transferred to ${newOwnerFullName} (${newOwnerEmail}). All existing shop data and settings have been preserved.`,
+        800
+      ),
+      targetTenantId: tenantId,
+      severity: 'info',
+      createdBy: callerUid,
+      createdAt: serverTimestamp(),
+    });
+
+    return {
+      tenantId,
+      tenantName,
+      newOwnerUid,
+      newOwnerEmail,
+      previousOwnerUid,
+      previousOwnerPreservedAsAdmin: previousOwnerIsAdmin,
+      transferredAtIso: nowIso,
+    };
+  });
+}
+
+async function rejectOwnershipTransferViaTransaction(
+  requestId: string,
+  rejectionReason: string
+): Promise<void> {
+  const cleanReason = clampStr(rejectionReason.trim(), 500);
+  if (cleanReason.length < 3) {
+    throw new Error('Please provide a clear rejection reason (at least 3 characters).');
+  }
+  const session = await verifySystemAdminSession('rejecting shop ownership transfers');
+  const { callerUid, callerEmail } = session;
+
+  const nowIso = new Date().toISOString();
+  const auditId = generateSafeId('aud_otr_rej');
+
+  await runTransaction(db, async (tx) => {
+    const reqRef = doc(db, 'ownershipTransferRequests', requestId);
+    const reqSnap = await tx.get(reqRef);
+    if (!reqSnap.exists()) {
+      throw new Error('Ownership transfer request not found.');
+    }
+    const reqData = reqSnap.data() as Record<string, unknown>;
+    const curStatus = String(reqData.status || '');
+    if (curStatus !== 'pending' && curStatus !== 'accepted_by_recipient' && curStatus !== 'invited') {
+      throw new Error(`This transfer has already been processed (status: ${curStatus}).`);
+    }
+    if (String(reqData.requestedByUid || '') === callerUid) {
+      throw new Error('Self-review of ownership transfer requests is prohibited.');
+    }
+
+    const reqNormalizedKey = String(reqData.normalizedShopName || '').trim();
+    const lockRef =
+      reqNormalizedKey && OWNERSHIP_VALID_ID_REGEX.test(reqNormalizedKey)
+        ? doc(db, 'ownershipTransferLocks', reqNormalizedKey)
+        : null;
+    const lockSnap = lockRef ? await tx.get(lockRef) : null;
+
+    tx.update(reqRef, {
+      status: 'rejected',
+      rejectionReason: cleanReason,
+      approvedByUid: callerUid,
+      approvedByEmail: clampStr(callerEmail, 200),
+      reviewedAtIso: nowIso,
+      updatedAt: serverTimestamp(),
+    });
+
+    tx.set(doc(db, 'auditLogs', auditId), {
+      tenantId: '',
+      actorUid: callerUid,
+      actorEmail: clampStr(callerEmail, 200),
+      actorName: clampStr(callerEmail, 120),
+      action: 'REJECT_SHOP_OWNERSHIP_TRANSFER',
+      entityType: 'ownershipTransfer',
+      entityId: requestId,
+      summary: clampStr(
+        `Rejected ownership transfer request for "${String(reqData.requestedShopName || '')}" by ${String(reqData.requestedByEmail || '')}: ${cleanReason}`,
+        400
+      ),
+      previousValue: 'pending',
+      newValue: 'rejected',
+      createdAt: serverTimestamp(),
+    });
+
+    if (lockRef && lockSnap && lockSnap.exists()) {
+      const lockData = lockSnap.data() as Record<string, unknown>;
+      if (String(lockData.status || '') === 'pending') {
+        tx.set(lockRef, {
+          normalizedShopName: reqNormalizedKey,
+          requestId: String(lockData.requestId || requestId),
+          requestedByUid: String(lockData.requestedByUid || reqData.requestedByUid || ''),
+          status: 'closed',
+          updatedAt: serverTimestamp(),
+        });
+      }
+    }
+  });
+}
+
 export async function approveOwnershipTransferAdmin(
   requestId: string,
   tenantId: string
@@ -6179,62 +7383,403 @@ export async function approveOwnershipTransferAdmin(
   previousOwnerPreservedAsAdmin: boolean;
   transferredAtIso: string;
 }> {
-  const user = auth.currentUser;
-  if (!user) throw new Error('Not signed in');
-  const idToken = await user.getIdToken();
-  const res = await safeFetchJson<{
-    success?: boolean;
-    tenantId?: string;
-    tenantName?: string;
-    newOwnerUid?: string;
-    newOwnerEmail?: string;
-    previousOwnerUid?: string;
-    previousOwnerPreservedAsAdmin?: boolean;
-    transferredAtIso?: string;
-    error?: string;
-  }>(`/api/admin/ownership-transfers/${encodeURIComponent(requestId)}/approve`, {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      Authorization: `Bearer ${idToken}`,
-    },
-    body: JSON.stringify({ tenantId }),
-  });
-  if (!res.ok || !res.data?.success) {
-    throw new Error(res.error || res.data?.error || 'Ownership transfer approval failed.');
+  const session = await verifySystemAdminSession('approving shop ownership transfers');
+  const { signal, cleanup } = createTimeoutAbortController(25_000);
+  let res;
+  try {
+    res = await safeFetchJson<{
+      success?: boolean;
+      tenantId?: string;
+      tenantName?: string;
+      newOwnerUid?: string;
+      newOwnerEmail?: string;
+      previousOwnerUid?: string;
+      previousOwnerPreservedAsAdmin?: boolean;
+      transferredAtIso?: string;
+      error?: string;
+    }>(`/api/admin/ownership-transfers/${encodeURIComponent(requestId)}/approve`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${session.idToken}`,
+      },
+      body: JSON.stringify({ tenantId }),
+      signal,
+    });
+  } finally {
+    cleanup();
   }
-  return {
-    tenantId: res.data.tenantId || tenantId,
-    tenantName: res.data.tenantName || '',
-    newOwnerUid: res.data.newOwnerUid || '',
-    newOwnerEmail: res.data.newOwnerEmail || '',
-    previousOwnerUid: res.data.previousOwnerUid || '',
-    previousOwnerPreservedAsAdmin: Boolean(res.data.previousOwnerPreservedAsAdmin),
-    transferredAtIso: res.data.transferredAtIso || new Date().toISOString(),
-  };
+
+  if (res.ok && res.data?.success) {
+    return {
+      tenantId: res.data.tenantId || tenantId,
+      tenantName: res.data.tenantName || '',
+      newOwnerUid: res.data.newOwnerUid || '',
+      newOwnerEmail: res.data.newOwnerEmail || '',
+      previousOwnerUid: res.data.previousOwnerUid || '',
+      previousOwnerPreservedAsAdmin: Boolean(res.data.previousOwnerPreservedAsAdmin),
+      transferredAtIso: res.data.transferredAtIso || new Date().toISOString(),
+    };
+  }
+
+  // If the backend API route is unreachable (e.g. static host without /api/* deployed), run the
+  // exact same atomic Firestore transaction directly under the verified System Admin session.
+  if (shouldFallbackToFirestoreTransaction(res.errorCode, res.status)) {
+    try {
+      return await approveOwnershipTransferViaTransaction(requestId, tenantId);
+    } catch (txErr) {
+      throw formatAdminFirestoreError(txErr, session, 'shop ownership transfer approval');
+    }
+  }
+
+  throw new Error(res.data?.error || res.error || 'Ownership transfer approval failed.');
 }
 
 export async function rejectOwnershipTransferAdmin(
   requestId: string,
   rejectionReason: string
 ): Promise<void> {
-  const user = auth.currentUser;
-  if (!user) throw new Error('Not signed in');
-  const idToken = await user.getIdToken();
-  const res = await safeFetchJson<{ success?: boolean; error?: string }>(
-    `/api/admin/ownership-transfers/${encodeURIComponent(requestId)}/reject`,
-    {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${idToken}`,
-      },
-      body: JSON.stringify({ rejectionReason: rejectionReason.trim() }),
-    }
-  );
-  if (!res.ok || !res.data?.success) {
-    throw new Error(res.error || res.data?.error || 'Could not reject ownership transfer request.');
+  const session = await verifySystemAdminSession('rejecting shop ownership transfers');
+  const { signal, cleanup } = createTimeoutAbortController(20_000);
+  let res;
+  try {
+    res = await safeFetchJson<{ success?: boolean; error?: string }>(
+      `/api/admin/ownership-transfers/${encodeURIComponent(requestId)}/reject`,
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${session.idToken}`,
+        },
+        body: JSON.stringify({ rejectionReason: rejectionReason.trim() }),
+        signal,
+      }
+    );
+  } finally {
+    cleanup();
   }
+
+  if (res.ok && res.data?.success) {
+    return;
+  }
+
+  if (shouldFallbackToFirestoreTransaction(res.errorCode, res.status)) {
+    try {
+      await rejectOwnershipTransferViaTransaction(requestId, rejectionReason);
+      return;
+    } catch (txErr) {
+      throw formatAdminFirestoreError(txErr, session, 'shop ownership transfer rejection');
+    }
+  }
+
+  throw new Error(res.data?.error || res.error || 'Could not reject ownership transfer request.');
+}
+
+// =========================================================================
+// DIRECT SYSTEM ADMIN "CHANGE SHOP OWNER" (ATOMIC FIRESTORE TRANSACTION)
+// =========================================================================
+
+export interface ChangeShopOwnerResult {
+  tenantId: string;
+  tenantName: string;
+  newOwnerUid: string;
+  newOwnerEmail: string;
+  newOwnerName: string;
+  newOwnerRole: string;
+  previousOwnerUid: string;
+  previousOwnerEmail: string;
+  previousOwnerPreservedAsAdmin: boolean;
+  reassignedAtIso: string;
+  verified: boolean;
+  verificationSummary: string;
+}
+
+/**
+ * Directly reassigns ownership of an existing shop to another registered user.
+ * Exclusively executable by an authenticated, verified System Admin.
+ * - Executes all critical database updates atomically via Firestore runTransaction.
+ * - Preserves original Shop ID and ALL existing shop data (products, sales, expenses,
+ *   customers, debts, staff, reports, SMS settings, subscription).
+ * - Grants the new owner full Shop Owner access (never grants System Admin privileges).
+ * - Removes the previous owner's Shop Owner privileges for this shop (preserving super_admin if applicable).
+ * - Reads back and verifies the new owner's access immediately after commit.
+ */
+export async function changeShopOwnerAdmin(
+  tenantId: string,
+  newOwnerUid: string
+): Promise<ChangeShopOwnerResult> {
+  const cleanTenantId = tenantId.trim();
+  const cleanNewOwnerUid = newOwnerUid.trim();
+  if (!OWNERSHIP_VALID_ID_REGEX.test(cleanTenantId)) {
+    throw new Error('Invalid Shop ID.');
+  }
+  if (!OWNERSHIP_VALID_ID_REGEX.test(cleanNewOwnerUid)) {
+    throw new Error('Invalid user UID selected.');
+  }
+
+  // 1. Verify caller is an authorized System Admin with a freshly refreshed ID token
+  const session = await verifySystemAdminSession('changing shop ownership');
+  const { callerUid, callerEmail } = session;
+
+  // 2. Pre-read target shop to check previous owner's other shops (cannot run queries inside tx)
+  let preTenantSnap;
+  try {
+    preTenantSnap = await getDoc(doc(db, 'tenants', cleanTenantId));
+  } catch (err) {
+    throw formatAdminFirestoreError(err, session, `reading shop "${cleanTenantId}"`);
+  }
+  if (!preTenantSnap.exists()) {
+    throw new Error(`Shop (${cleanTenantId}) was not found.`);
+  }
+  const preTenantData = preTenantSnap.data() as Record<string, unknown>;
+  const prePreviousOwnerUid = String(preTenantData.ownerId || '').trim();
+
+  let otherOwnedTenantIds: string[] = [];
+  if (
+    prePreviousOwnerUid &&
+    prePreviousOwnerUid !== cleanNewOwnerUid &&
+    OWNERSHIP_VALID_ID_REGEX.test(prePreviousOwnerUid)
+  ) {
+    try {
+      const ownedSnap = await getDocs(
+        query(collection(db, 'tenants'), where('ownerId', '==', prePreviousOwnerUid), limit(30))
+      );
+      otherOwnedTenantIds = ownedSnap.docs
+        .map((d) => d.id)
+        .filter((id) => id !== cleanTenantId && OWNERSHIP_VALID_ID_REGEX.test(id));
+    } catch (err) {
+      throw formatAdminFirestoreError(err, session, 'checking previous owner shops');
+    }
+  }
+
+  const nowIso = new Date().toISOString();
+  const platformAuditId = generateSafeId('aud_own');
+  const tenantAuditId = generateSafeId('aud_ownt');
+  const notifId = generateSafeId('ntf_own');
+
+  // 3. Atomic Firestore transaction (ALL reads strictly before ALL writes)
+  let txResult;
+  try {
+    txResult = await runTransaction(db, async (tx) => {
+      const tenantRef = doc(db, 'tenants', cleanTenantId);
+      const newOwnerUserRef = doc(db, 'users', cleanNewOwnerUid);
+
+      const [tenantSnap, newOwnerSnap] = await Promise.all([
+        tx.get(tenantRef),
+        tx.get(newOwnerUserRef),
+      ]);
+
+      if (!tenantSnap.exists()) {
+        throw new Error(`Shop (${cleanTenantId}) was not found.`);
+      }
+      if (!newOwnerSnap.exists()) {
+        throw new Error('Selected user account was not found in registered users.');
+      }
+
+      const tenantData = tenantSnap.data() as Record<string, unknown>;
+      const newOwnerData = newOwnerSnap.data() as Record<string, unknown>;
+
+      const tenantName = String(tenantData.name || cleanTenantId).trim() || cleanTenantId;
+      const previousOwnerUid = String(tenantData.ownerId || '').trim();
+      const newOwnerEmail = String(newOwnerData.email || '').trim().toLowerCase();
+      const newOwnerName =
+        (typeof newOwnerData.displayName === 'string' && newOwnerData.displayName.trim()) ||
+        newOwnerEmail ||
+        'Shop Owner';
+      const newOwnerPhone =
+        typeof newOwnerData.phone === 'string' ? newOwnerData.phone.trim() : '';
+
+      if (!newOwnerEmail) {
+        throw new Error('Selected user does not have a valid registered email address.');
+      }
+      if (previousOwnerUid === cleanNewOwnerUid) {
+        throw new Error(`${newOwnerEmail} is already the current owner of "${tenantName}".`);
+      }
+
+      const hasValidPrevOwner =
+        Boolean(previousOwnerUid) &&
+        previousOwnerUid !== cleanNewOwnerUid &&
+        OWNERSHIP_VALID_ID_REGEX.test(previousOwnerUid);
+      const prevOwnerUserRef = hasValidPrevOwner ? doc(db, 'users', previousOwnerUid) : null;
+      const prevOwnerAdminRef = hasValidPrevOwner ? doc(db, 'admins', previousOwnerUid) : null;
+      const prevOwnerEmpRef = hasValidPrevOwner
+        ? doc(db, 'tenants', cleanTenantId, 'employees', previousOwnerUid)
+        : null;
+
+      const [prevOwnerSnap, prevOwnerAdminSnap, prevOwnerEmpSnap] = await Promise.all([
+        prevOwnerUserRef ? tx.get(prevOwnerUserRef) : Promise.resolve(null),
+        prevOwnerAdminRef ? tx.get(prevOwnerAdminRef) : Promise.resolve(null),
+        prevOwnerEmpRef ? tx.get(prevOwnerEmpRef) : Promise.resolve(null),
+      ]);
+
+      const prevOwnerData =
+        prevOwnerSnap && prevOwnerSnap.exists()
+          ? (prevOwnerSnap.data() as Record<string, unknown>)
+          : null;
+      const prevOwnerEmail = String(prevOwnerData?.email || tenantData.ownerEmail || '').trim();
+
+      const previousOwnerIsAdmin = Boolean(
+        prevOwnerEmail.toLowerCase() === OWNERSHIP_SUPER_ADMIN_EMAIL.toLowerCase() ||
+          String(prevOwnerData?.role || '') === 'super_admin' ||
+          (prevOwnerAdminSnap && prevOwnerAdminSnap.exists())
+      );
+
+      // Strictly NEVER grant System Admin privileges to ordinary shop owners or staff
+      const newOwnerIsAuthorizedSystemAdmin =
+        newOwnerEmail === OWNERSHIP_SUPER_ADMIN_EMAIL.toLowerCase();
+      const assignedNewOwnerRole = newOwnerIsAuthorizedSystemAdmin ? 'super_admin' : 'shop_owner';
+
+      const existingNewAuth = Array.isArray(newOwnerData.authorizedTenantIds)
+        ? (newOwnerData.authorizedTenantIds as unknown[]).filter(
+            (id): id is string => typeof id === 'string' && OWNERSHIP_VALID_ID_REGEX.test(id)
+          )
+        : [];
+      const nextNewOwnerAuth = Array.from(new Set([...existingNewAuth, cleanTenantId])).slice(0, 20);
+
+      // --- ALL WRITES BEGIN HERE ---
+
+      // A. Update ONLY ownership fields on existing shop — ZERO other fields or subcollections touched!
+      tx.update(tenantRef, {
+        ownerId: cleanNewOwnerUid,
+        ownerName: clampStr(newOwnerName, 120),
+        ownerEmail: clampStr(newOwnerEmail, 200),
+        updatedAt: serverTimestamp(),
+      });
+
+      // B. Grant full Shop Owner access on the selected user's profile
+      tx.update(newOwnerUserRef, {
+        role: assignedNewOwnerRole,
+        tenantId: cleanTenantId,
+        authorizedTenantIds: nextNewOwnerAuth,
+        displayName: clampStr(newOwnerName, 120),
+        phone: clampStr(newOwnerPhone, 40),
+        updatedAt: serverTimestamp(),
+      });
+
+      // C. Remove previous owner's Shop Owner privileges for this shop
+      if (prevOwnerUserRef && prevOwnerData) {
+        const prevAuthRaw = Array.isArray(prevOwnerData.authorizedTenantIds)
+          ? (prevOwnerData.authorizedTenantIds as unknown[]).filter(
+              (id): id is string =>
+                typeof id === 'string' && OWNERSHIP_VALID_ID_REGEX.test(id) && id !== cleanTenantId
+            )
+          : [];
+        const nextPrevAuth = Array.from(new Set([...prevAuthRaw, ...otherOwnedTenantIds])).slice(0, 20);
+        const prevCurrentTenant = String(prevOwnerData.tenantId || '');
+        const nextPrevTenantId =
+          prevCurrentTenant === cleanTenantId ? nextPrevAuth[0] || '' : prevCurrentTenant;
+
+        let nextPrevRole = String(prevOwnerData.role || 'customer');
+        if (previousOwnerIsAdmin) {
+          nextPrevRole = 'super_admin';
+        } else if (otherOwnedTenantIds.length > 0) {
+          nextPrevRole = 'shop_owner';
+        } else if (nextPrevRole === 'shop_owner') {
+          nextPrevRole = 'customer';
+        }
+
+        tx.update(prevOwnerUserRef, {
+          role: nextPrevRole,
+          tenantId: nextPrevTenantId,
+          authorizedTenantIds: nextPrevAuth,
+          updatedAt: serverTimestamp(),
+        });
+      }
+
+      // D. Deactivate any residual employee record for previous owner on this shop
+      if (prevOwnerEmpRef && prevOwnerEmpSnap && prevOwnerEmpSnap.exists()) {
+        const prevEmpData = prevOwnerEmpSnap.data() as Record<string, unknown>;
+        if (prevEmpData.isActive === true) {
+          tx.update(prevOwnerEmpRef, {
+            isActive: false,
+            updatedAt: serverTimestamp(),
+          });
+        }
+      }
+
+      // E. Immutable Platform & Tenant Audit Logs
+      const auditSummary = clampStr(
+        `Changed owner of "${tenantName}" (${cleanTenantId}) from ${prevOwnerEmail || previousOwnerUid || 'previous_owner'} to ${newOwnerEmail} (${cleanNewOwnerUid})`,
+        400
+      );
+      const auditPayload = {
+        tenantId: cleanTenantId,
+        actorUid: callerUid,
+        actorEmail: clampStr(callerEmail, 200),
+        actorName: clampStr(callerEmail, 120),
+        action: 'CHANGE_SHOP_OWNER',
+        entityType: 'tenant',
+        entityId: cleanTenantId,
+        summary: auditSummary,
+        previousValue: clampStr(previousOwnerUid, 400),
+        newValue: clampStr(cleanNewOwnerUid, 400),
+        createdAt: serverTimestamp(),
+      };
+      tx.set(doc(db, 'auditLogs', platformAuditId), auditPayload);
+      tx.set(doc(db, 'tenants', cleanTenantId, 'auditLogs', tenantAuditId), auditPayload);
+
+      // F. Notify the shop so the new owner sees confirmation on sign-in
+      tx.set(doc(db, 'platformNotifications', notifId), {
+        title: 'Shop Ownership Assigned',
+        message: clampStr(
+          `You have been assigned as the Shop Owner of "${tenantName}" (${newOwnerEmail}). All existing shop records, inventory, sales, customers, SMS settings, and subscription data have been preserved.`,
+          800
+        ),
+        targetTenantId: cleanTenantId,
+        severity: 'info',
+        createdBy: callerUid,
+        createdAt: serverTimestamp(),
+      });
+
+      return {
+        tenantId: cleanTenantId,
+        tenantName,
+        newOwnerUid: cleanNewOwnerUid,
+        newOwnerEmail,
+        newOwnerName,
+        newOwnerRole: assignedNewOwnerRole,
+        previousOwnerUid,
+        previousOwnerEmail: prevOwnerEmail,
+        previousOwnerPreservedAsAdmin: previousOwnerIsAdmin,
+        reassignedAtIso: nowIso,
+      };
+    });
+  } catch (err) {
+    throw formatAdminFirestoreError(err, session, `changing shop owner for "${cleanTenantId}"`);
+  }
+
+  // 4. Post-reassignment live verification read-back
+  const [verifiedTenantSnap, verifiedNewOwnerSnap] = await Promise.all([
+    getDoc(doc(db, 'tenants', cleanTenantId)),
+    getDoc(doc(db, 'users', cleanNewOwnerUid)),
+  ]);
+
+  const vTenant = verifiedTenantSnap.exists()
+    ? (verifiedTenantSnap.data() as Record<string, unknown>)
+    : null;
+  const vNewOwner = verifiedNewOwnerSnap.exists()
+    ? (verifiedNewOwnerSnap.data() as Record<string, unknown>)
+    : null;
+
+  const tenantOwnerMatches =
+    vTenant?.ownerId === cleanNewOwnerUid &&
+    String(vTenant?.ownerEmail || '').toLowerCase() === txResult.newOwnerEmail;
+  const userProfileMatches =
+    vNewOwner?.tenantId === cleanTenantId &&
+    Array.isArray(vNewOwner?.authorizedTenantIds) &&
+    (vNewOwner.authorizedTenantIds as unknown[]).includes(cleanTenantId) &&
+    (vNewOwner?.role === 'shop_owner' || vNewOwner?.role === 'super_admin');
+
+  const verified = Boolean(tenantOwnerMatches && userProfileMatches);
+  const verificationSummary = verified
+    ? `Verified: ${txResult.newOwnerEmail} (UID: ${cleanNewOwnerUid}) now owns "${txResult.tenantName}" (${cleanTenantId}) with full Shop Owner permissions.`
+    : 'Reassignment saved, but live verification read-back could not confirm every field. Please refresh and inspect the shop row.';
+
+  return {
+    ...txResult,
+    verified,
+    verificationSummary,
+  };
 }
 
 

@@ -26,8 +26,18 @@ import {
   listCustomerOrders,
   listPublicProductsForShop,
   listPublicShops,
-  placeCustomerOrder,
+  placeMultiShopCustomerOrders,
 } from '../lib/firestoreService';
+import {
+  addProductToCartState,
+  clearMultiShopCart,
+  groupCartByShop,
+  isProductOrderable,
+  loadMultiShopCart,
+  saveMultiShopCart,
+  updateCartItemQtyState,
+  type MultiShopCartItem,
+} from '../lib/cartStorage';
 import {
   compressImageToDataUrl,
   formatDateTime,
@@ -41,7 +51,6 @@ import {
   type AppointmentQueueItem,
   type CustomerOrder,
   type LabOrder,
-  type LineItem,
   type PatientRecord,
   type PrescriptionRecord,
   type PublicProduct,
@@ -75,9 +84,9 @@ export const CustomerPortalView: React.FC<CustomerPortalViewProps> = ({ onBackTo
   const [search, setSearch] = useState('');
   const [categoryFilter, setCategoryFilter] = useState<string>('All products');
 
-  // Cart & Checkout
-  const [cart, setCart] = useState<Array<{ product: PublicProduct; qty: number }>>([]);
-  const [checkoutOpen, setCheckoutOpen] = useState(false);
+  // Shared persistent multi-shop Cart & Checkout (carries items seamlessly from Public Landing Website!)
+  const [cart, setCart] = useState<MultiShopCartItem[]>(() => loadMultiShopCart());
+  const [checkoutOpen, setCheckoutOpen] = useState(() => loadMultiShopCart().length > 0);
   const [customerName, setCustomerName] = useState(profile?.displayName || firebaseUser?.displayName || '');
   const [customerPhone, setCustomerPhone] = useState(profile?.phone || '');
   const [fulfilmentType, setFulfilmentType] = useState<'collection' | 'delivery'>('collection');
@@ -87,6 +96,10 @@ export const CustomerPortalView: React.FC<CustomerPortalViewProps> = ({ onBackTo
   const [orderNotes, setOrderNotes] = useState('');
   const [placing, setPlacing] = useState(false);
   const [feedback, setFeedback] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
+
+  useEffect(() => {
+    saveMultiShopCart(cart);
+  }, [cart]);
 
   const loadMarketplace = useCallback(async () => {
     setLoading(true);
@@ -236,30 +249,31 @@ export const CustomerPortalView: React.FC<CustomerPortalViewProps> = ({ onBackTo
     URL.revokeObjectURL(url);
   };
 
-  const cartShopId = cart.length > 0 ? cart[0].product.tenantId : null;
-  const cartRequiresRx = cart.some((c) => c.product.requiresPrescription);
-  const cartTotal = cart.reduce((a, c) => a + c.product.sellingPrice * c.qty, 0);
-  const cartCurrency = cart[0]?.product.currency || 'TZS';
+  const cartGroups = useMemo(() => groupCartByShop(cart), [cart]);
+  const cartRequiresRx = cart.some((c) => c.requiresPrescription);
+  const cartTotal = cart.reduce((a, c) => a + c.unitPrice * c.qty, 0);
+  const cartItemCount = cart.reduce((a, c) => a + c.qty, 0);
+  const cartCurrency = cart[0]?.currency || 'TZS';
 
   const handleAddToCart = (prod: PublicProduct) => {
-    if (!prod.isAvailable) return;
-    if (cartShopId && cartShopId !== prod.tenantId) {
-      setFeedback({
-        type: 'err',
-        text: 'Your cart currently has items from another pharmacy. Checkout or clear your cart before ordering from a different pharmacy.',
-      });
+    const res = addProductToCartState(cart, prod, 1);
+    if (res.error) {
+      setFeedback({ type: 'err', text: res.error });
       return;
     }
-    setCart((prev) => {
-      const existing = prev.find((i) => i.product.productId === prod.productId);
-      if (existing) {
-        return prev.map((i) =>
-          i.product.productId === prod.productId ? { ...i, qty: i.qty + 1 } : i
-        );
-      }
-      return [...prev, { product: prod, qty: 1 }];
+    setCart(res.items);
+    setFeedback({
+      type: 'ok',
+      text: `Added "${prod.name}" (${prod.tenantName}) to your shopping cart.`,
     });
-    setFeedback(null);
+  };
+
+  const handleUpdateCartQty = (tenantId: string, productId: string, nextQty: number) => {
+    const res = updateCartItemQtyState(cart, tenantId, productId, nextQty);
+    if (res.error) {
+      setFeedback({ type: 'err', text: res.error });
+    }
+    setCart(res.items);
   };
 
   const handlePrescriptionUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -275,9 +289,7 @@ export const CustomerPortalView: React.FC<CustomerPortalViewProps> = ({ onBackTo
 
   const handlePlaceOrder = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!cartShopId || cart.length === 0) return;
-    const targetShop = shops.find((s) => s.id === cartShopId);
-    if (!targetShop) return;
+    if (cart.length === 0) return;
     if (cartRequiresRx && !prescriptionUrl) {
       setFeedback({
         type: 'err',
@@ -288,37 +300,32 @@ export const CustomerPortalView: React.FC<CustomerPortalViewProps> = ({ onBackTo
     setPlacing(true);
     setFeedback(null);
     try {
-      const items: LineItem[] = cart.map((c) => ({
-        productId: c.product.productId,
-        sku: c.product.sku,
-        name: c.product.name,
-        qty: c.qty,
-        unitPrice: c.product.sellingPrice,
-        costPrice: 0,
-        total: c.product.sellingPrice * c.qty,
-        requiresPrescription: c.product.requiresPrescription,
-      }));
-      await placeCustomerOrder({
-        tenant: targetShop,
+      const confirmations = await placeMultiShopCustomerOrders({
+        items: cart,
         customerName: customerName.trim() || 'Customer',
         customerPhone: customerPhone.trim(),
         deliveryAddress: fulfilmentType === 'delivery' ? deliveryAddress.trim() : 'Store Collection',
         fulfilmentType,
-        items,
-        requiresPrescription: cartRequiresRx,
         prescriptionUrl,
         prescriptionNotes: prescriptionNotes.trim(),
         notes: orderNotes.trim(),
       });
+      clearMultiShopCart();
       setCart([]);
       setPrescriptionUrl('');
       setPrescriptionNotes('');
       setOrderNotes('');
       setCheckoutOpen(false);
       setViewTab('my_orders');
+      const summaryText = confirmations
+        .map((c) => `${c.tenantName} (${c.orderNumber})`)
+        .join(', ');
       setFeedback({
         type: 'ok',
-        text: `Order submitted to ${targetShop.name}! You can track its approval and receipt under My Orders.`,
+        text:
+          confirmations.length > 1
+            ? `${confirmations.length} separate shop orders submitted: ${summaryText}. Track each order status under My Orders.`
+            : `Order submitted to ${summaryText}! You can track its approval and receipt under My Orders.`,
       });
       await loadMarketplace();
     } catch (err) {
@@ -329,7 +336,7 @@ export const CustomerPortalView: React.FC<CustomerPortalViewProps> = ({ onBackTo
   };
 
   const availableNowCount = useMemo(
-    () => allPublicProducts.filter((p) => p.isAvailable).length,
+    () => allPublicProducts.filter((p) => isProductOrderable(p)).length,
     [allPublicProducts]
   );
 
@@ -446,7 +453,8 @@ export const CustomerPortalView: React.FC<CustomerPortalViewProps> = ({ onBackTo
           className="inline-flex items-center gap-2 px-4 py-2 text-xs font-semibold text-white bg-[#132B67] hover:bg-[#0F2557] rounded-xl shadow-sm"
         >
           <ShoppingCart className="w-4 h-4" />
-          Cart ({cart.reduce((a, c) => a + c.qty, 0)}) · {formatMoney(cartTotal, cartCurrency)}
+          Cart ({cartItemCount})
+          {cartGroups.length > 1 ? ` · ${cartGroups.length} Shops` : ''} · {formatMoney(cartTotal, cartCurrency)}
         </button>
       </div>
 
@@ -682,21 +690,19 @@ export const CustomerPortalView: React.FC<CustomerPortalViewProps> = ({ onBackTo
                           <span className="text-sm font-extrabold font-mono-num text-[#0F2557] dark:text-white">
                             {formatMoney(p.sellingPrice, p.currency)}
                           </span>
-                          <span
-                            className={`text-[11px] font-semibold ${
-                              p.isAvailable ? 'text-emerald-700 dark:text-emerald-400' : 'text-rose-600'
-                            }`}
-                          >
-                            {p.isAvailable ? 'Available' : 'Out of stock'}
-                          </span>
+                          {isProductOrderable(p) && (
+                            <span className="text-[11px] font-semibold text-emerald-700 dark:text-emerald-400">
+                              Available
+                            </span>
+                          )}
                         </div>
                         <button
                           type="button"
-                          disabled={!p.isAvailable}
+                          disabled={!isProductOrderable(p)}
                           onClick={() => handleAddToCart(p)}
-                          className="w-full py-2 text-xs font-semibold text-white bg-[#132B67] hover:bg-[#0F2557] disabled:opacity-40 rounded-xl"
+                          className="w-full py-2 text-xs font-semibold text-white bg-[#132B67] hover:bg-[#0F2557] disabled:bg-slate-200 dark:disabled:bg-slate-800 disabled:text-slate-500 disabled:cursor-not-allowed rounded-xl transition-colors"
                         >
-                          {p.isAvailable ? 'Add to Order' : 'Unavailable'}
+                          {isProductOrderable(p) ? 'Add to Cart' : 'Currently Unavailable'}
                         </button>
                       </div>
                     </div>
@@ -1076,37 +1082,77 @@ export const CustomerPortalView: React.FC<CustomerPortalViewProps> = ({ onBackTo
             </div>
 
             {cart.length === 0 ? (
-              <div className="p-8 text-center text-sm text-slate-500">Your cart is empty.</div>
+              <div className="p-8 text-center text-sm text-slate-500">Your shopping cart is empty.</div>
             ) : (
               <form onSubmit={handlePlaceOrder} className="p-5 space-y-4">
-                <div className="divide-y divide-slate-100 dark:divide-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl">
-                  {cart.map((c) => (
-                    <div key={c.product.productId} className="px-3.5 py-2.5 flex items-center justify-between gap-2 text-xs">
-                      <div className="min-w-0">
-                        <div className="font-semibold text-slate-900 dark:text-white truncate">{c.product.name}</div>
-                        <div className="text-slate-500">
-                          {c.qty} × {formatMoney(c.product.sellingPrice, c.product.currency)}
-                        </div>
-                      </div>
-                      <div className="flex items-center gap-2 shrink-0">
-                        <span className="font-mono-num font-bold">
-                          {formatMoney(c.product.sellingPrice * c.qty, c.product.currency)}
+                {cartGroups.length > 1 && (
+                  <div className="rounded-xl bg-sky-50 dark:bg-sky-950/40 border border-sky-200 dark:border-sky-800 px-3.5 py-2.5 text-xs text-sky-900 dark:text-sky-200">
+                    Your cart includes items from <strong>{cartGroups.length} participating shops</strong>. When you submit, the system automatically creates a separate order for each shop so every shop owner manages their own items independently.
+                  </div>
+                )}
+
+                <div className="space-y-3">
+                  {cartGroups.map((group) => (
+                    <div
+                      key={group.tenantId}
+                      className="border border-slate-200 dark:border-slate-700 rounded-xl overflow-hidden"
+                    >
+                      <div className="px-3.5 py-2 bg-slate-50 dark:bg-slate-800/70 border-b border-slate-200 dark:border-slate-700 flex items-center justify-between text-xs">
+                        <span className="font-bold text-[#132B67] dark:text-sky-300 flex items-center gap-1.5">
+                          <Store className="w-3.5 h-3.5" />
+                          {group.tenantName}
                         </span>
-                        <button
-                          type="button"
-                          onClick={() =>
-                            setCart((prev) => prev.filter((x) => x.product.productId !== c.product.productId))
-                          }
-                          className="text-rose-500 hover:text-rose-700"
-                        >
-                          <Trash2 className="w-3.5 h-3.5" />
-                        </button>
+                        <span className="font-mono-num font-semibold text-slate-700 dark:text-slate-200">
+                          {formatMoney(group.subtotal, group.currency)}
+                        </span>
+                      </div>
+                      <div className="divide-y divide-slate-100 dark:divide-slate-800">
+                        {group.items.map((item) => (
+                          <div key={`${item.tenantId}_${item.productId}`} className="px-3.5 py-2.5 flex items-center justify-between gap-2 text-xs">
+                            <div className="min-w-0 flex-1">
+                              <div className="font-semibold text-slate-900 dark:text-white truncate">{item.name}</div>
+                              <div className="text-[11px] text-slate-500">
+                                {formatMoney(item.unitPrice, item.currency)} / {item.unit}
+                              </div>
+                            </div>
+                            <div className="flex items-center gap-1.5 shrink-0">
+                              <button
+                                type="button"
+                                onClick={() => handleUpdateCartQty(item.tenantId, item.productId, item.qty - 1)}
+                                className="w-6 h-6 rounded border border-slate-200 dark:border-slate-700 font-bold text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800"
+                              >
+                                -
+                              </button>
+                              <span className="w-7 text-center font-mono-num font-bold">{item.qty}</span>
+                              <button
+                                type="button"
+                                onClick={() => handleUpdateCartQty(item.tenantId, item.productId, item.qty + 1)}
+                                className="w-6 h-6 rounded border border-slate-200 dark:border-slate-700 font-bold text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800"
+                              >
+                                +
+                              </button>
+                              <span className="font-mono-num font-bold ml-1.5 min-w-[72px] text-right">
+                                {formatMoney(item.unitPrice * item.qty, item.currency)}
+                              </span>
+                              <button
+                                type="button"
+                                onClick={() => handleUpdateCartQty(item.tenantId, item.productId, 0)}
+                                className="text-rose-500 hover:text-rose-700 ml-1"
+                                title="Remove item"
+                              >
+                                <Trash2 className="w-3.5 h-3.5" />
+                              </button>
+                            </div>
+                          </div>
+                        ))}
                       </div>
                     </div>
                   ))}
-                  <div className="px-3.5 py-2.5 bg-slate-50 dark:bg-slate-800/50 flex justify-between text-xs font-bold">
-                    <span>Order Total</span>
-                    <span className="font-mono-num">{formatMoney(cartTotal, cartCurrency)}</span>
+                  <div className="px-4 py-3 bg-[#EEF2FB] dark:bg-slate-800/70 rounded-xl flex justify-between items-center text-xs font-bold">
+                    <span>Grand Total ({cartItemCount} items · {cartGroups.length} {cartGroups.length === 1 ? 'shop' : 'shops'})</span>
+                    <span className="font-mono-num text-sm text-[#132B67] dark:text-sky-300">
+                      {formatMoney(cartTotal, cartCurrency)}
+                    </span>
                   </div>
                 </div>
 
