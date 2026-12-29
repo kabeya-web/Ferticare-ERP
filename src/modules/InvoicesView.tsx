@@ -27,6 +27,7 @@ import {
 } from '../lib/firestoreService';
 import { formatDate, formatMoney, todayIsoDate } from '../lib/format';
 import { downloadBillingDocumentPdf } from '../lib/pdfReceipt';
+import { ThermalReceipt, printThermalReceiptElement } from '../components/ThermalReceipt';
 import {
   calculateVat,
   NON_TRA_RECEIPT_DISCLAIMER_EN,
@@ -1129,7 +1130,18 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({
                 </button>
                 <button
                   type="button"
-                  onClick={() => window.print()}
+                  onClick={() => {
+                    if (previewDoc.docType === 'receipt') {
+                      const el = document.getElementById('invoices-view-thermal-receipt-body');
+                      printThermalReceiptElement(
+                        el,
+                        printFormat === 'thermal58' ? '58mm' : '80mm',
+                        `Receipt ${previewDoc.docNumber}`
+                      );
+                    } else {
+                      window.print();
+                    }
+                  }}
                   className="inline-flex items-center gap-1 px-3 py-1.5 text-xs font-bold bg-[#132B67] text-white rounded-lg"
                 >
                   <Printer className="w-3.5 h-3.5" />
@@ -1146,6 +1158,47 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({
             </div>
 
             <div className="p-6 max-h-[78vh] overflow-y-auto flex justify-center bg-slate-100/70 dark:bg-slate-950/60">
+              {previewDoc.docType === 'receipt' ? (
+                <div id="invoices-view-thermal-receipt-body">
+                  <ThermalReceipt
+                    paperWidth={printFormat === 'thermal58' ? '58mm' : '80mm'}
+                    data={{
+                      receiptNumber: previewDoc.docNumber,
+                      documentTitle: 'FINAL PAYMENT RECEIPT',
+                      dateTime: previewDoc.issueDate,
+                      businessName: tenant.name,
+                      businessTagline: tenant.tagline,
+                      businessPhone: tenant.phone,
+                      businessAddress: tenant.address,
+                      businessEmail: tenant.email,
+                      businessLogoUrl: tenant.logoUrl,
+                      currency: tenant.currency || 'TZS',
+                      customerName: previewDoc.customerName,
+                      customerPhone: previewDoc.customerPhone,
+                      customerAddress: previewDoc.customerAddress,
+                      cashierName: previewDoc.createdByName,
+                      paymentMethod: previewDoc.payments?.[0]?.method || 'cash',
+                      items: previewDoc.items.map((item) => ({
+                        name: item.name,
+                        qty: item.qty,
+                        unitPrice: item.unitPrice,
+                        total: item.total,
+                      })),
+                      subtotal: previewDoc.subtotal,
+                      discount: previewDoc.discount,
+                      vatEnabled: previewDoc.vatEnabled,
+                      vatMode: previewDoc.vatMode,
+                      vatRate: previewDoc.vatRate,
+                      vatAmount: previewDoc.vatAmount,
+                      totalAmount: previewDoc.totalAmount,
+                      amountPaid: previewDoc.amountPaid,
+                      balanceDue: previewDoc.balanceDue,
+                      notes: previewDoc.notes,
+                      footerMessage: settings?.receiptFooter,
+                    }}
+                  />
+                </div>
+              ) : (
               <div
                 className={`print-document bg-white text-slate-900 border border-slate-200 shadow-sm p-6 space-y-4 ${
                   printFormat === 'thermal58'
@@ -1261,6 +1314,7 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({
                   <div className="font-semibold text-slate-700">{disclaimerText}</div>
                 </div>
               </div>
+              )}
             </div>
           </div>
         </div>

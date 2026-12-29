@@ -36,6 +36,7 @@ import {
 import { formatMoney, todayIsoDate } from '../lib/format';
 import { REVIEW_FLAG_LABELS, type HistoricalReviewFlag } from '../lib/historicalSalesImporter';
 import { downloadSaleReceiptPdf } from '../lib/pdfReceipt';
+import { ThermalReceipt, printThermalReceiptElement } from '../components/ThermalReceipt';
 import { OFFICIAL_2026_REFERENCE } from '../lib/reconciliationEngine';
 import { calculateVat, NON_TRA_RECEIPT_DISCLAIMER_EN } from '../lib/vatEngine';
 import { ErpEmptyState, ErpPageHero, ErpStatCard, ErpTablePagination } from '../components/ErpUi';
@@ -1224,12 +1225,11 @@ export const SalesView: React.FC<SalesViewProps> = ({
               </div>
               <div className="flex flex-wrap items-center gap-2">
                 <select
-                  value={printLayout}
+                  value={printLayout === 'thermal58' ? 'thermal58' : 'thermal80'}
                   onChange={(e) => setPrintLayout(e.target.value as 'a4' | 'thermal80' | 'thermal58')}
-                  aria-label="Print layout"
+                  aria-label="Thermal paper width"
                   className="px-2.5 py-1.5 text-xs font-semibold bg-slate-100 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-lg"
                 >
-                  <option value="a4">A4 Standard</option>
                   <option value="thermal80">Thermal 80mm</option>
                   <option value="thermal58">Thermal 58mm</option>
                 </select>
@@ -1246,18 +1246,22 @@ export const SalesView: React.FC<SalesViewProps> = ({
                   className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-[#132B67] dark:text-sky-300 bg-sky-50 dark:bg-sky-950/40 border border-sky-200 dark:border-sky-800 hover:bg-sky-100 rounded-lg"
                 >
                   <FileDown className="w-3.5 h-3.5" />
-                  PDF
+                  Thermal PDF
                 </button>
                 <button
                   type="button"
                   onClick={() => {
-                    setPrintMode(true);
-                    setTimeout(() => window.print(), 100);
+                    const el = document.getElementById('sales-view-thermal-receipt-body');
+                    printThermalReceiptElement(
+                      el,
+                      printLayout === 'thermal58' ? '58mm' : '80mm',
+                      `Receipt ${selectedSale.receiptNumber}`
+                    );
                   }}
                   className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-white bg-[#132B67] hover:bg-[#0F2557] rounded-lg"
                 >
                   <Printer className="w-3.5 h-3.5" />
-                  Print
+                  Print Thermal
                 </button>
                 <button type="button" onClick={() => setSelectedSale(null)} className="text-slate-400 hover:text-slate-700">
                   <X className="w-5 h-5" />
@@ -1266,143 +1270,48 @@ export const SalesView: React.FC<SalesViewProps> = ({
             </div>
 
             <div className="p-5 space-y-5">
-              {/* Printable Customer Receipt (STRICTLY CUSTOMER-SAFE: NEVER shows buying prices, total cost, or profit!) */}
-              <div
-                className={`print-document mx-auto rounded-xl border border-slate-200 dark:border-slate-700 p-5 bg-white text-slate-900 ${
-                  printLayout === 'thermal58'
-                    ? 'print-thermal-58 max-w-[240px] text-[11px]'
-                    : printLayout === 'thermal80'
-                      ? 'print-thermal-80 max-w-[320px] text-xs'
-                      : 'print-a4 w-full'
-                } ${printMode ? 'shadow-none' : ''}`}
-              >
-                <div className="text-center border-b border-slate-200 pb-3">
-                  <div className="text-base font-extrabold text-[#0F2557]">{tenant.name}</div>
-                  {tenant.tagline && <div className="text-[11px] text-slate-500">{tenant.tagline}</div>}
-                  <div className="text-[11px] text-slate-600 mt-1">
-                    {tenant.phone} {tenant.address ? `· ${tenant.address}` : ''}
-                  </div>
-                </div>
-                <div className="flex flex-wrap justify-between gap-2 text-xs py-3 border-b border-slate-100">
-                  <div className="space-y-0.5">
-                    <div>
-                      <strong>Receipt:</strong> <span className="font-mono-num">{selectedSale.receiptNumber}</span>
-                    </div>
-                    <div>
-                      <strong>Customer:</strong> {selectedSale.customerName}
-                    </div>
-                    {(selectedSale.customerPhone || selectedCustomer?.phone) && (
-                      <div className="text-slate-600">
-                        <strong>Phone:</strong> {selectedSale.customerPhone || selectedCustomer?.phone}
-                      </div>
-                    )}
-                    {(selectedSale.customerLocation || selectedCustomer?.address) && (
-                      <div className="text-slate-600">
-                        <strong>Location:</strong> {selectedSale.customerLocation || selectedCustomer?.address}
-                      </div>
-                    )}
-                  </div>
-                  <div className="text-right space-y-0.5">
-                    <div>
-                      <strong>Date:</strong> <span className="font-mono-num">{selectedSale.saleDate}</span>
-                    </div>
-                    <div>
-                      <strong>Status:</strong> {SALE_STATUS_LABELS[selectedSale.status] || selectedSale.status}
-                    </div>
-                    {(selectedSale.fulfilmentType || selectedSale.deliveryInfo) && (
-                      <div className="text-slate-600">
-                        <strong>Fulfilment:</strong>{' '}
-                        {selectedSale.fulfilmentType === 'delivery' ? 'Delivery' : 'Office Pickup'}
-                      </div>
-                    )}
-                  </div>
-                </div>
-
-                {selectedSale.deliveryInfo && (
-                  <div className="text-[11px] text-slate-600 bg-slate-50 rounded-lg px-3 py-2 mt-2.5 flex items-center gap-1.5">
-                    <Truck className="w-3.5 h-3.5 text-slate-500 shrink-0" />
-                    <span>{selectedSale.deliveryInfo}</span>
-                  </div>
-                )}
-
-                {isHistoricalAggregateSale ? (
-                  <div className="my-3 rounded-lg bg-slate-50 border border-slate-200 p-3 space-y-1 text-xs">
-                    <div className="text-[11px] font-bold uppercase text-slate-500">Items Purchased</div>
-                    <div className="font-medium text-slate-900">{selectedSale.itemsDescription}</div>
-                    <div className="text-[11px] text-slate-500">
-                      Preserved from historical transaction record (aggregate item list).
-                    </div>
-                  </div>
-                ) : (
-                  <table className="w-full text-xs my-3">
-                    <thead>
-                      <tr className="border-b border-slate-200 text-slate-500">
-                        <th className="py-1.5 text-left">Item</th>
-                        <th className="py-1.5 text-right">Qty</th>
-                        <th className="py-1.5 text-right">Price</th>
-                        <th className="py-1.5 text-right">Amount</th>
-                      </tr>
-                    </thead>
-                    <tbody className="divide-y divide-slate-100">
-                      {selectedSale.items.map((item, idx) => (
-                        <tr key={`${item.productId}-${idx}`}>
-                          <td className="py-1.5 font-medium">{item.name}</td>
-                          <td className="py-1.5 text-right font-mono-num">{item.qty}</td>
-                          <td className="py-1.5 text-right font-mono-num">{formatMoney(item.unitPrice, cur)}</td>
-                          <td className="py-1.5 text-right font-mono-num font-semibold">{formatMoney(item.total, cur)}</td>
-                        </tr>
-                      ))}
-                    </tbody>
-                  </table>
-                )}
-
-                <div className="border-t border-slate-200 pt-2.5 space-y-1 text-xs">
-                  <div className="flex justify-between">
-                    <span className="text-slate-600">Subtotal</span>
-                    <span className="font-mono-num">{formatMoney(selectedSale.subtotal, cur)}</span>
-                  </div>
-                  {selectedSale.discount > 0 && (
-                    <div className="flex justify-between">
-                      <span className="text-slate-600">Discount</span>
-                      <span className="font-mono-num">-{formatMoney(selectedSale.discount, cur)}</span>
-                    </div>
-                  )}
-                  {selectedSale.vatEnabled && (selectedSale.vatAmount || 0) > 0 && (
-                    <div className="flex justify-between">
-                      <span className="text-slate-600">
-                        VAT ({selectedSale.vatRate || 18}% {selectedSale.vatMode === 'inclusive' ? 'incl.' : 'excl.'})
-                      </span>
-                      <span className="font-mono-num">{formatMoney(selectedSale.vatAmount || 0, cur)}</span>
-                    </div>
-                  )}
-                  <div className="flex justify-between text-sm font-bold text-[#0F2557] pt-1">
-                    <span>Total</span>
-                    <span className="font-mono-num">{formatMoney(selectedSale.totalAmount, cur)}</span>
-                  </div>
-                  <div className="flex justify-between text-emerald-700">
-                    <span>Amount Paid</span>
-                    <span className="font-mono-num font-semibold">{formatMoney(selectedSale.amountPaid, cur)}</span>
-                  </div>
-                  <div className="flex justify-between font-semibold">
-                    <span className={selectedSale.balanceDue > 0 ? 'text-amber-700' : 'text-emerald-700'}>
-                      Outstanding Balance
-                    </span>
-                    <span className={`font-mono-num ${selectedSale.balanceDue > 0 ? 'text-amber-700' : 'text-emerald-700'}`}>
-                      {selectedSale.balanceDue > 0 ? formatMoney(selectedSale.balanceDue, cur) : 'PAID IN FULL'}
-                    </span>
-                  </div>
-                </div>
-
-                {selectedSale.notes && (
-                  <div className="mt-3 pt-2 border-t border-slate-100 text-[11px] text-slate-600">
-                    <strong>Notes:</strong> {selectedSale.notes}
-                  </div>
-                )}
-
-                <div className="text-center text-[11px] text-slate-500 mt-4 pt-2 border-t border-dashed border-slate-200 space-y-1">
-                  <div>{settings?.receiptFooter || 'Thank you for choosing us.'}</div>
-                  <div className="text-[10px] text-slate-400">{NON_TRA_RECEIPT_DISCLAIMER_EN}</div>
-                </div>
+              {/* Standardized EFD-Style Thermal Receipt (STRICTLY CUSTOMER-SAFE: NEVER shows buying prices, cost, or profit) */}
+              <div id="sales-view-thermal-receipt-body" className="flex justify-center py-2 bg-slate-50 dark:bg-slate-950/60 rounded-xl border border-slate-200 dark:border-slate-800">
+                <ThermalReceipt
+                  paperWidth={printLayout === 'thermal58' ? '58mm' : '80mm'}
+                  data={{
+                    receiptNumber: selectedSale.receiptNumber,
+                    documentTitle: 'SALES RECEIPT',
+                    dateTime: selectedSale.saleDate,
+                    businessName: tenant.name,
+                    businessTagline: tenant.tagline,
+                    businessPhone: tenant.phone,
+                    businessAddress: tenant.address,
+                    businessEmail: tenant.email,
+                    businessLogoUrl: tenant.logoUrl,
+                    currency: cur,
+                    customerName: selectedSale.customerName,
+                    customerPhone: selectedSale.customerPhone || selectedCustomer?.phone,
+                    customerAddress: selectedSale.customerLocation || selectedCustomer?.address,
+                    cashierName: selectedSale.soldByName,
+                    paymentMethod: selectedSale.paymentMethod,
+                    items: isHistoricalAggregateSale
+                      ? []
+                      : selectedSale.items.map((item) => ({
+                          name: item.name,
+                          qty: item.qty,
+                          unitPrice: item.unitPrice,
+                          total: item.total,
+                        })),
+                    itemsDescription: isHistoricalAggregateSale ? selectedSale.itemsDescription : undefined,
+                    subtotal: selectedSale.subtotal,
+                    discount: selectedSale.discount,
+                    vatEnabled: selectedSale.vatEnabled,
+                    vatMode: selectedSale.vatMode,
+                    vatRate: selectedSale.vatRate,
+                    vatAmount: selectedSale.vatAmount,
+                    totalAmount: selectedSale.totalAmount,
+                    amountPaid: selectedSale.amountPaid,
+                    balanceDue: selectedSale.balanceDue,
+                    notes: selectedSale.notes,
+                    footerMessage: settings?.receiptFooter,
+                  }}
+                />
               </div>
 
               {/* OWNER-ONLY INTERNAL FINANCIAL BREAKDOWN (NEVER printed, NEVER shown to non-owners) */}

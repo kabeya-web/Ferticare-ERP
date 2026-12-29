@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowLeft,
   BadgeCheck,
@@ -23,6 +23,7 @@ import {
 } from 'lucide-react';
 import { BankStylePatientCard, PatientCardModal } from '../components/BankStylePatientCard';
 import { ErpEmptyState } from '../components/ErpUi';
+import { ThermalReceipt, printThermalReceiptElement } from '../components/ThermalReceipt';
 import { useAuth } from '../contexts/AuthContext';
 import {
   listCustomerOrders,
@@ -76,6 +77,8 @@ export const CustomerPortalView: React.FC<CustomerPortalViewProps> = ({ onBackTo
   const [viewTab, setViewTab] = useState<'marketplace' | 'my_orders' | 'payment_history' | 'medical_records'>('marketplace');
   const [selectedShop, setSelectedShop] = useState<Tenant | null>(null);
   const [receiptOrder, setReceiptOrder] = useState<CustomerOrder | null>(null);
+  const [receiptPaperWidth, setReceiptPaperWidth] = useState<'80mm' | '58mm'>('80mm');
+  const customerReceiptRef = useRef<HTMLDivElement | null>(null);
   const [portalCardTarget, setPortalCardTarget] = useState<{
     patient: PatientRecord;
     tenant: Pick<Tenant, 'id' | 'name' | 'logoUrl' | 'phone' | 'address' | 'businessType'>;
@@ -1019,106 +1022,96 @@ export const CustomerPortalView: React.FC<CustomerPortalViewProps> = ({ onBackTo
         />
       )}
 
-      {/* CUSTOMER RECEIPT PREVIEW / PRINT / DOWNLOAD MODAL (Customer-safe: ZERO buying prices/profit) */}
+      {/* CUSTOMER RECEIPT PREVIEW / PRINT / DOWNLOAD MODAL (Standardized EFD-Style Thermal Receipt) */}
       {receiptOrder && (
         <div className="fixed inset-0 z-50 bg-slate-900/60 flex items-center justify-center p-4 overflow-y-auto">
           <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-2xl max-w-md w-full shadow-xl animate-modal-in overflow-hidden">
-            <div className="px-5 py-4 bg-gradient-to-r from-[#0C214E] to-[#1A4B8C] text-white flex items-center justify-between no-print">
+            <div className="px-5 py-3.5 bg-gradient-to-r from-[#0C214E] to-[#1A4B8C] text-white flex items-center justify-between no-print">
               <div className="flex items-center gap-2">
                 <Receipt className="w-4 h-4" />
-                <span className="text-sm font-bold">Customer Receipt</span>
+                <span className="text-sm font-bold">Thermal Receipt</span>
               </div>
               <button type="button" onClick={() => setReceiptOrder(null)} className="text-sky-100 hover:text-white">
                 <X className="w-5 h-5" />
               </button>
             </div>
-            <div className="p-5 space-y-4 text-xs">
-              <div className="text-center border-b border-dashed border-slate-200 dark:border-slate-700 pb-3">
-                <div className="text-base font-extrabold text-slate-900 dark:text-white">
-                  {receiptOrder.tenantName}
-                </div>
-                <div className="font-mono-num text-[11px] text-slate-500 mt-0.5">
-                  Receipt: {receiptOrder.completedReceiptNumber || receiptOrder.orderNumber}
-                </div>
-                <div className="text-[11px] text-slate-500">{formatDateTime(receiptOrder.createdAt)}</div>
+            <div className="px-5 py-2.5 bg-slate-50 dark:bg-slate-950/60 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between gap-2 no-print">
+              <div className="inline-flex rounded-lg border border-slate-200 dark:border-slate-700 overflow-hidden text-[11px] font-bold">
+                <button
+                  type="button"
+                  onClick={() => setReceiptPaperWidth('80mm')}
+                  className={`px-2.5 py-1 ${
+                    receiptPaperWidth === '80mm'
+                      ? 'bg-[#132B67] text-white'
+                      : 'bg-white dark:bg-slate-900 text-slate-600 dark:text-slate-300'
+                  }`}
+                >
+                  80mm
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setReceiptPaperWidth('58mm')}
+                  className={`px-2.5 py-1 ${
+                    receiptPaperWidth === '58mm'
+                      ? 'bg-[#132B67] text-white'
+                      : 'bg-white dark:bg-slate-900 text-slate-600 dark:text-slate-300'
+                  }`}
+                >
+                  58mm
+                </button>
               </div>
-
-              <div className="grid grid-cols-2 gap-2 text-[11px]">
-                <div>
-                  <span className="text-slate-500 block">Customer</span>
-                  <span className="font-semibold text-slate-900 dark:text-white">{receiptOrder.customerName}</span>
-                </div>
-                <div>
-                  <span className="text-slate-500 block">Status</span>
-                  <span className="font-semibold text-emerald-700 dark:text-emerald-400">
-                    {ORDER_STATUS_LABELS[receiptOrder.status] || receiptOrder.status}
-                  </span>
-                </div>
-                <div>
-                  <span className="text-slate-500 block">Phone</span>
-                  <span className="font-mono-num">{receiptOrder.customerPhone}</span>
-                </div>
-                <div>
-                  <span className="text-slate-500 block">Fulfilment</span>
-                  <span className="capitalize">{receiptOrder.fulfilmentType || 'collection'}</span>
-                </div>
-              </div>
-
-              <div className="border-t border-b border-slate-200 dark:border-slate-800 py-2.5 space-y-2">
-                {receiptOrder.items.map((item, idx) => (
-                  <div key={`${item.productId}_${idx}`} className="flex items-center justify-between gap-2">
-                    <div>
-                      <div className="font-semibold text-slate-900 dark:text-white">{item.name}</div>
-                      <div className="text-[11px] text-slate-500">
-                        {item.qty} × {formatMoney(item.unitPrice, 'TZS')}
-                      </div>
-                    </div>
-                    <div className="font-mono-num font-bold text-slate-900 dark:text-white">
-                      {formatMoney(item.total, 'TZS')}
-                    </div>
-                  </div>
-                ))}
-              </div>
-
-              <div className="space-y-1.5">
-                <div className="flex justify-between">
-                  <span className="text-slate-500">Order Total</span>
-                  <span className="font-mono-num font-bold text-slate-900 dark:text-white">
-                    {formatMoney(receiptOrder.totalAmount, 'TZS')}
-                  </span>
-                </div>
-                <div className="flex justify-between">
-                  <span className="text-slate-500">Amount Paid</span>
-                  <span className="font-mono-num font-bold text-emerald-700 dark:text-emerald-400">
-                    {formatMoney(receiptOrder.amountPaid, 'TZS')}
-                  </span>
-                </div>
-                <div className="flex justify-between pt-1.5 border-t border-slate-100 dark:border-slate-800">
-                  <span className="font-semibold text-slate-700 dark:text-slate-300">Balance Due</span>
-                  <span className="font-mono-num font-extrabold text-slate-900 dark:text-white">
-                    {formatMoney(Math.max(0, receiptOrder.totalAmount - receiptOrder.amountPaid), 'TZS')}
-                  </span>
-                </div>
-              </div>
-
-              <div className="flex justify-end gap-2 pt-2 no-print">
+              <div className="flex items-center gap-2">
                 <button
                   type="button"
                   onClick={() => handleDownloadReceiptText(receiptOrder)}
-                  className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 rounded-xl"
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 hover:bg-slate-100 rounded-lg"
                 >
                   <Download className="w-3.5 h-3.5" />
                   Download
                 </button>
                 <button
                   type="button"
-                  onClick={() => window.print()}
-                  className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-white bg-[#132B67] hover:bg-[#0F2557] rounded-xl"
+                  onClick={() =>
+                    printThermalReceiptElement(
+                      customerReceiptRef.current,
+                      receiptPaperWidth,
+                      `Receipt ${receiptOrder.completedReceiptNumber || receiptOrder.orderNumber}`
+                    )
+                  }
+                  className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-semibold text-white bg-[#132B67] hover:bg-[#0F2557] rounded-lg"
                 >
                   <Printer className="w-3.5 h-3.5" />
-                  Print Receipt
+                  Print Thermal
                 </button>
               </div>
+            </div>
+            <div className="p-5 bg-slate-100 dark:bg-slate-950 flex justify-center max-h-[68vh] overflow-y-auto">
+              <ThermalReceipt
+                paperWidth={receiptPaperWidth}
+                containerRef={customerReceiptRef}
+                data={{
+                  receiptNumber: receiptOrder.completedReceiptNumber || receiptOrder.orderNumber,
+                  documentTitle: 'ONLINE ORDER RECEIPT',
+                  dateTime: formatDateTime(receiptOrder.createdAt),
+                  businessName: receiptOrder.tenantName,
+                  currency: 'TZS',
+                  customerName: receiptOrder.customerName,
+                  customerPhone: receiptOrder.customerPhone,
+                  customerAddress: receiptOrder.deliveryAddress || receiptOrder.fulfilmentType,
+                  paymentMethod: ORDER_STATUS_LABELS[receiptOrder.status] || receiptOrder.status,
+                  items: receiptOrder.items.map((item) => ({
+                    name: item.name,
+                    qty: item.qty,
+                    unitPrice: item.unitPrice,
+                    total: item.total,
+                  })),
+                  subtotal: receiptOrder.totalAmount,
+                  totalAmount: receiptOrder.totalAmount,
+                  amountPaid: receiptOrder.amountPaid,
+                  balanceDue: Math.max(0, receiptOrder.totalAmount - receiptOrder.amountPaid),
+                  notes: receiptOrder.notes,
+                }}
+              />
             </div>
           </div>
         </div>

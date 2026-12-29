@@ -652,11 +652,15 @@ export async function syncPublicProductDoc(
     packaging?: string;
     category: string;
     description: string;
+    intendedUse?: string;
+    dosageInfo?: string;
+    precautions?: string;
     imageUrl?: string;
     sellingPrice: number;
     stockQuantity: number;
     unit: string;
     isPublic: boolean;
+    isVisible?: boolean;
     requiresPrescription?: boolean;
     hideWhenOutOfStock?: boolean;
     showOutOfStock?: boolean;
@@ -664,7 +668,8 @@ export async function syncPublicProductDoc(
 ): Promise<void> {
   const pubRef = doc(db, 'tenants', tenant.id, 'publicProducts', product.id);
   const cleanStock = Math.max(0, Math.floor(Number(product.stockQuantity) || 0));
-  const shouldPublish = product.isPublic && !(product.hideWhenOutOfStock && cleanStock <= 0);
+  const visible = product.isVisible !== undefined ? Boolean(product.isVisible) : Boolean(product.isPublic);
+  const shouldPublish = Boolean(product.isPublic) && visible && !(product.hideWhenOutOfStock && cleanStock <= 0);
   if (!shouldPublish) {
     try {
       await deleteDoc(pubRef);
@@ -673,27 +678,32 @@ export async function syncPublicProductDoc(
     }
     return;
   }
+  const safeTenantName = clampStr(tenant.name?.trim() || 'Shop', FIELD_LIMITS.NAME_MAX);
+  const safeCurrency = clampStr((tenant.currency || 'TZS').trim().length >= 3 ? tenant.currency.trim() : 'TZS', FIELD_LIMITS.CURRENCY_MAX);
   await setDoc(pubRef, {
     productId: product.id,
     tenantId: tenant.id,
-    tenantName: clampStr(tenant.name, FIELD_LIMITS.NAME_MAX),
+    tenantName: safeTenantName,
     sku: clampStr(product.sku || '', FIELD_LIMITS.SKU_MAX),
-    name: clampStr(product.name, FIELD_LIMITS.PRODUCT_NAME_MAX),
+    name: clampStr(product.name?.trim() || 'Item', FIELD_LIMITS.PRODUCT_NAME_MAX),
     brandName: clampStr(product.brandName || '', FIELD_LIMITS.NAME_MAX),
     genericName: clampStr(product.genericName || '', FIELD_LIMITS.NAME_MAX),
     strength: clampStr(product.strength || '', 80),
     dosageForm: clampStr(product.dosageForm || '', 80),
     packaging: clampStr(product.packaging || '', 100),
-    category: clampStr(product.category || 'Other', FIELD_LIMITS.CATEGORY_MAX),
+    category: clampStr(product.category?.trim() || 'Other', FIELD_LIMITS.CATEGORY_MAX),
     description: clampStr(product.description || '', FIELD_LIMITS.LONG_NOTES_MAX),
+    ...(product.intendedUse ? { intendedUse: clampStr(product.intendedUse, 500) } : {}),
+    ...(product.dosageInfo ? { dosageInfo: clampStr(product.dosageInfo, 400) } : {}),
+    ...(product.precautions ? { precautions: clampStr(product.precautions, 500) } : {}),
     imageUrl: clampStr(product.imageUrl || '', FIELD_LIMITS.MEDIA_DATA_MAX),
     sellingPrice: clampNonNeg(product.sellingPrice),
-    currency: clampStr(tenant.currency || 'TZS', FIELD_LIMITS.CURRENCY_MAX),
+    currency: safeCurrency,
     // STRICT: Never mark 0-stock items as available!
     isAvailable: cleanStock > 0,
     availableStock: cleanStock,
     requiresPrescription: Boolean(product.requiresPrescription),
-    unit: clampStr(product.unit || 'pcs', 32),
+    unit: clampStr(product.unit?.trim() || 'pcs', 32),
     updatedAt: serverTimestamp(),
   });
 }
@@ -711,6 +721,9 @@ export async function createProduct(
     packaging?: string;
     category: string;
     description: string;
+    intendedUse?: string;
+    dosageInfo?: string;
+    precautions?: string;
     imageUrl?: string;
     purchasePrice: number;
     suggestedBuyingPrice?: number;
@@ -720,6 +733,9 @@ export async function createProduct(
     expiryDate: string;
     unit: string;
     isPublic: boolean;
+    isVisible?: boolean;
+    isMapped?: boolean;
+    mappedCatalogCode?: string;
     requiresPrescription?: boolean;
     hideWhenOutOfStock?: boolean;
     showOutOfStock?: boolean;
@@ -736,29 +752,40 @@ export async function createProduct(
   const productId = input.id ? sanitizeId(input.id, 'prod') : generateSafeId('prod');
   const path = `tenants/${tenantId}/products/${productId}`;
   const isOwnerOrAdmin = Boolean(options?.isOwnerOrAdmin);
+  const safeSku = clampStr((input.sku || '').trim() || productId.toUpperCase(), FIELD_LIMITS.SKU_MAX);
+  const safeName = clampStr((input.name || '').trim() || 'Product', FIELD_LIMITS.PRODUCT_NAME_MAX);
+  const safeCategory = clampStr((input.category || '').trim() || 'Other', FIELD_LIMITS.CATEGORY_MAX);
+  const safeUnit = clampStr((input.unit || '').trim() || 'pcs', 32);
+  const safeVisible = input.isVisible !== undefined ? Boolean(input.isVisible) : Boolean(input.isPublic);
 
   try {
     // Store purchasePrice: 0 on staff-visible /products doc so staff cannot read buying price.
     // Authoritative buyingPrice is persisted exclusively in admin-only /productCosts!
     await setDoc(doc(db, 'tenants', tenantId, 'products', productId), {
       tenantId,
-      sku: clampStr(input.sku || productId.toUpperCase(), FIELD_LIMITS.SKU_MAX),
-      name: clampStr(input.name, FIELD_LIMITS.PRODUCT_NAME_MAX),
+      sku: safeSku,
+      name: safeName,
       brandName: clampStr(input.brandName || '', FIELD_LIMITS.NAME_MAX),
       genericName: clampStr(input.genericName || '', FIELD_LIMITS.NAME_MAX),
       strength: clampStr(input.strength || '', 80),
       dosageForm: clampStr(input.dosageForm || '', 80),
       packaging: clampStr(input.packaging || '', 100),
-      category: clampStr(input.category || 'Other', FIELD_LIMITS.CATEGORY_MAX),
-      description: clampStr(input.description, FIELD_LIMITS.LONG_NOTES_MAX),
+      category: safeCategory,
+      description: clampStr(input.description || '', FIELD_LIMITS.LONG_NOTES_MAX),
+      intendedUse: clampStr(input.intendedUse || '', 500),
+      dosageInfo: clampStr(input.dosageInfo || '', 400),
+      precautions: clampStr(input.precautions || '', 500),
       imageUrl: clampStr(input.imageUrl || '', FIELD_LIMITS.MEDIA_DATA_MAX),
       purchasePrice: 0,
       sellingPrice: clampNonNeg(input.sellingPrice),
       stockQuantity: clampNonNeg(input.stockQuantity),
       lowStockThreshold: clampNonNeg(input.lowStockThreshold),
-      expiryDate: clampStr(input.expiryDate, 32),
-      unit: clampStr(input.unit || 'pcs', 32),
+      expiryDate: clampStr(input.expiryDate || '', 32),
+      unit: safeUnit,
       isPublic: Boolean(input.isPublic),
+      isVisible: safeVisible,
+      isMapped: Boolean(input.isMapped || (input.mappedCatalogCode && input.mappedCatalogCode.trim().length > 0)),
+      mappedCatalogCode: clampStr(input.mappedCatalogCode || '', 80),
       requiresPrescription: Boolean(input.requiresPrescription),
       hideWhenOutOfStock: Boolean(input.hideWhenOutOfStock),
       showOutOfStock: input.showOutOfStock !== undefined ? Boolean(input.showOutOfStock) : false,
@@ -782,26 +809,34 @@ export async function createProduct(
     }
 
     if (options?.tenantMeta) {
-      await syncPublicProductDoc(options.tenantMeta, {
-        id: productId,
-        sku: input.sku || productId.toUpperCase(),
-        name: input.name,
-        brandName: input.brandName,
-        genericName: input.genericName,
-        strength: input.strength,
-        dosageForm: input.dosageForm,
-        packaging: input.packaging,
-        category: input.category,
-        description: input.description,
-        imageUrl: input.imageUrl,
-        sellingPrice: input.sellingPrice,
-        stockQuantity: input.stockQuantity,
-        unit: input.unit || 'pcs',
-        isPublic: input.isPublic,
-        requiresPrescription: input.requiresPrescription,
-        hideWhenOutOfStock: input.hideWhenOutOfStock,
-        showOutOfStock: input.showOutOfStock !== undefined ? Boolean(input.showOutOfStock) : false,
-      });
+      try {
+        await syncPublicProductDoc(options.tenantMeta, {
+          id: productId,
+          sku: safeSku,
+          name: safeName,
+          brandName: input.brandName,
+          genericName: input.genericName,
+          strength: input.strength,
+          dosageForm: input.dosageForm,
+          packaging: input.packaging,
+          category: safeCategory,
+          description: input.description || '',
+          intendedUse: input.intendedUse,
+          dosageInfo: input.dosageInfo,
+          precautions: input.precautions,
+          imageUrl: input.imageUrl,
+          sellingPrice: input.sellingPrice,
+          stockQuantity: input.stockQuantity,
+          unit: safeUnit,
+          isPublic: input.isPublic,
+          isVisible: safeVisible,
+          requiresPrescription: input.requiresPrescription,
+          hideWhenOutOfStock: input.hideWhenOutOfStock,
+          showOutOfStock: input.showOutOfStock !== undefined ? Boolean(input.showOutOfStock) : false,
+        });
+      } catch (syncErr) {
+        console.warn('[syncPublicProductDoc] non-fatal sync warning on create:', syncErr);
+      }
     }
 
     if (input.stockQuantity > 0) {
@@ -809,12 +844,14 @@ export async function createProduct(
       await setDoc(doc(db, 'tenants', tenantId, 'stockMovements', movId), {
         tenantId,
         productId,
-        productName: clampStr(input.name, FIELD_LIMITS.PRODUCT_NAME_MAX),
+        productName: safeName,
         type: 'in',
         quantityChange: clampNonNeg(input.stockQuantity),
         previousStock: 0,
         newStock: clampNonNeg(input.stockQuantity),
         reason: 'Initial opening stock',
+        ...(input.batchNumber ? { batchNumber: clampStr(input.batchNumber, 80) } : {}),
+        ...(input.expiryDate ? { expiryDate: clampStr(input.expiryDate, 32) } : {}),
         performedBy: user.uid,
         performedByName: clampStr(user.displayName || user.email || 'Staff', FIELD_LIMITS.NAME_MAX),
         createdAt: serverTimestamp(),
@@ -826,7 +863,7 @@ export async function createProduct(
       action: 'CREATE_PRODUCT',
       entityType: 'product',
       entityId: productId,
-      summary: `Added product "${input.name}" (Sell: ${input.sellingPrice}, Stock: ${input.stockQuantity})`,
+      summary: `Added product "${safeName}" (Sell: ${input.sellingPrice}, Stock: ${input.stockQuantity})`,
     });
     return productId;
   } catch (err) {
@@ -847,6 +884,9 @@ export async function updateProduct(
     packaging?: string;
     category: string;
     description: string;
+    intendedUse?: string;
+    dosageInfo?: string;
+    precautions?: string;
     imageUrl?: string;
     purchasePrice: number;
     suggestedBuyingPrice?: number;
@@ -856,6 +896,9 @@ export async function updateProduct(
     expiryDate: string;
     unit: string;
     isPublic: boolean;
+    isVisible?: boolean;
+    isMapped?: boolean;
+    mappedCatalogCode?: string;
     requiresPrescription?: boolean;
     hideWhenOutOfStock?: boolean;
     showOutOfStock?: boolean;
@@ -873,24 +916,36 @@ export async function updateProduct(
 ): Promise<void> {
   const path = `tenants/${tenantId}/products/${productId}`;
   const isOwnerOrAdmin = Boolean(options?.isOwnerOrAdmin);
+  const safeSku = clampStr((updates.sku || '').trim() || productId.toUpperCase(), FIELD_LIMITS.SKU_MAX);
+  const safeName = clampStr((updates.name || '').trim() || 'Product', FIELD_LIMITS.PRODUCT_NAME_MAX);
+  const safeCategory = clampStr((updates.category || '').trim() || 'Other', FIELD_LIMITS.CATEGORY_MAX);
+  const safeUnit = clampStr((updates.unit || '').trim() || 'pcs', 32);
+  const safeVisible = updates.isVisible !== undefined ? Boolean(updates.isVisible) : Boolean(updates.isPublic);
+
   try {
     const patch: Record<string, unknown> = {
-      sku: clampStr(updates.sku, FIELD_LIMITS.SKU_MAX),
-      name: clampStr(updates.name, FIELD_LIMITS.PRODUCT_NAME_MAX),
+      sku: safeSku,
+      name: safeName,
       brandName: clampStr(updates.brandName || '', FIELD_LIMITS.NAME_MAX),
       genericName: clampStr(updates.genericName || '', FIELD_LIMITS.NAME_MAX),
       strength: clampStr(updates.strength || '', 80),
       dosageForm: clampStr(updates.dosageForm || '', 80),
       packaging: clampStr(updates.packaging || '', 100),
-      category: clampStr(updates.category, FIELD_LIMITS.CATEGORY_MAX),
-      description: clampStr(updates.description, FIELD_LIMITS.LONG_NOTES_MAX),
+      category: safeCategory,
+      description: clampStr(updates.description || '', FIELD_LIMITS.LONG_NOTES_MAX),
+      intendedUse: clampStr(updates.intendedUse || '', 500),
+      dosageInfo: clampStr(updates.dosageInfo || '', 400),
+      precautions: clampStr(updates.precautions || '', 500),
       imageUrl: clampStr(updates.imageUrl || '', FIELD_LIMITS.MEDIA_DATA_MAX),
       sellingPrice: clampNonNeg(updates.sellingPrice),
       stockQuantity: clampNonNeg(updates.stockQuantity),
       lowStockThreshold: clampNonNeg(updates.lowStockThreshold),
-      expiryDate: clampStr(updates.expiryDate, 32),
-      unit: clampStr(updates.unit, 32),
+      expiryDate: clampStr(updates.expiryDate || '', 32),
+      unit: safeUnit,
       isPublic: Boolean(updates.isPublic),
+      isVisible: safeVisible,
+      isMapped: Boolean(updates.isMapped || (updates.mappedCatalogCode && updates.mappedCatalogCode.trim().length > 0)),
+      mappedCatalogCode: clampStr(updates.mappedCatalogCode || '', 80),
       requiresPrescription: Boolean(updates.requiresPrescription),
       hideWhenOutOfStock: Boolean(updates.hideWhenOutOfStock),
       showOutOfStock: updates.showOutOfStock !== undefined ? Boolean(updates.showOutOfStock) : false,
@@ -905,7 +960,7 @@ export async function updateProduct(
       // Zero legacy purchasePrice on /products doc once migrated to /productCosts
       patch.purchasePrice = 0;
     } else if (typeof options?.existingPurchasePrice === 'number') {
-      patch.purchasePrice = options.existingPurchasePrice;
+      patch.purchasePrice = clampNonNeg(options.existingPurchasePrice);
     }
 
     await updateDoc(doc(db, 'tenants', tenantId, 'products', productId), patch);
@@ -920,26 +975,34 @@ export async function updateProduct(
     }
 
     if (options?.tenantMeta) {
-      await syncPublicProductDoc(options.tenantMeta, {
-        id: productId,
-        sku: updates.sku,
-        name: updates.name,
-        brandName: updates.brandName,
-        genericName: updates.genericName,
-        strength: updates.strength,
-        dosageForm: updates.dosageForm,
-        packaging: updates.packaging,
-        category: updates.category,
-        description: updates.description,
-        imageUrl: updates.imageUrl,
-        sellingPrice: updates.sellingPrice,
-        stockQuantity: updates.stockQuantity,
-        unit: updates.unit,
-        isPublic: updates.isPublic,
-        requiresPrescription: updates.requiresPrescription,
-        hideWhenOutOfStock: updates.hideWhenOutOfStock,
-        showOutOfStock: updates.showOutOfStock !== undefined ? Boolean(updates.showOutOfStock) : false,
-      });
+      try {
+        await syncPublicProductDoc(options.tenantMeta, {
+          id: productId,
+          sku: safeSku,
+          name: safeName,
+          brandName: updates.brandName,
+          genericName: updates.genericName,
+          strength: updates.strength,
+          dosageForm: updates.dosageForm,
+          packaging: updates.packaging,
+          category: safeCategory,
+          description: updates.description || '',
+          intendedUse: updates.intendedUse,
+          dosageInfo: updates.dosageInfo,
+          precautions: updates.precautions,
+          imageUrl: updates.imageUrl,
+          sellingPrice: updates.sellingPrice,
+          stockQuantity: updates.stockQuantity,
+          unit: safeUnit,
+          isPublic: updates.isPublic,
+          isVisible: safeVisible,
+          requiresPrescription: updates.requiresPrescription,
+          hideWhenOutOfStock: updates.hideWhenOutOfStock,
+          showOutOfStock: updates.showOutOfStock !== undefined ? Boolean(updates.showOutOfStock) : false,
+        });
+      } catch (syncErr) {
+        console.warn('[syncPublicProductDoc] non-fatal sync warning on update:', syncErr);
+      }
     }
 
     await logAuditEvent({
@@ -947,7 +1010,7 @@ export async function updateProduct(
       action: 'UPDATE_PRODUCT',
       entityType: 'product',
       entityId: productId,
-      summary: `Updated product "${updates.name}" (Sell: ${updates.sellingPrice}, Stock: ${updates.stockQuantity})`,
+      summary: `Updated product "${safeName}" (Sell: ${updates.sellingPrice}, Stock: ${updates.stockQuantity})`,
     });
   } catch (err) {
     handleFirestoreError(err, OperationType.UPDATE, path);
@@ -5130,7 +5193,12 @@ export async function listAuditLogs(tenantId?: string): Promise<AuditLog[]> {
 
 export async function createSupportTicket(
   tenant: Tenant,
-  input: { subject: string; message: string; priority: 'low' | 'medium' | 'high' }
+  input: {
+    subject: string;
+    message: string;
+    priority: 'low' | 'medium' | 'high';
+    category?: 'question' | 'complaint' | 'suggestion' | 'technical_issue' | 'billing' | 'other';
+  }
 ): Promise<string> {
   const user = auth.currentUser;
   if (!user) throw new Error('Not signed in');
@@ -5139,9 +5207,10 @@ export async function createSupportTicket(
   try {
     await setDoc(doc(db, 'supportTickets', ticketId), {
       tenantId: tenant.id,
-      tenantName: clampStr(tenant.name, FIELD_LIMITS.NAME_MAX),
+      tenantName: clampStr(tenant.name || 'Shop', FIELD_LIMITS.NAME_MAX),
       submittedByUid: user.uid,
       submittedByEmail: clampStr(user.email || '', FIELD_LIMITS.EMAIL_MAX),
+      ...(input.category ? { category: input.category } : {}),
       subject: clampStr(input.subject, 160),
       message: clampStr(input.message, FIELD_LIMITS.MESSAGE_MAX),
       priority: input.priority,

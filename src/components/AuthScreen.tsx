@@ -152,6 +152,21 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
   const [claimSupportingInfo, setClaimSupportingInfo] = useState('');
 
   useEffect(() => {
+    if (firebaseUser?.uid) {
+      try {
+        const raw = localStorage.getItem(`ferticare_pending_reg_intent_${firebaseUser.uid}`);
+        if (raw) {
+          const parsed = JSON.parse(raw) as { businessType?: BusinessType; phone?: string };
+          if (parsed.businessType) setBusinessType(parsed.businessType);
+          if (parsed.phone && !shopPhone) setShopPhone(parsed.phone);
+        }
+      } catch {
+        // ignore storage errors
+      }
+    }
+  }, [firebaseUser?.uid]);
+
+  useEffect(() => {
     if (initialOnboardTab) {
       setOnboardTab(initialOnboardTab);
     }
@@ -212,6 +227,14 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
       const msg = err instanceof Error ? err.message : 'Google sign-in failed.';
       if (code === 'auth/popup-closed-by-user' || msg.includes('popup-closed-by-user')) {
         setError('Google sign-in was cancelled before completing.');
+      } else if (
+        code === 'auth/account-exists-with-different-credential' ||
+        msg.includes('account-exists-with-different-credential')
+      ) {
+        setError(
+          'An account already exists for this email using a different sign-in method. Please sign in with your email and password below to prevent duplicate accounts.'
+        );
+        setMode('signin');
       } else {
         setError(msg);
       }
@@ -230,11 +253,22 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
       if (mode === 'signin') {
         await signInWithEmailOrPhone(email, password);
       } else if (mode === 'register') {
+        const cleanEmail = email.trim().toLowerCase();
+        if (!/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(cleanEmail)) {
+          throw new Error('Please enter a valid email address (Gmail, Yahoo, Outlook, Hotmail, or custom business domain).');
+        }
         if (password.length < 6) {
           throw new Error('Password must be at least 6 characters.');
         }
-        await registerEmail({ email, password, displayName, phone, role: regRole });
-        setInfo('Account created. Please check your inbox and verify your email address before continuing.');
+        await registerEmail({
+          email: cleanEmail,
+          password,
+          displayName,
+          phone,
+          role: regRole,
+          businessType: regRole === 'shop_owner' ? businessType : undefined,
+        });
+        setInfo('Account created. Please check your inbox (or spam folder) and verify your email address before continuing.');
       } else {
         const res = await sendPasswordResetByIdentifier(email);
         setInfo(
@@ -1458,13 +1492,39 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
                       </select>
                     </div>
                   </div>
+                  {regRole === 'shop_owner' && (
+                    <div>
+                      <label className="block text-xs font-semibold text-slate-700 mb-1">
+                        Business Type
+                      </label>
+                      <select
+                        value={businessType}
+                        onChange={(e) => setBusinessType(e.target.value as BusinessType)}
+                        className="w-full px-3.5 py-2.5 text-sm border border-slate-300 rounded-xl focus:outline-none focus:ring-2 focus:ring-[#162C6B]/25 focus:border-[#162C6B] bg-white"
+                      >
+                        <option value="pharmacy">Pharmacy (Retail Pharmacy Workspace)</option>
+                        <option value="fertility_care">Supplements &amp; Fertility Care</option>
+                        <option value="supplement_shop">Health &amp; Supplement Shop</option>
+                        <option value="dispensary">Dispensary</option>
+                        <option value="clinic">Outpatient Clinic</option>
+                        <option value="dental_clinic">Dental Clinic</option>
+                        <option value="hospital">Hospital (Full Inpatient &amp; OPD)</option>
+                        <option value="pharmacy_clinic">Pharmacy + Clinic</option>
+                        <option value="agro_input">Agro-Input / Fertilizer Shop</option>
+                        <option value="general_retail">General Retail Shop</option>
+                      </select>
+                      <p className="text-[11px] text-slate-500 mt-1">
+                        Your workspace modules, POS, and reports adapt automatically to your chosen business type.
+                      </p>
+                    </div>
+                  )}
                 </>
               )}
 
               <div>
                 <label className="block text-xs font-semibold text-slate-700 mb-1">
                   {mode === 'register'
-                    ? 'Email Address'
+                    ? 'Email Address (Any Provider)'
                     : 'Email Address or Mobile Phone Number'}
                 </label>
                 <input
@@ -1477,11 +1537,16 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
                   }}
                   placeholder={
                     mode === 'register'
-                      ? 'name@business.com'
-                      : 'name@business.com or 0712 345 678 / +255...'
+                      ? 'you@yahoo.com, you@outlook.com, you@company.co.tz'
+                      : 'email@domain.com or 0712 345 678 / +255...'
                   }
                   className="w-full px-3.5 py-2.5 text-sm border border-slate-300 rounded-xl focus:outline-none focus:ring-2 focus:ring-[#162C6B]/25 focus:border-[#162C6B]"
                 />
+                {mode === 'register' && (
+                  <p className="text-[11px] text-slate-500 mt-1">
+                    Works with Gmail, Yahoo Mail, Outlook, Hotmail, and custom business domain emails.
+                  </p>
+                )}
               </div>
 
               {mode !== 'reset' && (

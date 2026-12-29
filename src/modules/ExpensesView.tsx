@@ -1,18 +1,22 @@
 import React, { useEffect, useMemo, useState } from 'react';
+import * as XLSX from 'xlsx';
 import {
   AlertTriangle,
   Ban,
   Calendar,
   CheckCircle2,
+  Download,
   Edit3,
   Eye,
   FileImage,
+  FileSpreadsheet,
   FolderCog,
   Plus,
   Receipt,
   Search,
   Trash2,
   Upload,
+  Wallet,
   X,
 } from 'lucide-react';
 import {
@@ -28,14 +32,27 @@ import {
   voidExpense,
 } from '../lib/firestoreService';
 import {
+  createPettyCashEntry,
+  listPettyCashEntries,
+  voidPettyCashEntry,
+} from '../lib/pharmacyService';
+import {
   compressImageToDataUrl,
+  downloadCsv,
   formatDate,
   formatMoney,
   isSafeMediaUrl,
   todayIsoDate,
 } from '../lib/format';
 import { ErpEmptyState, ErpPageHero, ErpStatCard, ErpTablePagination } from '../components/ErpUi';
-import type { Expense, ExpenseCategory, ExpensePaymentMethod, Tenant, TenantSettings } from '../types/erp';
+import type {
+  Expense,
+  ExpenseCategory,
+  ExpensePaymentMethod,
+  PettyCashEntry,
+  Tenant,
+  TenantSettings,
+} from '../types/erp';
 
 interface ExpensesViewProps {
   tenant: Tenant;
@@ -109,6 +126,26 @@ export function ExpensesView({
   const [saving, setSaving] = useState(false);
   const [banner, setBanner] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
 
+  // Petty Cash Ledger state
+  const [activeSection, setActiveSection] = useState<'expenses' | 'petty_cash'>('expenses');
+  const [pettyEntries, setPettyEntries] = useState<PettyCashEntry[]>([]);
+  const [pcType, setPcType] = useState<'top_up' | 'disbursement' | 'return'>('disbursement');
+  const [pcTitle, setPcTitle] = useState('');
+  const [pcCategory, setPcCategory] = useState('Transport & Delivery');
+  const [pcAmount, setPcAmount] = useState('');
+  const [pcDate, setPcDate] = useState(todayIsoDate());
+  const [pcRef, setPcRef] = useState('');
+  const [pcNotes, setPcNotes] = useState('');
+
+  const loadPettyCash = async () => {
+    try {
+      const list = await listPettyCashEntries(tenant.id);
+      setPettyEntries(list);
+    } catch {
+      // non-fatal
+    }
+  };
+
   const loadCategories = async () => {
     try {
       const [list, st] = await Promise.all([
@@ -125,6 +162,7 @@ export function ExpensesView({
 
   useEffect(() => {
     loadCategories();
+    loadPettyCash();
   }, [tenant.id]);
 
   const activeBuiltInCategories = useMemo(() => {
@@ -486,31 +524,143 @@ export function ExpensesView({
     }
   };
 
+  const pettyStats = useMemo(() => {
+    const active = pettyEntries.filter((p) => p.status !== 'voided');
+    const topUps = active
+      .filter((p) => p.entryType === 'top_up' || p.entryType === 'return')
+      .reduce((s, p) => s + (p.amount || 0), 0);
+    const disbursed = active
+      .filter((p) => p.entryType === 'disbursement')
+      .reduce((s, p) => s + (p.amount || 0), 0);
+    return { topUps, disbursed, balance: topUps - disbursed, count: active.length };
+  }, [pettyEntries]);
+
+  const handleExportExpensesCsv = () => {
+    downloadCsv(
+      `Expenses_${todayIsoDate()}.csv`,
+      ['Date', 'Title', 'Category', 'Payment Method', 'Amount', 'Status', 'Notes', 'Recorded By'],
+      filteredExpenses.map((e) => [
+        e.expenseDate || '',
+        e.title || e.description,
+        e.category,
+        e.paymentMethod,
+        e.amount,
+        e.status || 'active',
+        e.description || '',
+        e.recordedByName || '',
+      ])
+    );
+  };
+
+  const handleExportExpensesExcel = () => {
+    const headers = ['Date', 'Title', 'Category', 'Payment Method', 'Amount', 'Status', 'Notes', 'Recorded By'];
+    const rows = filteredExpenses.map((e) => [
+      e.expenseDate || '',
+      e.title || e.description,
+      e.category,
+      e.paymentMethod,
+      e.amount,
+      e.status || 'active',
+      e.description || '',
+      e.recordedByName || '',
+    ]);
+    const ws = XLSX.utils.aoa_to_sheet([headers, ...rows]);
+    const wb = XLSX.utils.book_new();
+    XLSX.utils.book_append_sheet(wb, ws, 'Expenses');
+    XLSX.writeFile(wb, `Expenses_${todayIsoDate()}.xlsx`);
+  };
+
+  const handleCreatePettyCash = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!canWrite) return;
+    const amt = Number(pcAmount);
+    if (!pcTitle.trim() || !Number.isFinite(amt) || amt <= 0) {
+      setBanner({ type: 'error', text: 'Enter a title and valid positive amount for petty cash.' });
+      return;
+    }
+    setSaving(true);
+    setBanner(null);
+    try {
+      await createPettyCashEntry(tenant.id, {
+        entryType: pcType,
+        title: pcTitle.trim(),
+        category: pcCategory || 'Petty Cash',
+        amount: amt,
+        entryDate: pcDate || todayIsoDate(),
+        receiptRef: pcRef.trim(),
+        notes: pcNotes.trim(),
+      });
+      setPcTitle('');
+      setPcAmount('');
+      setPcRef('');
+      setPcNotes('');
+      await loadPettyCash();
+      setBanner({ type: 'success', text: 'Petty cash entry recorded.' });
+    } catch (err) {
+      setBanner({ type: 'error', text: err instanceof Error ? err.message : 'Failed to save petty cash entry.' });
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleVoidPettyCash = async (entryId: string) => {
+    if (!isOwner || !canWrite) return;
+    setSaving(true);
+    try {
+      await voidPettyCashEntry(tenant.id, entryId);
+      await loadPettyCash();
+      setBanner({ type: 'success', text: 'Petty cash entry voided.' });
+    } catch (err) {
+      setBanner({ type: 'error', text: err instanceof Error ? err.message : 'Failed to void petty cash entry.' });
+    } finally {
+      setSaving(false);
+    }
+  };
+
   return (
     <div className="space-y-6 animate-erp-in">
       {/* Base44 Navy Hero Banner */}
       <ErpPageHero
         eyebrow="COST CONTROL & DISBURSEMENTS"
-        title="Operating Expenses"
-        subtitle="Track daily operating costs with custom expense categories, editable dates, receipt attachments, and audit-safe void/delete."
+        title="Track Expenses"
+        subtitle="Track daily operating costs, manage your petty cash float, export Excel/CSV sheets, and keep Profit & Loss reports accurate."
         icon={<Receipt className="w-4 h-4 text-white" />}
         actions={
-          canWrite ? (
-            <div className="flex flex-wrap items-center gap-2">
-              <button
-                type="button"
-                onClick={() => setShowCatManager(true)}
-                className="erp-btn-hero-secondary"
-              >
-                <FolderCog className="w-4 h-4" />
-                Manage Categories
-              </button>
-              <button type="button" onClick={openCreateModal} className="erp-btn-hero-primary">
-                <Plus className="w-4 h-4" />
-                Record Expense
-              </button>
-            </div>
-          ) : undefined
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={handleExportExpensesExcel}
+              className="erp-btn-hero-secondary"
+              title="Download expenses as Excel (.xlsx)"
+            >
+              <FileSpreadsheet className="w-4 h-4" />
+              Download
+            </button>
+            <button
+              type="button"
+              onClick={() => setActiveSection((s) => (s === 'petty_cash' ? 'expenses' : 'petty_cash'))}
+              className="erp-btn-hero-secondary"
+            >
+              <Wallet className="w-4 h-4" />
+              {activeSection === 'petty_cash' ? 'View Expenses' : 'Petty Cash'}
+            </button>
+            {canWrite && (
+              <>
+                <button
+                  type="button"
+                  onClick={() => setShowCatManager(true)}
+                  className="erp-btn-hero-secondary"
+                >
+                  <FolderCog className="w-4 h-4" />
+                  Categories
+                </button>
+                <button type="button" onClick={openCreateModal} className="erp-btn-hero-primary">
+                  <Plus className="w-4 h-4" />
+                  Add New Expense
+                </button>
+              </>
+            )}
+          </div>
         }
       />
 
@@ -567,7 +717,242 @@ export function ExpensesView({
         />
       </div>
 
+      {/* Section Switcher + CSV quick download */}
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex items-center gap-2">
+          <button
+            type="button"
+            onClick={() => setActiveSection('expenses')}
+            className={`px-4 py-2 text-xs font-semibold rounded-xl transition-colors ${
+              activeSection === 'expenses'
+                ? 'bg-[#132B67] text-white'
+                : 'bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 text-slate-600 dark:text-slate-300'
+            }`}
+          >
+            Operating Expenses ({activeExpenses.length})
+          </button>
+          <button
+            type="button"
+            onClick={() => setActiveSection('petty_cash')}
+            className={`px-4 py-2 text-xs font-semibold rounded-xl transition-colors ${
+              activeSection === 'petty_cash'
+                ? 'bg-[#132B67] text-white'
+                : 'bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 text-slate-600 dark:text-slate-300'
+            }`}
+          >
+            Petty Cash Ledger ({pettyStats.count}) · Bal: {formatMoney(pettyStats.balance, tenant.currency)}
+          </button>
+        </div>
+        <button
+          type="button"
+          onClick={handleExportExpensesCsv}
+          className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-slate-600 dark:text-slate-300 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl hover:bg-slate-50"
+        >
+          <Download className="w-3.5 h-3.5" />
+          Export CSV
+        </button>
+      </div>
+
+      {/* PETTY CASH LEDGER VIEW */}
+      {activeSection === 'petty_cash' && (
+        <div className="space-y-5">
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+            <ErpStatCard
+              featured
+              label="PETTY CASH BALANCE"
+              value={formatMoney(pettyStats.balance, tenant.currency)}
+              sub="Current cash float available"
+              icon={<Wallet className="w-5 h-5" />}
+            />
+            <ErpStatCard
+              label="TOTAL TOP-UPS / RETURNS"
+              value={formatMoney(pettyStats.topUps, tenant.currency)}
+              sub="Cash added to petty cash box"
+              icon={<Plus className="w-5 h-5" />}
+              tone="emerald"
+            />
+            <ErpStatCard
+              label="TOTAL DISBURSEMENTS"
+              value={formatMoney(pettyStats.disbursed, tenant.currency)}
+              sub="Small daily cash payouts"
+              icon={<Receipt className="w-5 h-5" />}
+              tone="amber"
+            />
+          </div>
+
+          <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
+            {canWrite && (
+              <form
+                onSubmit={handleCreatePettyCash}
+                className="lg:col-span-5 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-5 shadow-xs space-y-3.5 h-fit"
+              >
+                <h3 className="text-sm font-bold text-slate-900 dark:text-white">
+                  Record Petty Cash Movement
+                </h3>
+                <div className="grid grid-cols-2 gap-3">
+                  <div>
+                    <label className="block text-xs font-semibold mb-1">Entry Type</label>
+                    <select
+                      value={pcType}
+                      onChange={(e) =>
+                        setPcType(e.target.value as 'top_up' | 'disbursement' | 'return')
+                      }
+                      className="w-full px-3 py-2 text-xs bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl"
+                    >
+                      <option value="disbursement">Disbursement (-)</option>
+                      <option value="top_up">Float Top-Up (+)</option>
+                      <option value="return">Cash Return (+)</option>
+                    </select>
+                  </div>
+                  <div>
+                    <label className="block text-xs font-semibold mb-1">Date</label>
+                    <input
+                      type="date"
+                      value={pcDate}
+                      onChange={(e) => setPcDate(e.target.value)}
+                      className="w-full px-3 py-2 text-xs bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl"
+                    />
+                  </div>
+                </div>
+                <div>
+                  <label className="block text-xs font-semibold mb-1">Title / Description *</label>
+                  <input
+                    type="text"
+                    required
+                    value={pcTitle}
+                    onChange={(e) => setPcTitle(e.target.value)}
+                    placeholder="e.g. Bodaboda delivery, office drinking water, weekly float"
+                    className="w-full px-3 py-2 text-xs bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl"
+                  />
+                </div>
+                <div className="grid grid-cols-2 gap-3">
+                  <div>
+                    <label className="block text-xs font-semibold mb-1">Category</label>
+                    <select
+                      value={pcCategory}
+                      onChange={(e) => setPcCategory(e.target.value)}
+                      className="w-full px-3 py-2 text-xs bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl"
+                    >
+                      {selectableCategories.map((c) => (
+                        <option key={c} value={c}>
+                          {c}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                  <div>
+                    <label className="block text-xs font-semibold mb-1">
+                      Amount ({tenant.currency}) *
+                    </label>
+                    <input
+                      type="number"
+                      required
+                      min={1}
+                      value={pcAmount}
+                      onChange={(e) => setPcAmount(e.target.value)}
+                      className="w-full px-3 py-2 text-xs font-mono-num bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl"
+                    />
+                  </div>
+                </div>
+                <div className="grid grid-cols-2 gap-3">
+                  <input
+                    type="text"
+                    value={pcRef}
+                    onChange={(e) => setPcRef(e.target.value)}
+                    placeholder="Voucher / Receipt # (optional)"
+                    className="px-3 py-2 text-xs bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl"
+                  />
+                  <input
+                    type="text"
+                    value={pcNotes}
+                    onChange={(e) => setPcNotes(e.target.value)}
+                    placeholder="Notes (optional)"
+                    className="px-3 py-2 text-xs bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl"
+                  />
+                </div>
+                <button
+                  type="submit"
+                  disabled={saving}
+                  className="w-full py-2.5 text-xs font-semibold text-white bg-[#132B67] hover:bg-[#0F2557] disabled:opacity-50 rounded-xl"
+                >
+                  {saving ? 'Saving...' : 'Save Petty Cash Entry'}
+                </button>
+              </form>
+            )}
+
+            <div className={`${canWrite ? 'lg:col-span-7' : 'lg:col-span-12'} bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-5 shadow-xs space-y-3`}>
+              <h3 className="text-sm font-bold text-slate-900 dark:text-white">
+                Petty Cash History ({pettyEntries.length})
+              </h3>
+              {pettyEntries.length === 0 ? (
+                <ErpEmptyState
+                  icon={<Wallet className="w-6 h-6" />}
+                  title="No petty cash entries yet"
+                  description="Record float top-ups and daily small cash disbursements here."
+                />
+              ) : (
+                <div className="overflow-x-auto">
+                  <table className="w-full text-left border-collapse text-xs">
+                    <thead>
+                      <tr className="border-b border-slate-200 dark:border-slate-800 text-[10px] font-bold uppercase text-slate-500">
+                        <th className="py-2 px-2.5">Date</th>
+                        <th className="py-2 px-2.5">Title</th>
+                        <th className="py-2 px-2.5">Type</th>
+                        <th className="py-2 px-2.5 text-right">Amount</th>
+                        <th className="py-2 px-2.5 text-right">Action</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                      {pettyEntries.map((p) => {
+                        const voided = p.status === 'voided';
+                        return (
+                          <tr key={p.id} className={voided ? 'opacity-50 line-through' : ''}>
+                            <td className="py-2 px-2.5 font-mono-num whitespace-nowrap">
+                              {formatDate(p.entryDate)}
+                            </td>
+                            <td className="py-2 px-2.5">
+                              <div className="font-semibold text-slate-900 dark:text-white">{p.title}</div>
+                              <div className="text-[11px] text-slate-500">
+                                {p.category} {p.receiptRef ? `· Ref ${p.receiptRef}` : ''}
+                              </div>
+                            </td>
+                            <td className="py-2 px-2.5 uppercase text-[10px] font-bold">
+                              {p.entryType.replace('_', ' ')}
+                            </td>
+                            <td
+                              className={`py-2 px-2.5 text-right font-mono-num font-bold ${
+                                p.entryType === 'disbursement' ? 'text-rose-600' : 'text-emerald-600'
+                              }`}
+                            >
+                              {p.entryType === 'disbursement' ? '-' : '+'}
+                              {formatMoney(p.amount, tenant.currency)}
+                            </td>
+                            <td className="py-2 px-2.5 text-right">
+                              {!voided && isOwner && canWrite && (
+                                <button
+                                  type="button"
+                                  onClick={() => handleVoidPettyCash(p.id)}
+                                  className="text-amber-600 hover:underline text-[11px] font-semibold"
+                                >
+                                  Void
+                                </button>
+                              )}
+                              {voided && <span className="text-[10px] text-rose-500">Voided</span>}
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+
       {/* Filters + History Table */}
+      {activeSection === 'expenses' && (
       <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-4 shadow-xs space-y-4">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div className="flex flex-wrap items-center gap-2.5">
@@ -752,6 +1137,7 @@ export function ExpensesView({
           onPageSizeChange={setPageSize}
         />
       </div>
+      )}
 
       {/* Add / Edit Expense Modal */}
       {showModal && (

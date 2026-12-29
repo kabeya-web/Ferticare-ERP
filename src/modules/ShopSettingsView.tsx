@@ -17,6 +17,7 @@ import {
 } from 'lucide-react';
 import { doc, updateDoc } from 'firebase/firestore';
 import { ErpPageHero } from '../components/ErpUi';
+import { ThermalReceipt } from '../components/ThermalReceipt';
 import { db } from '../lib/firebase';
 import {
   checkPhoneAvailability,
@@ -726,60 +727,35 @@ export function ShopSettingsView({
               </div>
             )}
 
-            <div className="p-4 rounded-xl bg-slate-50 dark:bg-slate-950 border border-dashed border-slate-300 dark:border-slate-700 text-xs space-y-3 font-mono">
-              <div className="text-center space-y-1">
-                {logoUrl && isSafeMediaUrl(logoUrl) && (
-                  <img
-                    src={logoUrl}
-                    alt="Receipt logo"
-                    className="w-10 h-10 rounded-full object-cover mx-auto border border-slate-200"
-                  />
-                )}
-                <div className="font-extrabold text-sm text-slate-900 dark:text-white uppercase">
-                  {name || 'Your Shop Name'}
-                </div>
-                {tagline && <div className="text-[10px] text-slate-500">{tagline}</div>}
-                <div className="text-[10px] text-slate-500">
-                  {[phone, address].filter(Boolean).join(' · ') || 'Phone & Address'}
-                </div>
-              </div>
-
-              <div className="border-t border-b border-dashed border-slate-300 dark:border-slate-700 py-2 space-y-1 text-[11px]">
-                <div className="flex justify-between">
-                  <span>Receipt #:</span>
-                  <span className="font-bold">TFC-20261225-00142</span>
-                </div>
-                <div className="flex justify-between">
-                  <span>Customer:</span>
-                  <span>Walk-in Customer</span>
-                </div>
-              </div>
-
-              <div className="space-y-1.5 text-[11px]">
-                <div className="flex justify-between">
-                  <span>Folic Acid 5mg ×2</span>
-                  <span>{formatMoney(10000, currency)}</span>
-                </div>
-                <div className="flex justify-between">
-                  <span>Prenatal Multi ×1</span>
-                  <span>{formatMoney(35000, currency)}</span>
-                </div>
-              </div>
-
-              <div className="border-t border-dashed border-slate-300 dark:border-slate-700 pt-2 space-y-1 text-[11px]">
-                <div className="flex justify-between font-bold text-slate-900 dark:text-white">
-                  <span>TOTAL</span>
-                  <span>{formatMoney(45000, currency)}</span>
-                </div>
-                <div className="flex justify-between text-emerald-700 dark:text-emerald-400">
-                  <span>PAID (CASH)</span>
-                  <span>{formatMoney(45000, currency)}</span>
-                </div>
-              </div>
-
-              <div className="text-center text-[10px] text-slate-500 pt-2 border-t border-dashed border-slate-300 dark:border-slate-700">
-                {receiptFooter || 'Thank you for choosing us.'}
-              </div>
+            <div className="flex justify-center py-2 bg-slate-50 dark:bg-slate-950 rounded-xl border border-slate-200 dark:border-slate-800 overflow-x-auto">
+              <ThermalReceipt
+                paperWidth="80mm"
+                data={{
+                  receiptNumber: 'RCP-20261229-00142',
+                  documentTitle: 'SALES RECEIPT',
+                  dateTime: '2026-12-29 14:30',
+                  businessName: name || 'Your Business Name',
+                  businessTagline: tagline,
+                  businessPhone: phone,
+                  businessAddress: address,
+                  businessEmail: email,
+                  businessLogoUrl: logoUrl,
+                  currency: currency || 'TZS',
+                  customerName: 'Walk-in Customer',
+                  cashierName: 'Staff Cashier',
+                  paymentMethod: 'cash',
+                  items: [
+                    { name: 'Paracetamol 500mg Tabs', qty: 2, unitPrice: 5000, total: 10000 },
+                    { name: 'Multivitamin Pack (30s)', qty: 1, unitPrice: 35000, total: 35000 },
+                  ],
+                  subtotal: 45000,
+                  discount: 0,
+                  totalAmount: 45000,
+                  amountPaid: 45000,
+                  balanceDue: 0,
+                  footerMessage: receiptFooter || 'Thank you for choosing us.',
+                }}
+              />
             </div>
             <p className="text-[11px] text-slate-500">
               Customer receipts never include buying costs, supplier prices, or profit margins.

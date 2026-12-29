@@ -61,10 +61,10 @@ export const INDUSTRY_PROFILES: Record<BusinessType, IndustryProfile> = {
     type: 'pharmacy',
     label: 'Pharmacy',
     shortTag: 'Pharmacy',
-    description: 'Medicine catalogue, batch & expiry control, prescription dispensing, POs & insurance billing.',
-    isHealthcare: true,
-    defaultModules: ['pharmacy_dispensing', 'insurance_claims', 'medical_catalogue'],
-    defaultDepartments: ['Dispensing', 'Inventory & Batches', 'Billing', 'Administration'],
+    description: 'Dedicated retail pharmacy ERP: POS, medicine catalogue, batch & expiry inventory, transfers, stock taking, reports, petty cash & online orders.',
+    isHealthcare: false,
+    defaultModules: ['pharmacy_dispensing'],
+    defaultDepartments: ['POS & Dispensing', 'Catalogue & Inventory', 'Reports & Expenses', 'Administration'],
   },
   dispensary: {
     type: 'dispensary',
@@ -420,3 +420,8 @@ export const ROLE_PERMISSION_PRESETS: Record<StaffRole, StaffPermissions> = {
   }),
   custom: base({}),
 };
+
+export function isRetailPharmacyTenant(tenant?: Pick<Tenant, 'businessType'> | null): boolean {
+  return tenant?.businessType === 'pharmacy';
+}
+

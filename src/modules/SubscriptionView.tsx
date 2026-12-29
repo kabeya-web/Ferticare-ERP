@@ -121,6 +121,14 @@ export function SubscriptionView({
   const daysLeft = daysUntil(tenant.subscriptionExpiresAt);
   const chosenPlan = effectivePlans.find((p) => p.id === selectedPlanId) || currentPlan;
 
+  const billingMetrics = useMemo(() => {
+    const approvedReceipts = payments.filter((p) => p.status === 'approved').length;
+    const cancelledSubs = payments.filter((p) => p.status === 'rejected').length;
+    const pendingInvoices = payments.filter((p) => p.status === 'pending').length;
+    const totalSubscriptions = payments.length + (tenant.subscriptionStatus === 'trial' && payments.length === 0 ? 1 : 0);
+    return { approvedReceipts, cancelledSubs, pendingInvoices, totalSubscriptions };
+  }, [payments, tenant.subscriptionStatus]);
+
   const estimatedPeriod = useMemo(() => {
     if (!chosenPlan) return null;
     return calculateSubscriptionPeriod({
@@ -262,34 +270,126 @@ export function SubscriptionView({
         </div>
       )}
 
-      {/* Subscription Overview KPI Cards */}
+      {/* Top Current Plan Summary Panel */}
+      <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-5 shadow-xs space-y-4">
+        <div className="flex flex-wrap items-start justify-between gap-4">
+          <div className="space-y-1">
+            <div className="flex items-center gap-2">
+              <span className="text-[11px] font-bold uppercase tracking-wider text-slate-500">
+                Current Plan Overview
+              </span>
+              <span
+                className={`px-2 py-0.5 text-[10px] font-bold uppercase rounded-md ${
+                  isExpired
+                    ? 'bg-rose-100 text-rose-700 dark:bg-rose-950 dark:text-rose-300'
+                    : tenant.subscriptionStatus === 'trial'
+                      ? 'bg-sky-100 text-sky-700 dark:bg-sky-950 dark:text-sky-300'
+                      : 'bg-emerald-100 text-emerald-700 dark:bg-emerald-950 dark:text-emerald-300'
+                }`}
+              >
+                {isExpired ? 'Expired' : tenant.subscriptionStatus}
+              </span>
+            </div>
+            <h2 className="text-xl font-extrabold text-slate-900 dark:text-white">
+              {tenant.subscriptionPlanName || currentPlan?.name || 'Free Trial'}
+            </h2>
+            <p className="text-xs text-slate-500">
+              {currentPlan
+                ? `Plan Price: ${formatMoney(currentPlan.price, currentPlan.currency)} / ${currentPlan.durationDays} days`
+                : '14-Day Free Trial'}
+            </p>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={() => setActiveTab('plans')}
+              className="px-4 py-2 text-xs font-bold text-[#132B67] dark:text-sky-300 bg-sky-50 dark:bg-sky-950/60 border border-sky-200 dark:border-sky-800 rounded-xl hover:bg-sky-100"
+            >
+              Upgrade Plan
+            </button>
+            <button
+              type="button"
+              onClick={() => setActiveTab('pay')}
+              className="px-4 py-2 text-xs font-bold text-white bg-[#132B67] hover:bg-[#0F2557] rounded-xl"
+            >
+              Top Up Subscription
+            </button>
+          </div>
+        </div>
+
+        <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3 pt-3 border-t border-slate-100 dark:border-slate-800 text-xs">
+          <div>
+            <div className="text-[10px] font-bold uppercase text-slate-400">Current Plan</div>
+            <div className="font-bold text-slate-900 dark:text-white mt-0.5">
+              {tenant.subscriptionPlanName || 'Free Trial'}
+            </div>
+          </div>
+          <div>
+            <div className="text-[10px] font-bold uppercase text-slate-400">Subscription Price</div>
+            <div className="font-bold font-mono-num text-slate-900 dark:text-white mt-0.5">
+              {currentPlan ? formatMoney(currentPlan.price, currentPlan.currency) : 'Free Trial'}
+            </div>
+          </div>
+          <div>
+            <div className="text-[10px] font-bold uppercase text-slate-400">Start Date</div>
+            <div className="font-bold font-mono-num text-slate-900 dark:text-white mt-0.5">
+              {formatDate(tenant.subscriptionStartAt || tenant.createdAt)}
+            </div>
+          </div>
+          <div>
+            <div className="text-[10px] font-bold uppercase text-slate-400">Expiry Date</div>
+            <div className="font-bold font-mono-num text-slate-900 dark:text-white mt-0.5">
+              {formatDate(tenant.subscriptionExpiresAt)}
+            </div>
+          </div>
+          <div>
+            <div className="text-[10px] font-bold uppercase text-slate-400">Remaining Period</div>
+            <div
+              className={`font-extrabold font-mono-num mt-0.5 ${
+                isExpired || daysLeft <= 5 ? 'text-rose-600' : 'text-emerald-700 dark:text-emerald-400'
+              }`}
+            >
+              {isExpired ? '0 days (Expired)' : `${daysLeft} day${daysLeft === 1 ? '' : 's'}`}
+            </div>
+          </div>
+          <div>
+            <div className="text-[10px] font-bold uppercase text-slate-400">Subscription Status</div>
+            <div className="font-bold uppercase text-slate-900 dark:text-white mt-0.5">
+              {isExpired ? 'Expired' : tenant.subscriptionStatus}
+            </div>
+          </div>
+        </div>
+      </div>
+
+      {/* 4 Billing Summary Metric Cards */}
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
         <ErpStatCard
-          label="Current Plan"
-          value={tenant.subscriptionPlanName || 'Trial'}
-          sub={`Start: ${formatDate(tenant.subscriptionStartAt)} · ID: ${tenant.id}`}
-          icon={<CreditCard className="w-5 h-5" />}
+          label="Total Receipts"
+          value={billingMetrics.approvedReceipts.toLocaleString()}
+          sub="Verified & approved payments"
+          icon={<CheckCircle2 className="w-5 h-5" />}
           featured
         />
         <ErpStatCard
-          label="Days Remaining"
-          value={`${daysLeft}d`}
-          sub={`Expires ${formatDateTime(tenant.subscriptionExpiresAt)}`}
-          icon={<CheckCircle2 className="w-5 h-5" />}
-          tone={isExpired || daysLeft <= 5 ? 'rose' : 'emerald'}
-        />
-        <ErpStatCard
-          label="Next Payment Due"
-          value={formatDate(tenant.nextPaymentDueAt || tenant.subscriptionExpiresAt)}
-          sub={currentPlan ? `${formatMoney(currentPlan.price, currentPlan.currency)} / ${currentPlan.durationDays}d` : 'Based on approved expiry date'}
-          icon={<CalendarClock className="w-5 h-5" />}
+          label="Total Subscriptions"
+          value={billingMetrics.totalSubscriptions.toLocaleString()}
+          sub={`${subHistory.length} date record(s) logged`}
+          icon={<CreditCard className="w-5 h-5" />}
           tone="sky"
         />
         <ErpStatCard
-          label="Renewal Submissions"
-          value={payments.length.toLocaleString()}
-          sub={`${subHistory.length} date update(s) · ${tickets.length} ticket(s)`}
-          icon={<LifeBuoy className="w-5 h-5" />}
+          label="Cancelled Subscriptions"
+          value={billingMetrics.cancelledSubs.toLocaleString()}
+          sub="Rejected or cancelled entries"
+          icon={<AlertTriangle className="w-5 h-5" />}
+          tone="rose"
+        />
+        <ErpStatCard
+          label="Pending Invoices"
+          value={billingMetrics.pendingInvoices.toLocaleString()}
+          sub="Awaiting System Admin approval"
+          icon={<CalendarClock className="w-5 h-5" />}
           tone="amber"
         />
       </div>

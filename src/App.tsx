@@ -6,6 +6,7 @@ import {
   Bell,
   BookOpen,
   Calculator,
+  Check,
   ChevronDown,
   ChevronLeft,
   ChevronRight,
@@ -18,8 +19,12 @@ import {
   FlaskConical,
   Globe,
   History,
+  Home,
   KeyRound,
+  Layers,
   LayoutGrid,
+  LifeBuoy,
+  Lock,
   LogOut,
   Mail,
   MapPin,
@@ -125,6 +130,12 @@ import { SubscriptionView } from './modules/SubscriptionView';
 import { SuperAdminView } from './modules/SuperAdminView';
 import { SuppliersView } from './modules/SuppliersView';
 import { PharmacyDispensingView } from './modules/PharmacyDispensingView';
+import { PharmacyDashboardView } from './modules/PharmacyDashboardView';
+import { PharmacyCatalogueView } from './modules/PharmacyCatalogueView';
+import { PharmacyPosView } from './modules/PharmacyPosView';
+import { PharmacyInventoryView } from './modules/PharmacyInventoryView';
+import { PharmacyReportsView } from './modules/PharmacyReportsView';
+import { SupportHelpCenterView } from './modules/SupportHelpCenterView';
 import { PatientsClinicView } from './modules/PatientsClinicView';
 import { LabRadiologyView } from './modules/LabRadiologyView';
 import { DentalClinicView } from './modules/DentalClinicView';
@@ -149,7 +160,11 @@ import {
   listTriageRecords,
   listWards,
 } from './lib/healthcareService';
-import { isHealthcareBusinessType, isHealthcareModuleEnabled } from './lib/industryModules';
+import {
+  isHealthcareBusinessType,
+  isHealthcareModuleEnabled,
+  isRetailPharmacyTenant,
+} from './lib/industryModules';
 import {
   BUSINESS_TYPE_LABELS,
   STAFF_ROLE_LABELS,
@@ -231,6 +246,12 @@ export type ShopModuleId =
   | 'settings'
   | 'migration'
   | 'pharmacy_dispensing'
+  | 'pharmacy_home'
+  | 'pharmacy_pos'
+  | 'pharmacy_catalogue'
+  | 'pharmacy_inventory'
+  | 'pharmacy_reports'
+  | 'support_center'
   | 'patients_clinic'
   | 'laboratory'
   | 'dental_clinic'
@@ -283,6 +304,7 @@ export default function App() {
     staffAccessState,
     retryLoadAccount,
     refreshAccount,
+    changePassword,
     signOut,
   } = useAuth();
   const { language, setLanguage, pick } = useLanguage();
@@ -297,6 +319,12 @@ export default function App() {
   const [joinInvitePreview, setJoinInvitePreview] = useState<StaffInvitePreview | null>(null);
   const [joinInviteBusy, setJoinInviteBusy] = useState(false);
   const [joinInviteMsg, setJoinInviteMsg] = useState<{ type: 'error' | 'success'; text: string } | null>(null);
+  const [changePwdOpen, setChangePwdOpen] = useState(false);
+  const [curPwd, setCurPwd] = useState('');
+  const [newPwd, setNewPwd] = useState('');
+  const [confirmPwd, setConfirmPwd] = useState('');
+  const [pwdBusy, setPwdBusy] = useState(false);
+  const [pwdMsg, setPwdMsg] = useState<{ type: 'error' | 'success'; text: string } | null>(null);
   const [customerBrowseOnly, setCustomerBrowseOnly] = useState(false);
   const [showShopOnboarding, setShowShopOnboarding] = useState(false);
   const [activeTab, setActiveTab] = useState<ShopModuleId>('dashboard');
@@ -304,6 +332,34 @@ export default function App() {
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [collapsedGroups, setCollapsedGroups] = useState<Record<string, boolean>>({});
   const [prefillRecipient, setPrefillRecipient] = useState<PrefillComm | null>(null);
+
+  const handleChangePasswordSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setPwdMsg(null);
+    if (newPwd.length < 6) {
+      setPwdMsg({ type: 'error', text: 'New password must be at least 6 characters long.' });
+      return;
+    }
+    if (newPwd !== confirmPwd) {
+      setPwdMsg({ type: 'error', text: 'New password and confirmation do not match.' });
+      return;
+    }
+    setPwdBusy(true);
+    try {
+      await changePassword(curPwd, newPwd);
+      setCurPwd('');
+      setNewPwd('');
+      setConfirmPwd('');
+      setPwdMsg({ type: 'success', text: 'Password updated successfully.' });
+    } catch (err) {
+      setPwdMsg({
+        type: 'error',
+        text: err instanceof Error ? err.message : 'Unable to update password.',
+      });
+    } finally {
+      setPwdBusy(false);
+    }
+  };
 
   const handleCheckJoinInvite = async () => {
     setJoinInviteMsg(null);
@@ -797,6 +853,9 @@ export default function App() {
         setInsurers(hcInsurers);
         setInsuranceClaims(hcClaims);
         setMedicalServices(hcServices);
+      } else if (isRetailPharmacyTenant(tenant)) {
+        const poList = await safe(listPharmacyPurchaseOrders(tenant.id), []);
+        setPharmacyPOs(poList);
       }
     } finally {
       setLoadingTenantData(false);
@@ -892,8 +951,111 @@ export default function App() {
 
   const totalAlertCount = pendingOrdersCount + overdueFollowUpsCount + (lowStockCount > 0 ? 1 : 0);
 
-  // Grouped Sidebar Menu matching Reference Screenshot
+  const isRetailPharmacy = isRetailPharmacyTenant(tenant);
+
+  const productCostsMap = useMemo(() => {
+    const m: Record<string, ProductCost> = {};
+    for (const c of productCosts) {
+      m[c.productId] = c;
+    }
+    return m;
+  }, [productCosts]);
+
+  // Grouped Sidebar Menu — Dedicated 13-Item Retail Pharmacy Workspace vs Full Supplements/Multi-Industry Menu
   const navGroups = useMemo<NavGroupConfig[]>(() => {
+    if (isRetailPharmacy) {
+      const pharmacyGroups: NavGroupConfig[] = [
+        {
+          id: 'pharmacy_workspace',
+          label: pick('FAMASI', 'PHARMACY'),
+          items: [
+            {
+              id: 'pharmacy_home',
+              label: pick('Nyumbani', 'Home'),
+              icon: <Home className="w-[18px] h-[18px] shrink-0" />,
+              visible: true,
+            },
+            {
+              id: 'dashboard',
+              label: pick('Dashibodi', 'Dashboard'),
+              icon: <LayoutGrid className="w-[18px] h-[18px] shrink-0" />,
+              visible: canViewAdminFinancials || Boolean(permissions.canViewDashboard ?? true),
+            },
+            {
+              id: 'pharmacy_pos',
+              label: 'POS',
+              icon: <ShoppingCart className="w-[18px] h-[18px] shrink-0" />,
+              visible: canViewAdminFinancials || permissions.canManageSales,
+            },
+            {
+              id: 'invoices',
+              label: pick('Proforma', 'Proforma'),
+              icon: <FileText className="w-[18px] h-[18px] shrink-0" />,
+              visible: canViewAdminFinancials || permissions.canManageSales,
+            },
+            {
+              id: 'pharmacy_catalogue',
+              label: pick('Katalogi ya Dawa', 'Catalogue Management'),
+              icon: <Layers className="w-[18px] h-[18px] shrink-0" />,
+              visible: canViewAdminFinancials || permissions.canManageInventory || permissions.canManageSales,
+            },
+            {
+              id: 'customers',
+              label: pick('Wateja', 'Customers'),
+              icon: <User className="w-[18px] h-[18px] shrink-0" />,
+              visible: canViewAdminFinancials || permissions.canManageCustomers || permissions.canManageSales,
+            },
+            {
+              id: 'pharmacy_inventory',
+              label: pick('Usimamizi wa Stoo', 'Inventory Management'),
+              icon: <Package className="w-[18px] h-[18px] shrink-0" />,
+              visible: canViewAdminFinancials || permissions.canManageInventory,
+            },
+            {
+              id: 'orders',
+              label: pick('Oda za Mtandaoni', 'Online Orders'),
+              icon: <ClipboardList className="w-[18px] h-[18px] shrink-0" />,
+              visible: canViewAdminFinancials || Boolean(permissions.canManageOrders) || permissions.canManageSales,
+              badge: pendingOrdersCount || undefined,
+            },
+            {
+              id: 'pharmacy_reports',
+              label: pick('Ripoti', 'Reports'),
+              icon: <BarChart3 className="w-[18px] h-[18px] shrink-0" />,
+              visible: canViewAdminFinancials || permissions.canViewReports,
+            },
+            {
+              id: 'expenses',
+              label: pick('Matumizi', 'Track Expenses'),
+              icon: <Receipt className="w-[18px] h-[18px] shrink-0" />,
+              visible: canViewAdminFinancials || permissions.canManageExpenses,
+            },
+            {
+              id: 'support_center',
+              label: pick('Msaada na Mafunzo', 'Support and Help Center'),
+              icon: <LifeBuoy className="w-[18px] h-[18px] shrink-0" />,
+              visible: true,
+            },
+            {
+              id: 'subscription',
+              label: pick('Malipo na Usajili', 'Billing and Subscription'),
+              icon: <CreditCard className="w-[18px] h-[18px] shrink-0" />,
+              visible: true,
+            },
+            {
+              id: 'settings',
+              label: pick('Mipangilio', 'Settings'),
+              icon: <Settings className="w-[18px] h-[18px] shrink-0" />,
+              visible: canViewAdminFinancials,
+            },
+          ],
+        },
+      ];
+      return pharmacyGroups
+        .map((g) => ({ ...g, items: g.items.filter((i) => i.visible) }))
+        .filter((g) => g.items.length > 0);
+    }
+
     const groups: NavGroupConfig[] = [
       {
         id: 'overview',
@@ -1122,6 +1284,12 @@ export default function App() {
             visible: true,
           },
           {
+            id: 'support_center',
+            label: 'Support & Help',
+            icon: <LifeBuoy className="w-4 h-4 shrink-0" />,
+            visible: true,
+          },
+          {
             id: 'sms_settings',
             label: 'SMS API Settings',
             icon: <KeyRound className="w-4 h-4 shrink-0" />,
@@ -1146,6 +1314,7 @@ export default function App() {
       .map((g) => ({ ...g, items: g.items.filter((i) => i.visible) }))
       .filter((g) => g.items.length > 0);
   }, [
+    isRetailPharmacy,
     tenant,
     canViewAdminFinancials,
     permissions,
@@ -2112,11 +2281,97 @@ export default function App() {
               </button>
 
               {profileOpen && (
-                <div className="absolute right-0 top-full mt-2 w-56 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-xl shadow-lg p-2 z-50 text-xs space-y-1">
+                <div className="absolute right-0 top-full mt-2 w-64 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-xl shadow-lg p-2 z-50 text-xs space-y-1">
                   <div className="px-2.5 py-2 border-b border-slate-100 dark:border-slate-800">
                     <div className="font-bold text-slate-900 dark:text-white truncate">{displayName}</div>
                     <div className="text-slate-500 dark:text-slate-400 truncate">{firebaseUser.email}</div>
                   </div>
+
+                  {/* Assigned Workspaces (strictly restricted to authorizedShops) */}
+                  {authorizedShops.length > 0 && (
+                    <div className="border-b border-slate-100 dark:border-slate-800 pb-1.5 space-y-1">
+                      <div className="px-2.5 pt-1 text-[10px] font-bold uppercase tracking-wider text-slate-400 flex items-center justify-between">
+                        <span>Workspaces</span>
+                        <span>{authorizedShops.length}</span>
+                      </div>
+                      {authorizedShops.map((shop) => {
+                        const isCurrent = tenant?.id === shop.tenantId;
+                        return (
+                          <button
+                            key={shop.tenantId}
+                            type="button"
+                            disabled={isCurrent}
+                            onClick={async () => {
+                              setProfileOpen(false);
+                              await switchShop(shop.tenantId);
+                              setMode('shop');
+                              setActiveTab('dashboard');
+                            }}
+                            className={`w-full text-left px-2.5 py-1.5 rounded-lg flex items-center justify-between gap-2 text-xs ${
+                              isCurrent
+                                ? 'bg-sky-50 dark:bg-sky-950/50 text-[#132B67] dark:text-sky-300 font-bold'
+                                : 'hover:bg-slate-50 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-200'
+                            }`}
+                          >
+                            <span className="truncate flex items-center gap-1.5">
+                              {isCurrent && <Check className="w-3.5 h-3.5 shrink-0 text-emerald-600" />}
+                              <span className="truncate">{shop.tenantName}</span>
+                            </span>
+                            <span className="text-[10px] uppercase text-slate-400 shrink-0">
+                              {shop.accessRole === 'shop_owner' ? 'Owner' : shop.staffRole || 'Staff'}
+                            </span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  )}
+
+                  {/* Change Password */}
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setProfileOpen(false);
+                      setPwdMsg(null);
+                      setChangePwdOpen(true);
+                    }}
+                    className="w-full text-left px-2.5 py-2 rounded-lg hover:bg-slate-50 dark:hover:bg-slate-800 flex items-center gap-2"
+                  >
+                    <Lock className="w-3.5 h-3.5 text-slate-500" />
+                    Change Password
+                  </button>
+
+                  {/* Language Switcher inside Profile Menu */}
+                  <div className="px-2.5 py-1.5 flex items-center justify-between gap-2">
+                    <span className="flex items-center gap-2 text-slate-700 dark:text-slate-300">
+                      <Globe className="w-3.5 h-3.5 text-slate-500" />
+                      Language
+                    </span>
+                    <div className="inline-flex rounded-lg border border-slate-200 dark:border-slate-700 overflow-hidden text-[10px] font-bold">
+                      <button
+                        type="button"
+                        onClick={() => setLanguage('en')}
+                        className={`px-2 py-0.5 ${
+                          language === 'en'
+                            ? 'bg-[#132B67] text-white'
+                            : 'bg-white dark:bg-slate-900 text-slate-600 dark:text-slate-300'
+                        }`}
+                      >
+                        EN
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setLanguage('sw')}
+                        className={`px-2 py-0.5 ${
+                          language === 'sw'
+                            ? 'bg-[#132B67] text-white'
+                            : 'bg-white dark:bg-slate-900 text-slate-600 dark:text-slate-300'
+                        }`}
+                      >
+                        SW
+                      </button>
+                    </div>
+                  </div>
+
                   <button
                     type="button"
                     onClick={() => setDarkMode((d) => !d)}
@@ -2156,41 +2411,8 @@ export default function App() {
                       className="w-full text-left px-2.5 py-2 rounded-lg hover:bg-slate-50 dark:hover:bg-slate-800 flex items-center gap-2"
                     >
                       <CreditCard className="w-3.5 h-3.5 text-slate-500" />
-                      Subscription
+                      Billing &amp; Subscription
                     </button>
-                  )}
-                  {authorizedShops.length > 1 && (
-                    <div className="border-t border-slate-100 dark:border-slate-800 pt-1.5 mt-1 space-y-1">
-                      <div className="px-2.5 text-[10px] font-bold uppercase tracking-wider text-slate-400">
-                        Switch Shop ({authorizedShops.length})
-                      </div>
-                      {authorizedShops.map((shop) => {
-                        const isCurrent = tenant?.id === shop.tenantId;
-                        return (
-                          <button
-                            key={shop.tenantId}
-                            type="button"
-                            disabled={isCurrent}
-                            onClick={async () => {
-                              setProfileOpen(false);
-                              await switchShop(shop.tenantId);
-                              setMode('shop');
-                              setActiveTab('dashboard');
-                            }}
-                            className={`w-full text-left px-2.5 py-1.5 rounded-lg flex items-center justify-between gap-2 text-xs ${
-                              isCurrent
-                                ? 'bg-sky-50 dark:bg-sky-950/50 text-[#132B67] dark:text-sky-300 font-bold'
-                                : 'hover:bg-slate-50 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-200'
-                            }`}
-                          >
-                            <span className="truncate">{shop.tenantName}</span>
-                            <span className="text-[10px] uppercase text-slate-400 shrink-0">
-                              {shop.accessRole === 'shop_owner' ? 'Owner' : shop.staffRole || 'Staff'}
-                            </span>
-                          </button>
-                        );
-                      })}
-                    </div>
                   )}
                   <button
                     type="button"
@@ -2221,10 +2443,10 @@ export default function App() {
                   <button
                     type="button"
                     onClick={handleSignOutToHome}
-                    className="w-full text-left px-2.5 py-2 rounded-lg hover:bg-rose-50 dark:hover:bg-rose-950/30 text-rose-600 dark:text-rose-400 flex items-center gap-2 font-medium"
+                    className="w-full text-left px-2.5 py-2 rounded-lg hover:bg-rose-50 dark:hover:bg-rose-950/30 text-rose-600 dark:text-rose-400 flex items-center gap-2 font-medium border-t border-slate-100 dark:border-slate-800 mt-1 pt-2"
                   >
                     <LogOut className="w-3.5 h-3.5" />
-                    Sign out
+                    Log Out
                   </button>
                 </div>
               )}
@@ -2378,8 +2600,29 @@ export default function App() {
             )}
           </nav>
 
-          {/* Pinned Bottom Controls: Sign out + Collapse menu */}
-          <div className="p-3 border-t border-slate-200/80 dark:border-slate-800 space-y-1">
+          {/* Pinned Bottom Controls: Upgrade Your Plan Card + Sign out + Collapse menu */}
+          <div className="p-3 border-t border-slate-200/80 dark:border-slate-800 space-y-2">
+            {mode === 'shop' && tenant && !sidebarCollapsed && (
+              <div className="p-3 rounded-xl bg-[linear-gradient(145deg,#0B1F52_0%,#132B67_60%,#164B8A_100%)] text-white space-y-1.5 shadow-xs">
+                <div className="text-[11px] font-extrabold tracking-tight">Upgrade Your Plan</div>
+                <div className="text-[10.5px] text-sky-100/90 leading-snug">
+                  You are on{' '}
+                  <strong className="text-white">
+                    {tenant.subscriptionPlanName ||
+                      (tenant.subscriptionStatus === 'trial' ? 'Free Trial' : 'Standard Plan')}
+                  </strong>
+                  . Upgrade to unlock more features.
+                </div>
+                <button
+                  type="button"
+                  onClick={() => handleNavigate('subscription')}
+                  className="w-full mt-1 py-1.5 px-2.5 text-[11px] font-bold text-[#0B1F52] bg-white hover:bg-sky-50 rounded-lg transition-colors"
+                >
+                  Upgrade Plan
+                </button>
+              </div>
+            )}
+
             <button
               type="button"
               onClick={handleSignOutToHome}
@@ -2448,7 +2691,33 @@ export default function App() {
 
             {mode === 'shop' && tenant && (
               <>
-                {activeTab === 'dashboard' && (
+                {activeTab === 'pharmacy_home' && (
+                  <PharmacyDashboardView
+                    mode="home"
+                    tenant={tenant}
+                    sales={sales}
+                    orders={orders}
+                    products={products}
+                    customers={customers}
+                    expenses={expenses}
+                    onNavigate={(tab) => handleNavigate(tab as ShopModuleId)}
+                  />
+                )}
+
+                {activeTab === 'dashboard' && isRetailPharmacy && (
+                  <PharmacyDashboardView
+                    mode="dashboard"
+                    tenant={tenant}
+                    sales={sales}
+                    orders={orders}
+                    products={products}
+                    customers={customers}
+                    expenses={expenses}
+                    onNavigate={(tab) => handleNavigate(tab as ShopModuleId)}
+                  />
+                )}
+
+                {activeTab === 'dashboard' && !isRetailPharmacy && (
                   <DashboardView
                     tenant={tenant}
                     userDisplayName={displayName}
@@ -2905,6 +3174,71 @@ export default function App() {
                   />
                 )}
 
+                {activeTab === 'pharmacy_pos' && (
+                  <PharmacyPosView
+                    tenant={tenant}
+                    settings={settings}
+                    products={products}
+                    productCosts={productCostsMap}
+                    customers={customers}
+                    sales={sales}
+                    canWrite={!isSubscriptionExpired && (canViewAdminFinancials || permissions.canManageSales)}
+                    isOwner={canViewAdminFinancials}
+                    canDiscount={canViewAdminFinancials}
+                    readOnlyReason={readOnlyReason}
+                    onRefresh={loadTenantData}
+                  />
+                )}
+
+                {activeTab === 'pharmacy_catalogue' && (
+                  <PharmacyCatalogueView
+                    tenant={tenant}
+                    products={products}
+                    productCosts={productCosts}
+                    canWrite={!isSubscriptionExpired && (canViewAdminFinancials || permissions.canManageInventory)}
+                    isOwner={canViewAdminFinancials}
+                    readOnlyReason={readOnlyReason}
+                    onRefresh={loadTenantData}
+                  />
+                )}
+
+                {activeTab === 'pharmacy_inventory' && (
+                  <PharmacyInventoryView
+                    tenant={tenant}
+                    products={products}
+                    productCosts={productCostsMap}
+                    movements={movements}
+                    suppliers={suppliers}
+                    purchaseOrders={pharmacyPOs}
+                    canWrite={!isSubscriptionExpired && (canViewAdminFinancials || permissions.canManageInventory)}
+                    isOwner={canViewAdminFinancials}
+                    readOnlyReason={readOnlyReason}
+                    onRefresh={loadTenantData}
+                  />
+                )}
+
+                {activeTab === 'pharmacy_reports' && (
+                  <PharmacyReportsView
+                    tenant={tenant}
+                    products={products}
+                    productCosts={productCostsMap}
+                    sales={sales}
+                    orders={orders}
+                    expenses={expenses}
+                    movements={movements}
+                    isOwner={canViewAdminFinancials}
+                  />
+                )}
+
+                {activeTab === 'support_center' && (
+                  <SupportHelpCenterView
+                    tenant={tenant}
+                    tickets={tickets}
+                    language={language}
+                    onRefresh={loadTenantData}
+                  />
+                )}
+
                 {activeTab === 'subscription' && (
                   <SubscriptionView
                     tenant={tenant}
@@ -3013,6 +3347,91 @@ export default function App() {
                   className="px-4 py-2 text-xs font-semibold text-white bg-[#132B67] hover:bg-[#0F2557] rounded-xl"
                 >
                   {joinInviteBusy ? 'Joining...' : 'Accept & Switch to Shop'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* Change Password Modal */}
+      {changePwdOpen && (
+        <div className="fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-4">
+          <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-2xl w-full max-w-md shadow-2xl p-6 space-y-4">
+            <div className="flex items-center justify-between">
+              <h3 className="text-base font-bold text-slate-900 dark:text-white inline-flex items-center gap-2">
+                <Lock className="w-4 h-4 text-[#132B67] dark:text-sky-400" />
+                Change Account Password
+              </h3>
+              <button
+                type="button"
+                onClick={() => setChangePwdOpen(false)}
+                className="text-slate-400 hover:text-slate-700"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+            <p className="text-xs text-slate-500">
+              Update the password for <strong>{firebaseUser.email}</strong>. You will remain signed in.
+            </p>
+            {pwdMsg && (
+              <div
+                className={`p-3 rounded-xl text-xs border ${
+                  pwdMsg.type === 'success'
+                    ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
+                    : 'bg-rose-50 border-rose-200 text-rose-700'
+                }`}
+              >
+                {pwdMsg.text}
+              </div>
+            )}
+            <form onSubmit={handleChangePasswordSubmit} className="space-y-3">
+              <div>
+                <label className="block text-xs font-semibold mb-1">Current Password *</label>
+                <input
+                  type="password"
+                  required
+                  value={curPwd}
+                  onChange={(e) => setCurPwd(e.target.value)}
+                  className="w-full px-3 py-2 text-sm bg-slate-50 dark:bg-slate-800 border border-slate-300 dark:border-slate-700 rounded-xl"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-semibold mb-1">New Password (min 6 chars) *</label>
+                <input
+                  type="password"
+                  required
+                  minLength={6}
+                  value={newPwd}
+                  onChange={(e) => setNewPwd(e.target.value)}
+                  className="w-full px-3 py-2 text-sm bg-slate-50 dark:bg-slate-800 border border-slate-300 dark:border-slate-700 rounded-xl"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-semibold mb-1">Confirm New Password *</label>
+                <input
+                  type="password"
+                  required
+                  minLength={6}
+                  value={confirmPwd}
+                  onChange={(e) => setConfirmPwd(e.target.value)}
+                  className="w-full px-3 py-2 text-sm bg-slate-50 dark:bg-slate-800 border border-slate-300 dark:border-slate-700 rounded-xl"
+                />
+              </div>
+              <div className="flex justify-end gap-2 pt-2">
+                <button
+                  type="button"
+                  onClick={() => setChangePwdOpen(false)}
+                  className="px-4 py-2 text-xs font-semibold text-slate-600 rounded-xl"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={pwdBusy}
+                  className="px-4 py-2 text-xs font-semibold text-white bg-[#132B67] hover:bg-[#0F2557] disabled:opacity-50 rounded-xl"
+                >
+                  {pwdBusy ? 'Updating...' : 'Update Password'}
                 </button>
               </div>
             </form>

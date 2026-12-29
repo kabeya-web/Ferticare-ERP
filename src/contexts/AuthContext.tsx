@@ -1,12 +1,15 @@
 import React, { createContext, useCallback, useContext, useEffect, useRef, useState } from 'react';
 import {
   createUserWithEmailAndPassword,
+  EmailAuthProvider,
   onAuthStateChanged,
+  reauthenticateWithCredential,
   sendEmailVerification,
   sendPasswordResetEmail,
   signInWithEmailAndPassword,
   signInWithPopup,
   signOut as firebaseSignOut,
+  updatePassword,
   updateProfile,
   type User,
 } from 'firebase/auth';
@@ -28,6 +31,7 @@ import {
 import { clampStr, isTimestampExpired, maskEmailAddress, normalizeLoginPhone } from '../lib/format';
 import {
   FIELD_LIMITS,
+  type BusinessType,
   type Employee,
   type OwnershipTransferRequest,
   type StaffPermissions,
@@ -107,7 +111,9 @@ interface AuthContextValue {
     displayName: string;
     phone: string;
     role: 'shop_owner' | 'shop_staff' | 'customer';
+    businessType?: BusinessType;
   }) => Promise<void>;
+  changePassword: (currentPassword: string, newPassword: string) => Promise<void>;
   sendResetPassword: (email: string) => Promise<void>;
   sendPasswordResetByIdentifier: (
     identifier: string
@@ -233,6 +239,17 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       setContextResolvedForUid(user.uid);
       setLoadingContext(false);
       return;
+    }
+
+    // CRITICAL FIX: Ensure the Firebase JWT ID token actually carries email_verified == true
+    // before running any Firestore queries (prevents Missing or insufficient permissions after verification).
+    try {
+      const tokenResult = await user.getIdTokenResult();
+      if (tokenResult?.claims?.email_verified !== true) {
+        await user.getIdToken(true);
+      }
+    } catch {
+      await user.getIdToken(true).catch(() => {});
     }
 
     try {
@@ -545,6 +562,8 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       setContextError(null);
       setContextResolvedForUid(null);
       await auth.currentUser.reload();
+      // Force-refresh ID token so Firestore rules receive updated email_verified & auth claims immediately
+      await auth.currentUser.getIdToken(true).catch(() => {});
       setFirebaseUser(auth.currentUser);
       await loadAccountState(auth.currentUser);
     }
@@ -601,6 +620,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     displayName: string;
     phone: string;
     role: 'shop_owner' | 'shop_staff' | 'customer';
+    businessType?: BusinessType;
   }) => {
     const rawPhone = params.phone.trim();
     const normalizedPhone = rawPhone ? normalizeLoginPhone(rawPhone) : '';
@@ -620,7 +640,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
     const cred = await createUserWithEmailAndPassword(auth, params.email.trim(), params.password);
     await updateProfile(cred.user, { displayName: params.displayName.trim() });
-    // Persist the chosen registration role & phone so they are preserved once email verification finishes
+    // Persist the chosen registration role, phone & businessType so they are preserved once email verification finishes
     try {
       localStorage.setItem(
         `${PENDING_REG_INTENT_PREFIX}${cred.user.uid}`,
@@ -628,6 +648,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
           role: params.role,
           phone: normalizedPhone || rawPhone,
           displayName: params.displayName.trim(),
+          businessType: params.businessType || 'pharmacy',
         })
       );
     } catch {
@@ -635,6 +656,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     }
     await sendEmailVerification(cred.user);
     if (cred.user.emailVerified) {
+      await cred.user.getIdToken(true).catch(() => {});
       await setDoc(doc(db, 'users', cred.user.uid), {
         uid: cred.user.uid,
         email: clampStr(params.email.trim(), FIELD_LIMITS.EMAIL_MAX),
@@ -649,6 +671,29 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         await syncPhoneLoginIndex(cred.user.uid, params.email.trim(), normalizedPhone).catch(() => {});
       }
     }
+  };
+
+  const changePassword = async (currentPassword: string, newPassword: string) => {
+    const user = auth.currentUser;
+    if (!user || !user.email) {
+      throw new Error('You must be signed in with an email account to change your password.');
+    }
+    if (newPassword.length < 6) {
+      throw new Error('New password must be at least 6 characters long.');
+    }
+    const hasPasswordProvider = user.providerData.some((p) => p.providerId === 'password');
+    if (!hasPasswordProvider) {
+      await sendPasswordResetEmail(auth, user.email);
+      throw new Error(
+        `Your account uses Google Sign-In. We sent a password setup link to ${user.email} so you can also sign in with email & password.`
+      );
+    }
+    if (!currentPassword.trim()) {
+      throw new Error('Please enter your current password.');
+    }
+    const credential = EmailAuthProvider.credential(user.email, currentPassword);
+    await reauthenticateWithCredential(user, credential);
+    await updatePassword(user, newPassword);
   };
 
   const sendResetPassword = async (email: string) => {
@@ -856,6 +901,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         signInEmail,
         signInWithEmailOrPhone,
         registerEmail,
+        changePassword,
         sendResetPassword,
         sendPasswordResetByIdentifier,
         resendVerificationEmail,

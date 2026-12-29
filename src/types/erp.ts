@@ -530,6 +530,9 @@ export interface Product {
   packaging?: string;
   category: string;
   description: string;
+  intendedUse?: string;
+  dosageInfo?: string;
+  precautions?: string;
   imageUrl?: string;
   /** Note: For non-admin staff, authoritative buying price lives in /productCosts (admin-only). */
   purchasePrice: number;
@@ -544,6 +547,9 @@ export interface Product {
   supplierName?: string;
   unit: string;
   isPublic: boolean;
+  isVisible?: boolean;
+  isMapped?: boolean;
+  mappedCatalogCode?: string;
   requiresPrescription?: boolean;
   hideWhenOutOfStock?: boolean;
   showOutOfStock?: boolean;
@@ -577,6 +583,9 @@ export interface PublicProduct {
   packaging: string;
   category: string;
   description: string;
+  intendedUse?: string;
+  dosageInfo?: string;
+  precautions?: string;
   imageUrl: string;
   sellingPrice: number;
   currency: string;
@@ -587,19 +596,132 @@ export interface PublicProduct {
   updatedAt: Timestamp | null;
 }
 
+export type StockMovementType =
+  | 'in'
+  | 'out'
+  | 'adjustment'
+  | 'sale'
+  | 'return'
+  | 'transfer_in'
+  | 'transfer_out'
+  | 'stock_take'
+  | 'loss'
+  | 'damage'
+  | 'expiry';
+
 export interface StockMovement {
   id: string;
   tenantId: string;
   productId: string;
   productName: string;
-  type: 'in' | 'out' | 'adjustment' | 'sale' | 'return';
+  type: StockMovementType;
   quantityChange: number;
   previousStock: number;
   newStock: number;
   reason: string;
+  batchNumber?: string;
+  expiryDate?: string;
+  unitCost?: number;
+  referenceId?: string;
+  destinationShop?: string;
   performedBy: string;
   performedByName: string;
   createdAt: Timestamp | null;
+}
+
+export interface StockTransferItem {
+  productId: string;
+  productName: string;
+  sku: string;
+  quantity: number;
+  batchNumber?: string;
+  expiryDate?: string;
+}
+
+export interface StockTransfer {
+  id: string;
+  tenantId: string;
+  transferNumber: string;
+  direction: 'outgoing' | 'incoming';
+  sourceLocation: string;
+  destinationLocation: string;
+  items: StockTransferItem[];
+  status: 'pending' | 'approved' | 'completed' | 'rejected' | 'cancelled';
+  notes: string;
+  approvedByUid?: string;
+  approvedByName?: string;
+  approvedAtIso?: string;
+  createdByUid: string;
+  createdByName: string;
+  createdAt: Timestamp | null;
+  updatedAt: Timestamp | null;
+}
+
+export interface StockTakeItem {
+  productId: string;
+  productName: string;
+  sku: string;
+  systemQty: number;
+  countedQty: number;
+  varianceQty: number;
+  unitPrice: number;
+  varianceValue: number;
+}
+
+export interface StockTake {
+  id: string;
+  tenantId: string;
+  referenceNumber: string;
+  takeDate: string;
+  items: StockTakeItem[];
+  totalItemsCounted: number;
+  totalVarianceQty: number;
+  totalVarianceValue?: number;
+  status: 'draft' | 'completed';
+  notes: string;
+  createdByUid: string;
+  createdByName: string;
+  createdAt: Timestamp | null;
+  updatedAt: Timestamp | null;
+}
+
+export interface PreOrderItem {
+  id: string;
+  tenantId: string;
+  productId?: string;
+  medicineName: string;
+  genericName?: string;
+  strength?: string;
+  requestedQty: number;
+  estimatedPrice?: number;
+  depositPaid?: number;
+  customerId?: string;
+  customerName: string;
+  customerPhone: string;
+  expectedDate?: string;
+  status: 'pending' | 'ordered' | 'arrived' | 'notified' | 'fulfilled' | 'cancelled';
+  notes: string;
+  createdByUid: string;
+  createdByName: string;
+  createdAt: Timestamp | null;
+  updatedAt: Timestamp | null;
+}
+
+export interface PettyCashEntry {
+  id: string;
+  tenantId: string;
+  entryType: 'top_up' | 'disbursement' | 'return';
+  title: string;
+  category: string;
+  amount: number;
+  entryDate: string;
+  receiptRef?: string;
+  notes: string;
+  status: 'active' | 'voided';
+  recordedByUid: string;
+  recordedByName: string;
+  createdAt: Timestamp | null;
+  updatedAt: Timestamp | null;
 }
 
 export interface Customer {
@@ -1148,16 +1270,25 @@ export interface AuditLog {
   createdAt: Timestamp | null;
 }
 
+export type SupportTicketCategory =
+  | 'question'
+  | 'complaint'
+  | 'suggestion'
+  | 'technical_issue'
+  | 'billing'
+  | 'other';
+
 export interface SupportTicket {
   id: string;
   tenantId: string;
   tenantName: string;
   submittedByUid: string;
   submittedByEmail: string;
+  category?: SupportTicketCategory;
   subject: string;
   message: string;
   priority: 'low' | 'medium' | 'high';
-  status: 'open' | 'in_progress' | 'resolved';
+  status: 'open' | 'in_progress' | 'resolved' | 'closed';
   adminReply: string;
   createdAt: Timestamp | null;
   updatedAt: Timestamp | null;

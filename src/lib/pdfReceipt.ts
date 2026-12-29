@@ -118,6 +118,65 @@ function renderLinesToPdfBlob(lines: PdfLine[]): Blob {
   return new Blob([pdf], { type: 'application/pdf' });
 }
 
+function renderThermalLinesToPdfBlob(lines: PdfLine[], widthPt = 226): Blob {
+  // Standardized 80mm thermal roll width (226 pt) with dynamic content-driven height
+  const marginX = 10;
+  let totalHeight = 28;
+  for (const row of lines) {
+    const size = row.size || 7.5;
+    totalHeight += size + 3.2;
+  }
+  const pageHeight = Math.max(240, Math.ceil(totalHeight + 16));
+
+  const ops: string[] = [];
+  let y = pageHeight - 18;
+  for (const row of lines) {
+    const size = row.size || 7.5;
+    const step = size + 3.2;
+    const font = row.bold ? '/F2' : '/F1';
+    const x = marginX + (row.indent || 0);
+    ops.push(`BT ${font} ${size} Tf ${x} ${y.toFixed(1)} Td (${escapePdfText(row.text)}) Tj ET`);
+    y -= step;
+  }
+
+  const stream = ops.join('\n');
+  const objects = [
+    '1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj',
+    '2 0 obj << /Type /Pages /Kids [5 0 R] /Count 1 >> endobj',
+    '3 0 obj << /Type /Font /Subtype /Type1 /BaseFont /Courier >> endobj',
+    '4 0 obj << /Type /Font /Subtype /Type1 /BaseFont /Courier-Bold >> endobj',
+    `5 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 ${widthPt} ${pageHeight}] /Resources << /Font << /F1 3 0 R /F2 4 0 R >> >> /Contents 6 0 R >> endobj`,
+    `6 0 obj << /Length ${stream.length} >> stream\n${stream}\nendstream endobj`,
+  ];
+
+  let pdf = '%PDF-1.4\n';
+  const offsets: number[] = [0];
+  for (const obj of objects) {
+    offsets.push(pdf.length);
+    pdf += obj + '\n';
+  }
+  const xrefStart = pdf.length;
+  pdf += `xref\n0 ${objects.length + 1}\n0000000000 65535 f \n`;
+  for (let i = 1; i <= objects.length; i++) {
+    pdf += `${String(offsets[i]).padStart(10, '0')} 00000 n \n`;
+  }
+  pdf += `trailer << /Size ${objects.length + 1} /Root 1 0 R >>\nstartxref\n${xrefStart}\n%%EOF`;
+
+  return new Blob([pdf], { type: 'application/pdf' });
+}
+
+function padPair(left: string, right: string, width = 38): string {
+  const cleanL = left.slice(0, Math.max(4, width - right.length - 1));
+  const spaces = Math.max(1, width - cleanL.length - right.length);
+  return `${cleanL}${' '.repeat(spaces)}${right}`;
+}
+
+function centerLine(text: string, width = 38): string {
+  if (text.length >= width) return text.slice(0, width);
+  const pad = Math.floor((width - text.length) / 2);
+  return `${' '.repeat(pad)}${text}`;
+}
+
 function triggerPdfDownload(blob: Blob, filename: string): void {
   const url = URL.createObjectURL(blob);
   const a = document.createElement('a');
@@ -130,8 +189,9 @@ function triggerPdfDownload(blob: Blob, filename: string): void {
 }
 
 /**
- * Generates a clean, valid PDF 1.4 Customer Receipt without external dependencies or popups.
+ * Generates a standardized 80mm EFD-style Thermal PDF Receipt (dynamic height, NOT A4).
  * Strictly customer-safe: NEVER includes buying prices, cost of goods, or profit.
+ * Includes explicit non-TRA disclaimer.
  */
 export function buildSaleReceiptPdfBlob(
   sale: Sale,
@@ -140,87 +200,101 @@ export function buildSaleReceiptPdfBlob(
   customerPhone?: string
 ): Blob {
   const cur = tenant.currency || 'TZS';
+  const W = 38;
+  const sep = '-'.repeat(W);
+  const dsep = '='.repeat(W);
   const lines: PdfLine[] = [];
 
-  lines.push({ text: tenant.name.toUpperCase(), bold: true, size: 15 });
-  if (tenant.tagline) lines.push({ text: tenant.tagline, size: 9 });
-  const contactLine = [tenant.phone, tenant.address].filter(Boolean).join(' | ');
-  if (contactLine) lines.push({ text: contactLine, size: 9 });
-  lines.push({ text: '--------------------------------------------------------------------------', size: 9 });
-  lines.push({ text: 'SALES RECEIPT', bold: true, size: 12 });
-  lines.push({ text: `Receipt No : ${sale.receiptNumber}`, bold: true, size: 10 });
-  lines.push({ text: `Date       : ${sale.saleDate}`, size: 10 });
-  lines.push({ text: `Customer   : ${sale.customerName}${customerPhone ? ` (${customerPhone})` : ''}`, size: 10 });
-  lines.push({ text: `Status     : ${SALE_STATUS_LABELS[sale.status] || sale.status}`, size: 10 });
-  if (sale.fulfilmentType || sale.deliveryInfo) {
-    lines.push({
-      text: `Fulfilment : ${sale.fulfilmentType === 'delivery' ? 'Delivery' : 'Collection'}${sale.deliveryInfo ? ` - ${sale.deliveryInfo}` : ''}`,
-      size: 10,
-    });
+  for (const l of wrapLine(tenant.name.toUpperCase(), W)) {
+    lines.push({ text: centerLine(l, W), bold: true, size: 8.5 });
   }
-  lines.push({ text: '--------------------------------------------------------------------------', size: 9 });
-  lines.push({ text: 'ITEMS PURCHASED', bold: true, size: 10 });
+  if (tenant.tagline) {
+    for (const l of wrapLine(tenant.tagline, W)) {
+      lines.push({ text: centerLine(l, W), size: 7 });
+    }
+  }
+  if (tenant.address) {
+    for (const l of wrapLine(tenant.address, W)) {
+      lines.push({ text: centerLine(l, W), size: 7 });
+    }
+  }
+  if (tenant.phone) {
+    lines.push({ text: centerLine(`TEL: ${tenant.phone}`, W), size: 7 });
+  }
+  lines.push({ text: dsep, size: 7.5 });
+  lines.push({ text: centerLine('*** SALES RECEIPT ***', W), bold: true, size: 8 });
+  lines.push({ text: sep, size: 7.5 });
+  lines.push({ text: padPair('RECEIPT NO:', sale.receiptNumber, W), bold: true, size: 7.5 });
+  lines.push({ text: padPair('DATE:', sale.saleDate, W), size: 7.5 });
+  lines.push({ text: padPair('CUSTOMER:', sale.customerName || 'Walk-in', W), size: 7.5 });
+  if (customerPhone || sale.customerPhone) {
+    lines.push({ text: padPair('PHONE:', customerPhone || sale.customerPhone || '', W), size: 7.5 });
+  }
+  lines.push({ text: padPair('CASHIER:', sale.soldByName || 'Staff', W), size: 7.5 });
+  lines.push({ text: sep, size: 7.5 });
+  lines.push({ text: padPair('ITEM / QTY x PRICE', 'AMOUNT', W), bold: true, size: 7.5 });
+  lines.push({ text: sep, size: 7.5 });
 
   if (sale.itemsDescription && sale.items.length <= 1 && sale.items[0]?.sku === 'HIST') {
-    for (const wrapped of wrapLine(sale.itemsDescription, 72)) {
-      lines.push({ text: wrapped, size: 9, indent: 6 });
+    for (const wrapped of wrapLine(sale.itemsDescription, W)) {
+      lines.push({ text: wrapped, size: 7.5 });
     }
-    lines.push({ text: `Total Amount: ${formatMoney(sale.totalAmount, cur)}`, bold: true, size: 10, indent: 6 });
   } else {
     for (const item of sale.items) {
-      const label = `${item.name}  x${item.qty}  @ ${formatMoney(item.unitPrice, cur)}  =  ${formatMoney(item.total, cur)}`;
-      for (const wrapped of wrapLine(label, 74)) {
-        lines.push({ text: wrapped, size: 9, indent: 6 });
+      for (const wrapped of wrapLine(item.name, W)) {
+        lines.push({ text: wrapped, bold: true, size: 7.5 });
       }
-    }
-  }
-
-  lines.push({ text: '--------------------------------------------------------------------------', size: 9 });
-  lines.push({ text: `Subtotal       : ${formatMoney(sale.subtotal, cur)}`, size: 10 });
-  if (sale.discount > 0) {
-    lines.push({ text: `Discount       : -${formatMoney(sale.discount, cur)}`, size: 10 });
-  }
-  if (sale.vatEnabled && (sale.vatAmount || 0) > 0) {
-    const modeLabel = sale.vatMode === 'inclusive' ? 'incl.' : 'excl.';
-    lines.push({
-      text: `VAT (${sale.vatRate || 18}% ${modeLabel}): ${formatMoney(sale.vatAmount || 0, cur)}`,
-      size: 10,
-    });
-  }
-  lines.push({ text: `TOTAL          : ${formatMoney(sale.totalAmount, cur)}`, bold: true, size: 11 });
-  lines.push({ text: `Amount Paid    : ${formatMoney(sale.amountPaid, cur)}`, size: 10 });
-  lines.push({
-    text: `Balance Due    : ${sale.balanceDue > 0 ? formatMoney(sale.balanceDue, cur) : 'PAID IN FULL'}`,
-    bold: sale.balanceDue > 0,
-    size: 10,
-  });
-
-  if (Array.isArray(sale.payments) && sale.payments.length > 0) {
-    lines.push({ text: '--------------------------------------------------------------------------', size: 9 });
-    lines.push({ text: 'PAYMENT HISTORY', bold: true, size: 10 });
-    for (const p of sale.payments.slice(0, 8)) {
       lines.push({
-        text: `${p.paidAt.slice(0, 10)} | ${p.method.replace('_', ' ').toUpperCase()} | ${formatMoney(p.amount, cur)} | Ref: ${p.reference}`,
-        size: 9,
-        indent: 6,
+        text: padPair(`  ${item.qty} x ${formatMoney(item.unitPrice, cur)}`, formatMoney(item.total, cur), W),
+        size: 7.2,
       });
     }
   }
 
+  lines.push({ text: sep, size: 7.5 });
+  lines.push({ text: padPair('SUBTOTAL', formatMoney(sale.subtotal, cur), W), size: 7.5 });
+  if (sale.discount > 0) {
+    lines.push({ text: padPair('DISCOUNT', `-${formatMoney(sale.discount, cur)}`, W), size: 7.5 });
+  }
+  if (sale.vatEnabled && (sale.vatAmount || 0) > 0) {
+    const modeLabel = sale.vatMode === 'inclusive' ? 'INCL' : 'EXCL';
+    lines.push({
+      text: padPair(`VAT (${sale.vatRate || 18}% ${modeLabel})`, formatMoney(sale.vatAmount || 0, cur), W),
+      size: 7.5,
+    });
+  }
+  lines.push({ text: dsep, size: 7.5 });
+  lines.push({ text: padPair('TOTAL', formatMoney(sale.totalAmount, cur), W), bold: true, size: 8.5 });
+  lines.push({ text: sep, size: 7.5 });
+  lines.push({
+    text: padPair('PAYMENT', (sale.paymentMethod || 'cash').replace('_', ' ').toUpperCase(), W),
+    size: 7.5,
+  });
+  lines.push({ text: padPair('AMOUNT PAID', formatMoney(sale.amountPaid, cur), W), size: 7.5 });
+  lines.push({
+    text: padPair('BALANCE', sale.balanceDue > 0 ? formatMoney(sale.balanceDue, cur) : 'PAID IN FULL', W),
+    bold: true,
+    size: 7.5,
+  });
+
   if (sale.notes) {
-    lines.push({ text: '--------------------------------------------------------------------------', size: 9 });
-    for (const wrapped of wrapLine(`Notes: ${sale.notes}`, 74)) {
-      lines.push({ text: wrapped, size: 9 });
+    lines.push({ text: sep, size: 7.5 });
+    for (const wrapped of wrapLine(`NOTE: ${sale.notes}`, W)) {
+      lines.push({ text: wrapped, size: 7 });
     }
   }
 
-  lines.push({ text: '--------------------------------------------------------------------------', size: 9 });
-  lines.push({ text: settings?.receiptFooter || 'Thank you for choosing us.', size: 9 });
-  for (const wrapped of wrapLine(`NOTICE: ${NON_TRA_RECEIPT_DISCLAIMER_EN}`, 76)) {
-    lines.push({ text: wrapped, size: 8 });
+  lines.push({ text: sep, size: 7.5 });
+  for (const l of wrapLine(settings?.receiptFooter || 'Thank you for your business!', W)) {
+    lines.push({ text: centerLine(l, W), bold: true, size: 7.2 });
   }
+  lines.push({ text: sep, size: 7 });
+  for (const wrapped of wrapLine(NON_TRA_RECEIPT_DISCLAIMER_EN, W)) {
+    lines.push({ text: centerLine(wrapped, W), size: 6.5 });
+  }
+  lines.push({ text: centerLine('*** END OF RECEIPT ***', W), size: 6.5 });
 
-  return renderLinesToPdfBlob(lines);
+  return renderThermalLinesToPdfBlob(lines, 226);
 }
 
 export function downloadSaleReceiptPdf(
@@ -231,7 +305,7 @@ export function downloadSaleReceiptPdf(
 ): void {
   const blob = buildSaleReceiptPdfBlob(sale, tenant, settings, customerPhone);
   const safeRcp = sale.receiptNumber.replace(/[^A-Za-z0-9_-]/g, '_');
-  triggerPdfDownload(blob, `Receipt_${safeRcp}.pdf`);
+  triggerPdfDownload(blob, `Thermal_Receipt_${safeRcp}.pdf`);
 }
 
 /**
@@ -243,15 +317,53 @@ export function buildBillingDocumentPdfBlob(
   tenant: Tenant,
   settings: TenantSettings | null
 ): Blob {
+  if (docItem.docType === 'receipt') {
+    const syntheticSale = {
+      id: docItem.id,
+      tenantId: docItem.tenantId,
+      receiptNumber: docItem.docNumber,
+      customerId: docItem.customerId,
+      customerName: docItem.customerName,
+      customerPhone: docItem.customerPhone,
+      items: docItem.items.map((it) => ({
+        productId: it.productId || '',
+        sku: it.sku || '',
+        name: it.name,
+        qty: it.qty,
+        unitPrice: it.unitPrice,
+        costPrice: 0,
+        total: it.total,
+      })),
+      subtotal: docItem.subtotal,
+      discount: docItem.discount,
+      vatEnabled: docItem.vatEnabled,
+      vatMode: docItem.vatMode,
+      vatRate: docItem.vatRate,
+      vatAmount: docItem.vatAmount,
+      totalAmount: docItem.totalAmount,
+      amountPaid: docItem.amountPaid,
+      balanceDue: docItem.balanceDue,
+      costOfGoods: 0,
+      paymentMethod: (docItem.payments?.[0]?.method as Sale['paymentMethod']) || 'cash',
+      paymentStatus: docItem.balanceDue > 0 ? 'partial' : 'paid',
+      status: 'completed',
+      soldByUid: docItem.createdByUid,
+      soldByName: docItem.createdByName,
+      notes: docItem.notes,
+      saleDate: docItem.issueDate,
+      createdAt: docItem.createdAt,
+      updatedAt: docItem.updatedAt,
+    } as Sale;
+    return buildSaleReceiptPdfBlob(syntheticSale, tenant, settings, docItem.customerPhone);
+  }
+
   const cur = tenant.currency || 'TZS';
   const lines: PdfLine[] = [];
 
   const titleLabel =
     docItem.docType === 'proforma'
       ? 'PROFORMA INVOICE (NON-SALE QUOTATION)'
-      : docItem.docType === 'invoice'
-        ? 'OFFICIAL INVOICE'
-        : 'FINAL PAYMENT RECEIPT';
+      : 'OFFICIAL INVOICE';
 
   lines.push({ text: tenant.name.toUpperCase(), bold: true, size: 15 });
   if (tenant.tagline) lines.push({ text: tenant.tagline, size: 9 });
