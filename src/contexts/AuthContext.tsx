@@ -1,4 +1,4 @@
-import React, { createContext, useCallback, useContext, useEffect, useState } from 'react';
+import React, { createContext, useCallback, useContext, useEffect, useRef, useState } from 'react';
 import {
   createUserWithEmailAndPassword,
   onAuthStateChanged,
@@ -10,12 +10,13 @@ import {
   updateProfile,
   type User,
 } from 'firebase/auth';
-import { doc, getDoc, serverTimestamp, setDoc } from 'firebase/firestore';
+import { doc, getDoc, serverTimestamp, setDoc, updateDoc } from 'firebase/firestore';
 import { auth, db, googleProvider } from '../lib/firebase';
 import {
   checkPhoneAvailability,
   claimStaffInvite,
   endSupportAccessSession,
+  isTransientFirestoreError,
   listAuthorizedShopsForUser,
   listMyOwnershipTransferRequests,
   resolveLoginIdentifierToEmail,
@@ -63,6 +64,10 @@ const EMPTY_PERMISSIONS: StaffPermissions = EMPTY_STAFF_PERMISSIONS;
 
 const PENDING_INVITE_STORAGE_KEY = 'ferticare_pending_invite_code';
 const PENDING_OWNERSHIP_CLAIM_KEY = 'ferticare_pending_ownership_claim';
+const PENDING_REG_INTENT_PREFIX = 'ferticare_pending_reg_intent_';
+const LAST_VERIFIED_TENANT_PREFIX = 'ferticare_last_tenant_';
+
+export type StaffAccessState = 'none' | 'active' | 'inactive' | 'unassigned';
 
 interface AuthContextValue {
   firebaseUser: User | null;
@@ -85,6 +90,10 @@ interface AuthContextValue {
   permissions: StaffPermissions;
   authReady: boolean;
   loadingContext: boolean;
+  contextResolvedForUid: string | null;
+  contextError: string | null;
+  staffAccessState: StaffAccessState;
+  retryLoadAccount: () => Promise<void>;
   supportSession: ActiveSupportSession | null;
   enterSupportAccess: (targetTenant: Tenant, reason: string, restrictedInvestigation: boolean) => Promise<void>;
   exitSupportAccess: () => Promise<void>;
@@ -145,7 +154,11 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   const [isSuperAdmin, setIsSuperAdmin] = useState(false);
   const [authReady, setAuthReady] = useState(false);
   const [loadingContext, setLoadingContext] = useState(true);
+  const [contextResolvedForUid, setContextResolvedForUid] = useState<string | null>(null);
+  const [contextError, setContextError] = useState<string | null>(null);
+  const [staffAccessState, setStaffAccessState] = useState<StaffAccessState>('none');
   const [supportSession, setSupportSession] = useState<ActiveSupportSession | null>(null);
+  const loadSeqRef = useRef(0);
 
   const setPendingInviteCode = useCallback((code: string) => {
     const clean = code.trim();
@@ -186,7 +199,9 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     setMyOwnershipRequests(reqs);
   }, []);
 
-  const loadAccountState = useCallback(async (user: User | null) => {
+  const loadAccountState = useCallback(async (user: User | null, attempt = 0): Promise<void> => {
+    const seq = attempt === 0 ? ++loadSeqRef.current : loadSeqRef.current;
+
     if (!user) {
       setProfile(null);
       setTenant(null);
@@ -194,86 +209,85 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       setAuthorizedShops([]);
       setMyOwnershipRequests([]);
       setIsSuperAdmin(false);
+      setStaffAccessState('none');
+      setContextError(null);
+      setContextResolvedForUid(null);
       setLoadingContext(false);
       return;
     }
 
     setLoadingContext(true);
+    setContextError(null);
+
+    // Unverified accounts do not run verified Firestore reads yet
+    if (!user.emailVerified) {
+      if (seq !== loadSeqRef.current) return;
+      setProfile(null);
+      setTenant(null);
+      setEmployeeRecord(null);
+      setAuthorizedShops([]);
+      setMyOwnershipRequests([]);
+      setIsSuperAdmin(false);
+      setStaffAccessState('none');
+      setContextError(null);
+      setContextResolvedForUid(user.uid);
+      setLoadingContext(false);
+      return;
+    }
+
     try {
       const normalizedEmail = (user.email || '').trim().toLowerCase();
-      const isBootstrappedEmail =
-        user.emailVerified &&
-        normalizedEmail === BOOTSTRAPPED_ADMIN_EMAIL.toLowerCase();
+      const isBootstrappedEmail = normalizedEmail === BOOTSTRAPPED_ADMIN_EMAIL.toLowerCase();
       let adminFlag = isBootstrappedEmail;
 
-      if (user.emailVerified) {
-        try {
-          const adminRef = doc(db, 'admins', user.uid);
-          const adminSnap = await getDoc(adminRef);
-          if (adminSnap.exists()) {
-            adminFlag = true;
-          } else if (isBootstrappedEmail) {
-            // Ensure the bootstrapped System Admin's authenticated UID is permanently registered in /admins/{uid}
-            try {
-              await setDoc(adminRef, {
-                uid: user.uid,
-                email: clampStr(normalizedEmail, FIELD_LIMITS.EMAIL_MAX),
-                displayName: clampStr(
-                  user.displayName || normalizedEmail.split('@')[0] || 'System Admin',
-                  FIELD_LIMITS.NAME_MAX
-                ),
-                createdAt: serverTimestamp(),
-              });
-            } catch {
-              // Non-blocking: bootstrapped email rule still authorizes access
-            }
+      // 1. Verify System Admin registry (/admins/{uid}) — propagate transient DB errors
+      const adminRef = doc(db, 'admins', user.uid);
+      try {
+        const adminSnap = await getDoc(adminRef);
+        if (adminSnap.exists()) {
+          adminFlag = true;
+        } else if (isBootstrappedEmail) {
+          // Ensure the bootstrapped System Admin's authenticated UID is permanently registered in /admins/{uid}
+          try {
+            await setDoc(adminRef, {
+              uid: user.uid,
+              email: clampStr(normalizedEmail, FIELD_LIMITS.EMAIL_MAX),
+              displayName: clampStr(
+                user.displayName || normalizedEmail.split('@')[0] || 'System Admin',
+                FIELD_LIMITS.NAME_MAX
+              ),
+              createdAt: serverTimestamp(),
+            });
+          } catch {
+            // Non-blocking: bootstrapped email rule still authorizes access
           }
-        } catch {
-          // Not an admin or unable to read /admins/{uid}
+        }
+      } catch (adminErr) {
+        if (isTransientFirestoreError(adminErr)) {
+          throw adminErr;
         }
       }
 
+      // 2. Fetch existing user profile (/users/{uid}) — MUST NOT silently fail!
       const userRef = doc(db, 'users', user.uid);
       const userSnap = await getDoc(userRef);
       let loadedProfile: UserProfile | null = null;
 
       if (userSnap.exists()) {
         loadedProfile = { id: userSnap.id, ...userSnap.data() } as UserProfile;
-        if (!adminFlag && user.emailVerified && loadedProfile.role === 'super_admin') {
+        if (!adminFlag && loadedProfile.role === 'super_admin') {
           adminFlag = true;
-        }
-      } else if (user.emailVerified) {
-        const defaultRole: UserRole = adminFlag ? 'super_admin' : 'shop_owner';
-        const newProfileData = {
-          uid: user.uid,
-          email: clampStr(user.email || '', FIELD_LIMITS.EMAIL_MAX),
-          displayName: clampStr(
-            user.displayName || (user.email ? user.email.split('@')[0] : 'User'),
-            FIELD_LIMITS.NAME_MAX
-          ),
-          phone: clampStr(user.phoneNumber || '', FIELD_LIMITS.PHONE_MAX),
-          role: defaultRole,
-          tenantId: '',
-          createdAt: serverTimestamp(),
-          updatedAt: serverTimestamp(),
-        };
-        await setDoc(userRef, newProfileData);
-        const refetch = await getDoc(userRef);
-        if (refetch.exists()) {
-          loadedProfile = { id: refetch.id, ...refetch.data() } as UserProfile;
         }
       }
 
-      setIsSuperAdmin(adminFlag);
-
-      // Auto-accept a pending invitation code if user just finished signing in / verifying email
+      // 3. Auto-accept a pending invitation code if user just finished signing in / verifying email
       let storedInvite = '';
       try {
         storedInvite = (sessionStorage.getItem(PENDING_INVITE_STORAGE_KEY) || '').trim();
       } catch {
         storedInvite = '';
       }
-      if (storedInvite && user.emailVerified) {
+      if (storedInvite) {
         try {
           await claimStaffInvite(storedInvite);
           setPendingInviteCode('');
@@ -282,15 +296,73 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
             loadedProfile = { id: updatedSnap.id, ...updatedSnap.data() } as UserProfile;
           }
         } catch (inviteErr) {
-          // Keep storedInvite cleared only if definitively dead; leave error visible when user opens invite UI
           console.warn('Auto-claim pending invite did not complete:', inviteErr);
         }
       }
 
-      setProfile(loadedProfile);
+      // 4. Load remembered last verified tenant preference for this UID (hint only; always verified against Firestore)
+      let rememberedTenantId = '';
+      try {
+        rememberedTenantId = (localStorage.getItem(`${LAST_VERIFIED_TENANT_PREFIX}${user.uid}`) || '').trim();
+      } catch {
+        rememberedTenantId = '';
+      }
 
-      // Keep phoneLoginIndex synchronized for verified users who have a phone number saved
-      if (user.emailVerified && user.email && loadedProfile?.phone) {
+      // 5. Discover ALL shops where this user is owner or active staff — MUST NOT swallow DB errors!
+      const extraCandidates = rememberedTenantId ? [rememberedTenantId] : [];
+      const shops = await listAuthorizedShopsForUser(user.uid, loadedProfile, extraCandidates);
+
+      // 6. Create initial profile ONLY if /users/{uid} genuinely does not exist yet (never overwrites existing roles!)
+      if (!loadedProfile) {
+        let pendingIntent: { role?: UserRole; phone?: string; displayName?: string } | null = null;
+        try {
+          const rawIntent = localStorage.getItem(`${PENDING_REG_INTENT_PREFIX}${user.uid}`);
+          if (rawIntent) {
+            pendingIntent = JSON.parse(rawIntent) as { role?: UserRole; phone?: string; displayName?: string };
+          }
+        } catch {
+          pendingIntent = null;
+        }
+
+        const ownedShop = shops.find((s) => s.accessRole === 'shop_owner');
+        const staffShop = shops.find((s) => s.accessRole === 'shop_staff');
+        const initialRole: UserRole = adminFlag
+          ? 'super_admin'
+          : ownedShop
+            ? 'shop_owner'
+            : staffShop
+              ? 'shop_staff'
+              : pendingIntent?.role === 'customer' || pendingIntent?.role === 'shop_staff' || pendingIntent?.role === 'shop_owner'
+                ? pendingIntent.role
+                : 'shop_owner';
+
+        const newProfileData = {
+          uid: user.uid,
+          email: clampStr(user.email || '', FIELD_LIMITS.EMAIL_MAX),
+          displayName: clampStr(
+            pendingIntent?.displayName || user.displayName || (user.email ? user.email.split('@')[0] : 'User'),
+            FIELD_LIMITS.NAME_MAX
+          ),
+          phone: clampStr(pendingIntent?.phone || user.phoneNumber || '', FIELD_LIMITS.PHONE_MAX),
+          role: initialRole,
+          tenantId: '',
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        };
+        await setDoc(userRef, newProfileData);
+        try {
+          localStorage.removeItem(`${PENDING_REG_INTENT_PREFIX}${user.uid}`);
+        } catch {
+          // ignore
+        }
+        const refetch = await getDoc(userRef);
+        if (refetch.exists()) {
+          loadedProfile = { id: refetch.id, ...refetch.data() } as UserProfile;
+        }
+      }
+
+      // 7. Keep phoneLoginIndex synchronized for verified users who have a phone number saved
+      if (user.email && loadedProfile?.phone) {
         const normPhone = normalizeLoginPhone(loadedProfile.phone);
         if (normPhone) {
           syncPhoneLoginIndex(user.uid, user.email, normPhone).catch(() => {
@@ -299,86 +371,167 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         }
       }
 
-      // Load all shops where this user is owner or active staff (enables multi-shop switching)
-      const shops = user.emailVerified ? await listAuthorizedShopsForUser(user.uid, loadedProfile) : [];
-      setAuthorizedShops(shops);
+      // 8. Resolve active tenant & staff record in strict priority order:
+      //    (a) profile.tenantId (existing verified association)
+      //    (b) rememberedTenantId (returning user preference, only if verified in authorized shops)
+      //    (c) owned shop(s)
+      //    (d) active staff shop(s)
+      const orderedCandidateTenantIds = Array.from(
+        new Set([
+          ...(loadedProfile?.tenantId ? [loadedProfile.tenantId] : []),
+          ...(rememberedTenantId && shops.some((s) => s.tenantId === rememberedTenantId)
+            ? [rememberedTenantId]
+            : []),
+          ...shops.filter((s) => s.accessRole === 'shop_owner').map((s) => s.tenantId),
+          ...shops.filter((s) => s.accessRole === 'shop_staff').map((s) => s.tenantId),
+        ])
+      ).filter(Boolean);
 
-      let activeTenantId = loadedProfile?.tenantId || '';
       let resolvedTenant: Tenant | null = null;
       let resolvedEmployee: Employee | null = null;
+      let sawInactiveStaffRecord = false;
 
-      if (activeTenantId) {
+      for (const candidateId of orderedCandidateTenantIds) {
         try {
-          const tenantSnap = await getDoc(doc(db, 'tenants', activeTenantId));
-          if (tenantSnap.exists()) {
-            const loadedTenant = { id: tenantSnap.id, ...tenantSnap.data() } as Tenant;
-            if (loadedTenant.ownerId === user.uid || adminFlag) {
-              resolvedTenant = loadedTenant;
-              resolvedEmployee = null;
-            } else {
-              // Strictly verify staff is STILL active (revoked/suspended staff MUST be denied!)
-              try {
-                const empSnap = await getDoc(
-                  doc(db, 'tenants', loadedTenant.id, 'employees', user.uid)
-                );
-                if (empSnap.exists()) {
-                  const empData = { id: empSnap.id, ...empSnap.data() } as Employee;
-                  if (empData.isActive) {
-                    resolvedTenant = loadedTenant;
-                    resolvedEmployee = empData;
-                  }
-                }
-              } catch {
-                // Access revoked or denied
+          const tenantSnap = await getDoc(doc(db, 'tenants', candidateId));
+          if (!tenantSnap.exists()) continue;
+          const loadedTenant = { id: tenantSnap.id, ...tenantSnap.data() } as Tenant;
+
+          if (loadedTenant.ownerId === user.uid || adminFlag) {
+            resolvedTenant = loadedTenant;
+            resolvedEmployee = null;
+            break;
+          }
+
+          // Strictly verify staff is STILL active (revoked/suspended staff MUST NOT enter shop data!)
+          try {
+            const empSnap = await getDoc(
+              doc(db, 'tenants', loadedTenant.id, 'employees', user.uid)
+            );
+            if (empSnap.exists()) {
+              const empData = { id: empSnap.id, ...empSnap.data() } as Employee;
+              if (empData.isActive) {
+                resolvedTenant = loadedTenant;
+                resolvedEmployee = empData;
+                break;
+              } else {
+                sawInactiveStaffRecord = true;
               }
             }
+          } catch (empErr) {
+            if (isTransientFirestoreError(empErr)) {
+              throw empErr;
+            }
+            // Genuine permission-denied means no active staff membership on this tenant
           }
-        } catch {
-          // Cross-tenant or revoked access denied by rules
+        } catch (tErr) {
+          if (isTransientFirestoreError(tErr)) {
+            throw tErr;
+          }
+          // Genuine permission-denied / not-found for a stale tenant ID — continue checking remaining candidates
         }
       }
 
-      // If previously active shop was revoked/deleted, fall back cleanly to another authorized shop if any
-      if (!resolvedTenant && shops.length > 0 && loadedProfile?.role !== 'customer') {
-        const fallback = shops[0];
+      // 9. Self-heal stale or missing tenantId on /users/{uid} for returning owners/staff WITHOUT overwriting super_admin role
+      if (resolvedTenant && loadedProfile) {
+        const shouldPersistTenantLink =
+          loadedProfile.tenantId !== resolvedTenant.id &&
+          !adminFlag &&
+          (resolvedTenant.ownerId === user.uid || Boolean(resolvedEmployee?.isActive));
+
+        if (shouldPersistTenantLink) {
+          const targetRole: 'shop_owner' | 'shop_staff' =
+            resolvedTenant.ownerId === user.uid ? 'shop_owner' : 'shop_staff';
+          const mergedIds = Array.from(
+            new Set([
+              resolvedTenant.id,
+              ...shops.map((s) => s.tenantId),
+              ...(Array.isArray(loadedProfile.authorizedTenantIds) ? loadedProfile.authorizedTenantIds : []),
+            ])
+          ).slice(0, 20);
+
+          updateDoc(userRef, {
+            role: targetRole,
+            tenantId: resolvedTenant.id,
+            authorizedTenantIds: mergedIds,
+            updatedAt: serverTimestamp(),
+          }).catch(() => {
+            // Non-blocking background sync
+          });
+
+          loadedProfile = {
+            ...loadedProfile,
+            role: targetRole,
+            tenantId: resolvedTenant.id,
+            authorizedTenantIds: mergedIds,
+          };
+        }
+
         try {
-          const tSnap = await getDoc(doc(db, 'tenants', fallback.tenantId));
-          if (tSnap.exists()) {
-            const fbTenant = { id: tSnap.id, ...tSnap.data() } as Tenant;
-            if (fbTenant.ownerId === user.uid) {
-              resolvedTenant = fbTenant;
-              resolvedEmployee = null;
-            } else {
-              const empSnap = await getDoc(doc(db, 'tenants', fbTenant.id, 'employees', user.uid));
-              if (empSnap.exists() && (empSnap.data() as Employee).isActive) {
-                resolvedTenant = fbTenant;
-                resolvedEmployee = { id: empSnap.id, ...empSnap.data() } as Employee;
-              }
-            }
-          }
+          localStorage.setItem(`${LAST_VERIFIED_TENANT_PREFIX}${user.uid}`, resolvedTenant.id);
         } catch {
-          // Ignore
+          // ignore storage errors
         }
       }
 
+      const nextStaffAccessState: StaffAccessState = resolvedEmployee?.isActive
+        ? 'active'
+        : loadedProfile?.role === 'shop_staff'
+          ? sawInactiveStaffRecord
+            ? 'inactive'
+            : 'unassigned'
+          : 'none';
+
+      const ownReqs = await listMyOwnershipTransferRequests(user.uid).catch(() => []);
+
+      if (seq !== loadSeqRef.current) return;
+
+      setIsSuperAdmin(adminFlag);
+      setProfile(loadedProfile);
+      setAuthorizedShops(shops);
       setTenant(resolvedTenant);
       setEmployeeRecord(resolvedEmployee);
-
-      if (user.emailVerified) {
-        const ownReqs = await listMyOwnershipTransferRequests(user.uid).catch(() => []);
-        setMyOwnershipRequests(ownReqs);
-      } else {
-        setMyOwnershipRequests([]);
-      }
+      setStaffAccessState(nextStaffAccessState);
+      setMyOwnershipRequests(ownReqs);
+      setContextError(null);
+      setContextResolvedForUid(user.uid);
+      setLoadingContext(false);
     } catch (err) {
-      console.error('Error loading account state:', err);
-    } finally {
+      if (seq !== loadSeqRef.current) return;
+
+      // Retry once automatically on transient network/token errors before showing retry UI
+      if (attempt === 0) {
+        const code = String((err as { code?: string })?.code || '').toLowerCase();
+        if (isTransientFirestoreError(err) || code === 'permission-denied') {
+          await new Promise((resolve) => window.setTimeout(resolve, 600));
+          if (seq !== loadSeqRef.current) return;
+          if (code === 'unauthenticated' || code === 'permission-denied') {
+            await user.getIdToken(true).catch(() => {});
+          }
+          return loadAccountState(user, 1);
+        }
+      }
+
+      console.error('Error verifying user account and workspace:', err);
+      const rawMsg = err instanceof Error ? err.message : 'Unable to connect to the database.';
+      setContextError(
+        rawMsg.includes('offline')
+          ? 'Your device appears to be offline or unable to reach the FertiCare database. Check your internet connection and retry.'
+          : `Could not verify your existing workspace records (${rawMsg}). Please retry.`
+      );
+      setContextResolvedForUid(null);
       setLoadingContext(false);
     }
   }, [setPendingInviteCode]);
 
   useEffect(() => {
     const unsub = onAuthStateChanged(auth, async (user) => {
+      if (user) {
+        // Immediately lock loading state BEFORE committing firebaseUser so App never flashes onboarding
+        setLoadingContext(true);
+        setContextError(null);
+        setContextResolvedForUid(null);
+      }
       setFirebaseUser(user);
       setAuthReady(true);
       await loadAccountState(user);
@@ -388,8 +541,21 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
   const refreshAccount = useCallback(async () => {
     if (auth.currentUser) {
+      setLoadingContext(true);
+      setContextError(null);
+      setContextResolvedForUid(null);
       await auth.currentUser.reload();
       setFirebaseUser(auth.currentUser);
+      await loadAccountState(auth.currentUser);
+    }
+  }, [loadAccountState]);
+
+  const retryLoadAccount = useCallback(async () => {
+    if (auth.currentUser) {
+      setLoadingContext(true);
+      setContextError(null);
+      setContextResolvedForUid(null);
+      await auth.currentUser.getIdToken(true).catch(() => {});
       await loadAccountState(auth.currentUser);
     }
   }, [loadAccountState]);
@@ -400,6 +566,11 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       const target = authorizedShops.find((s) => s.tenantId === targetTenantId);
       if (!target) {
         throw new Error('You do not have active access to that shop.');
+      }
+      try {
+        localStorage.setItem(`${LAST_VERIFIED_TENANT_PREFIX}${auth.currentUser.uid}`, target.tenantId);
+      } catch {
+        // ignore storage errors
       }
       await switchUserActiveTenant(
         target.tenantId,
@@ -449,6 +620,19 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
     const cred = await createUserWithEmailAndPassword(auth, params.email.trim(), params.password);
     await updateProfile(cred.user, { displayName: params.displayName.trim() });
+    // Persist the chosen registration role & phone so they are preserved once email verification finishes
+    try {
+      localStorage.setItem(
+        `${PENDING_REG_INTENT_PREFIX}${cred.user.uid}`,
+        JSON.stringify({
+          role: params.role,
+          phone: normalizedPhone || rawPhone,
+          displayName: params.displayName.trim(),
+        })
+      );
+    } catch {
+      // ignore storage errors
+    }
     await sendEmailVerification(cred.user);
     if (cred.user.emailVerified) {
       await setDoc(doc(db, 'users', cred.user.uid), {
@@ -608,6 +792,10 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         permissions,
         authReady,
         loadingContext,
+        contextResolvedForUid,
+        contextError,
+        staffAccessState,
+        retryLoadAccount,
         supportSession,
         enterSupportAccess,
         exitSupportAccess,

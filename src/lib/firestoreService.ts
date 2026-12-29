@@ -301,9 +301,18 @@ export async function createTenantShop(params: {
       updatedAt: serverTimestamp(),
     });
 
+    const existingUserSnap = await getDoc(doc(db, 'users', user.uid)).catch(() => null);
+    const existingUserData = existingUserSnap?.exists() ? existingUserSnap.data() : null;
+    const existingAuthIds = Array.isArray(existingUserData?.authorizedTenantIds)
+      ? (existingUserData.authorizedTenantIds as string[]).filter((id) => typeof id === 'string' && id.trim())
+      : [];
+    const mergedAuthIds = Array.from(new Set([tenantId, ...existingAuthIds])).slice(0, 20);
+    const preservedRole = existingUserData?.role === 'super_admin' ? 'super_admin' : 'shop_owner';
+
     await updateDoc(doc(db, 'users', user.uid), {
-      role: 'shop_owner',
+      role: preservedRole,
       tenantId,
+      authorizedTenantIds: mergedAuthIds,
       updatedAt: serverTimestamp(),
     });
 
@@ -3503,38 +3512,67 @@ export interface AuthorizedShopSummary {
   branchName?: string;
 }
 
+export function isTransientFirestoreError(err: unknown): boolean {
+  const code = String((err as { code?: string })?.code || '').toLowerCase();
+  const msg = (err instanceof Error ? err.message : String(err || '')).toLowerCase();
+  if (
+    code === 'unavailable' ||
+    code === 'deadline-exceeded' ||
+    code === 'network-request-failed' ||
+    code === 'resource-exhausted' ||
+    code === 'internal' ||
+    code === 'aborted' ||
+    code === 'cancelled' ||
+    code === 'unauthenticated' ||
+    code === 'unknown'
+  ) {
+    return true;
+  }
+  return (
+    msg.includes('client is offline') ||
+    msg.includes('network') ||
+    msg.includes('unavailable') ||
+    msg.includes('deadline') ||
+    msg.includes('timeout') ||
+    msg.includes('quota') ||
+    msg.includes('failed to fetch')
+  );
+}
+
 /**
  * Lists all shops where the signed-in user is either the owner or an active employee.
  * Supports clean multi-shop switching without ever exposing unauthorized tenants.
+ * IMPORTANT: Propagates real database/network/permission failures on the primary owned-shops
+ * query so callers never misinterpret a DB error as "user has no workspace".
  */
 export async function listAuthorizedShopsForUser(
   uid: string,
-  profile: UserProfile | null
+  profile: UserProfile | null,
+  extraCandidateTenantIds: string[] = []
 ): Promise<AuthorizedShopSummary[]> {
   const results: AuthorizedShopSummary[] = [];
   const seen = new Set<string>();
 
-  // 1. Shops owned by this user
-  try {
-    const ownedSnap = await getDocs(query(collection(db, 'tenants'), where('ownerId', '==', uid), limit(20)));
-    for (const d of ownedSnap.docs) {
-      const t = d.data() as Tenant;
-      seen.add(d.id);
-      results.push({
-        tenantId: d.id,
-        tenantName: t.name || 'My Shop',
-        accessRole: 'shop_owner',
-      });
-    }
-  } catch {
-    // Ignore
+  // 1. Shops owned by this user — MUST NOT silently swallow DB errors!
+  const ownedSnap = await getDocs(
+    query(collection(db, 'tenants'), where('ownerId', '==', uid), limit(20))
+  );
+  for (const d of ownedSnap.docs) {
+    const t = d.data() as Tenant;
+    seen.add(d.id);
+    results.push({
+      tenantId: d.id,
+      tenantName: t.name || 'My Shop',
+      accessRole: 'shop_owner',
+    });
   }
 
-  // 2. Shops from profile.tenantId + profile.authorizedTenantIds where user is an active employee
+  // 2. Shops from profile.tenantId + profile.authorizedTenantIds + extra candidates where user is an active employee
   const candidateIds = Array.from(
     new Set([
       ...(profile?.tenantId ? [profile.tenantId] : []),
       ...(Array.isArray(profile?.authorizedTenantIds) ? profile!.authorizedTenantIds : []),
+      ...extraCandidateTenantIds,
     ])
   ).filter((id) => id && !seen.has(id));
 
@@ -3555,8 +3593,11 @@ export async function listAuthorizedShopsForUser(
         staffRole: emp.role,
         branchName: emp.branchName,
       });
-    } catch {
-      // Skip revoked or inaccessible tenants cleanly
+    } catch (err) {
+      if (isTransientFirestoreError(err)) {
+        throw err;
+      }
+      // Genuine permission-denied / not-found for a stale or revoked tenant can be skipped cleanly
     }
   }
 

@@ -278,12 +278,17 @@ export default function App() {
     exitSupportAccess,
     authReady,
     loadingContext,
+    contextResolvedForUid,
+    contextError,
+    staffAccessState,
+    retryLoadAccount,
     refreshAccount,
     signOut,
   } = useAuth();
   const { language, setLanguage, pick } = useLanguage();
 
   const [mode, setMode] = useState<WorkspaceMode>('shop');
+  const [modeInitializedUid, setModeInitializedUid] = useState<string | null>(null);
   const [demoMode, setDemoMode] = useState(false);
   const [calcOpen, setCalcOpen] = useState(false);
   const [approvalPopupOpen, setApprovalPopupOpen] = useState(false);
@@ -533,21 +538,56 @@ export default function App() {
     }
   }, [firebaseUser]);
 
-  // Default mode resolution when user signs in
+  // Default mode resolution once database verification completes for the signed-in user:
+  // 1. System Admin -> System Admin dashboard ('admin')
+  // 2. Existing Shop Owner / Active Staff -> Shop dashboard ('shop')
+  // 3. Customer -> Customer Marketplace ('customer')
   useEffect(() => {
     if (!firebaseUser) {
+      setModeInitializedUid(null);
       setCustomerBrowseOnly(false);
+      setShowShopOnboarding(false);
       return;
     }
-    if (tenant) {
+    if (!firebaseUser.emailVerified || loadingContext || contextError || contextResolvedForUid !== firebaseUser.uid) {
+      return;
+    }
+
+    if (modeInitializedUid !== firebaseUser.uid) {
+      setShowShopOnboarding(false);
+      if (isSuperAdmin) {
+        setMode('admin');
+      } else if (tenant) {
+        setMode('shop');
+      } else if (profile?.role === 'customer') {
+        setMode('customer');
+      }
+      setModeInitializedUid(firebaseUser.uid);
+      return;
+    }
+
+    // After onboarding or accepting a staff invite, transition seamlessly into the shop workspace
+    if (tenant && !isSuperAdmin && mode !== 'shop' && mode !== 'customer') {
       setShowShopOnboarding(false);
       setMode('shop');
-    } else if (isSuperAdmin) {
-      setMode('admin');
-    } else if (profile?.role === 'customer') {
-      setMode('customer');
+    } else if (tenant && showShopOnboarding) {
+      setShowShopOnboarding(false);
+      if (!isSuperAdmin) {
+        setMode('shop');
+      }
     }
-  }, [firebaseUser, tenant, isSuperAdmin, profile?.role]);
+  }, [
+    firebaseUser,
+    loadingContext,
+    contextError,
+    contextResolvedForUid,
+    modeInitializedUid,
+    tenant,
+    isSuperAdmin,
+    profile?.role,
+    mode,
+    showShopOnboarding,
+  ]);
 
   const loadTenantData = useCallback(async () => {
     if (!tenant || !firebaseUser) return;
@@ -1170,6 +1210,12 @@ export default function App() {
     (firebaseUser?.email ? firebaseUser.email.split('@')[0] : 'User');
 
   const isSignedInVerified = Boolean(firebaseUser && firebaseUser.emailVerified);
+  const isWorkspaceVerifying =
+    !authReady ||
+    (isSignedInVerified &&
+      (loadingContext ||
+        (!contextError &&
+          (contextResolvedForUid !== firebaseUser?.uid || modeInitializedUid !== firebaseUser?.uid))));
 
   // ISOLATED DEMO TRAINING ACCOUNT (100% local in-memory sandbox — ZERO Firestore writes)
   if (demoMode) {
@@ -1195,7 +1241,7 @@ export default function App() {
           <div className="flex flex-col items-center gap-4">
             <BrandMark size="md" showSubtitle />
             <div className="text-xs font-medium text-slate-500">
-              {isSignedInVerified ? 'Entering your workspace...' : 'Loading FertiCare ERP...'}
+              {isSignedInVerified ? 'Verifying your account and workspace...' : 'Loading FertiCare ERP...'}
             </div>
           </div>
         </div>
@@ -1221,13 +1267,15 @@ export default function App() {
     );
   }
 
-  // Auth loading state (only on /login, /register, or /dashboard)
-  if (!authReady || (isSignedInVerified && loadingContext)) {
+  // Mandatory verification loading gate: NEVER temporarily show workspace setup before DB lookup finishes
+  if (isWorkspaceVerifying) {
     return (
       <div className="min-h-screen bg-[#F4F7FB] dark:bg-slate-950 flex items-center justify-center p-6">
         <div className="flex flex-col items-center gap-4">
           <BrandMark size="md" showSubtitle />
-          <div className="text-xs font-medium text-slate-500">Loading secure workspace...</div>
+          <div className="text-xs font-medium text-slate-500">
+            Verifying your account and workspace records...
+          </div>
         </div>
       </div>
     );
@@ -1247,11 +1295,161 @@ export default function App() {
     );
   }
 
-  // Authenticated, verified, no shop -> Onboarding on /dashboard
+  // Database verification failure gate: NEVER mistake network/DB/permission errors for "no workspace"
+  if (contextError) {
+    return (
+      <div className="min-h-screen bg-[#F4F7FB] dark:bg-slate-950 flex items-center justify-center p-6">
+        <div className="max-w-md w-full bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl shadow-sm p-8 space-y-5 text-center">
+          <div className="flex justify-center">
+            <BrandMark size="md" showSubtitle />
+          </div>
+          <div className="mx-auto w-12 h-12 rounded-2xl bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800 flex items-center justify-center text-amber-600">
+            <AlertTriangle className="w-6 h-6" />
+          </div>
+          <div className="space-y-2">
+            <h1 className="text-lg font-bold text-[#0F265C] dark:text-white">
+              Unable to verify your workspace
+            </h1>
+            <p className="text-xs text-slate-600 dark:text-slate-300 leading-relaxed">
+              We could not complete loading your account and shop records from the database. Your existing data is safe—please retry rather than creating a new workspace.
+            </p>
+            <div className="p-3 rounded-xl bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-900 text-[11px] text-rose-700 dark:text-rose-300 text-left break-words">
+              {contextError}
+            </div>
+          </div>
+          <div className="flex flex-col gap-2.5 pt-1">
+            <button
+              type="button"
+              onClick={retryLoadAccount}
+              className="w-full py-2.5 px-4 bg-[#162C6B] hover:bg-[#0F265C] text-white text-sm font-semibold rounded-xl transition-colors"
+            >
+              Retry Loading Workspace
+            </button>
+            <button
+              type="button"
+              onClick={handleSignOutToHome}
+              className="w-full py-2 text-xs font-medium text-slate-500 hover:text-slate-800 dark:hover:text-slate-200"
+            >
+              Sign out
+            </button>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  // Staff accounts without an active shop assignment MUST NEVER be sent to shop creation onboarding
+  if (!tenant && !isSuperAdmin && profile?.role === 'shop_staff') {
+    return (
+      <div className="min-h-screen bg-[#F4F7FB] dark:bg-slate-950 flex flex-col">
+        <div className="bg-[#0F265C] text-slate-200 text-xs px-6 h-9 flex items-center justify-between">
+          <span className="font-semibold tracking-[0.08em] uppercase text-white">
+            {platformSettings.platformName || 'FERTICARE ERP'}
+          </span>
+          <span className="text-sky-200/80">Staff Workspace Access</span>
+        </div>
+        <div className="h-[3px] flex">
+          <div className="w-[58%] bg-[#0EA5E9]" />
+          <div className="w-[42%] bg-[#DC2626]" />
+        </div>
+        <main className="flex-1 flex items-center justify-center p-6">
+          <div className="max-w-lg w-full bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl shadow-xs p-7 space-y-5">
+            <BrandMark size="sm" showSubtitle />
+            <div className="space-y-1.5 border-t border-slate-100 dark:border-slate-800 pt-4">
+              <h1 className="text-xl font-bold text-[#0F265C] dark:text-white">
+                {staffAccessState === 'inactive'
+                  ? 'Your Staff Access Is Currently Inactive'
+                  : 'Connect to Your Assigned Shop'}
+              </h1>
+              <p className="text-xs text-slate-600 dark:text-slate-300 leading-relaxed">
+                Signed in as <span className="font-semibold text-slate-900 dark:text-white">{firebaseUser.email}</span>.{' '}
+                {staffAccessState === 'inactive'
+                  ? 'Your staff account has been paused or deactivated by the Shop Owner. Contact your Shop Owner to reactivate your access, or enter a new staff invitation code below.'
+                  : 'Enter the Staff Invitation Code issued by your Shop Owner to open your assigned shop dashboard.'}
+              </p>
+            </div>
+            {joinInviteMsg && (
+              <div
+                className={`p-3 rounded-xl text-xs border ${
+                  joinInviteMsg.type === 'success'
+                    ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
+                    : 'bg-rose-50 border-rose-200 text-rose-700'
+                }`}
+              >
+                {joinInviteMsg.text}
+              </div>
+            )}
+            <form onSubmit={handleAcceptJoinInvite} className="space-y-3">
+              <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300">
+                Staff Invitation Code
+              </label>
+              <div className="flex gap-2">
+                <input
+                  type="text"
+                  required
+                  value={joinInviteCode}
+                  onChange={(e) => {
+                    setJoinInviteCode(e.target.value);
+                    setJoinInvitePreview(null);
+                  }}
+                  placeholder="INV_XXXX_YYYY"
+                  className="flex-1 px-3 py-2 text-sm font-mono-num uppercase bg-slate-50 dark:bg-slate-800 border border-slate-300 dark:border-slate-700 rounded-xl"
+                />
+                <button
+                  type="button"
+                  disabled={joinInviteBusy || !joinInviteCode.trim()}
+                  onClick={handleCheckJoinInvite}
+                  className="px-3 py-2 text-xs font-semibold text-[#132B67] bg-sky-50 border border-sky-200 rounded-xl"
+                >
+                  Check
+                </button>
+              </div>
+              {joinInvitePreview?.valid && (
+                <div className="p-3 rounded-xl bg-emerald-50 border border-emerald-200 text-xs text-emerald-900 space-y-0.5">
+                  <div className="font-bold">{joinInvitePreview.tenantName}</div>
+                  <div>
+                    Role: {STAFF_ROLE_LABELS[joinInvitePreview.role] || joinInvitePreview.role}
+                    {joinInvitePreview.branchName ? ` · ${joinInvitePreview.branchName}` : ''}
+                  </div>
+                </div>
+              )}
+              <div className="flex flex-wrap items-center gap-2 pt-2">
+                <button
+                  type="submit"
+                  disabled={joinInviteBusy || !joinInviteCode.trim()}
+                  className="flex-1 py-2.5 px-4 text-xs font-semibold text-white bg-[#132B67] hover:bg-[#0F2557] disabled:opacity-50 rounded-xl"
+                >
+                  {joinInviteBusy ? 'Connecting...' : 'Join Assigned Shop'}
+                </button>
+                <button
+                  type="button"
+                  onClick={retryLoadAccount}
+                  className="px-4 py-2.5 text-xs font-semibold text-[#132B67] bg-sky-50 hover:bg-sky-100 border border-sky-200 rounded-xl"
+                >
+                  Refresh Access
+                </button>
+                <button
+                  type="button"
+                  onClick={handleSignOutToHome}
+                  className="px-4 py-2.5 text-xs font-semibold text-slate-600 bg-slate-100 hover:bg-slate-200 rounded-xl"
+                >
+                  Sign out
+                </button>
+              </div>
+            </form>
+          </div>
+        </main>
+      </div>
+    );
+  }
+
+  // Genuinely new verified users without any existing workspace -> Workspace Setup Onboarding
   const isPureCustomer = profile?.role === 'customer' || customerBrowseOnly;
+  const hasVerifiedNoWorkspace =
+    !tenant && authorizedShops.length === 0 && !isSuperAdmin && !isPureCustomer;
   if (
-    (!tenant && !isSuperAdmin && !isPureCustomer) ||
-    (showShopOnboarding && !isSuperAdmin && profile?.role !== 'shop_staff')
+    hasVerifiedNoWorkspace ||
+    (showShopOnboarding && !tenant && !isSuperAdmin && profile?.role !== 'shop_staff')
   ) {
     return (
       <AuthScreen
