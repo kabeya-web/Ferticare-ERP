@@ -25,6 +25,7 @@ import type {
   CustomerOrder,
   CustomerType,
   Debt,
+  DosageFollowUp,
   FollowUpItem,
   Sale,
   Tenant,
@@ -34,9 +35,10 @@ import {
   createFollowUp,
   deleteCustomer,
   logCommunication,
+  normalizePhoneKeyForMatch,
   updateCustomer,
 } from '../lib/firestoreService';
-import { formatDate, formatMoney } from '../lib/format';
+import { formatDate, formatDateTime, formatMoney } from '../lib/format';
 import { ErpEmptyState, ErpPageHero, ErpStatCard, ErpTablePagination } from '../components/ErpUi';
 
 interface CustomersViewProps {
@@ -46,6 +48,7 @@ interface CustomersViewProps {
   debts: Debt[];
   orders: CustomerOrder[];
   followUps: FollowUpItem[];
+  dosageFollowUps?: DosageFollowUp[];
   communications: CommunicationLog[];
   canWrite: boolean;
   isOwner: boolean;
@@ -79,6 +82,7 @@ export function CustomersView({
   debts,
   orders,
   followUps,
+  dosageFollowUps = [],
   communications,
   canWrite,
   isOwner,
@@ -398,15 +402,37 @@ export function CustomersView({
   // Profile modal derived data
   const profileData = useMemo(() => {
     if (!selectedCustomer) return null;
+    const customerPhoneKey = normalizePhoneKeyForMatch(selectedCustomer.phone);
+    const customerAltPhoneKey = normalizePhoneKeyForMatch(selectedCustomer.altPhone || '');
+    const matchesCustomerPhone = (phone?: string) => {
+      const key = normalizePhoneKeyForMatch(phone || '');
+      if (!key) return false;
+      return key === customerPhoneKey || (Boolean(customerAltPhoneKey) && key === customerAltPhoneKey);
+    };
+
     const custSales = sales.filter((s) => s.customerId === selectedCustomer.id);
     const custDebts = debts.filter((d) => d.customerId === selectedCustomer.id);
     const custOrders = orders.filter(
       (o) =>
         o.customerPhone === selectedCustomer.phone ||
+        matchesCustomerPhone(o.customerPhone) ||
         o.customerName.toLowerCase() === selectedCustomer.fullName.toLowerCase()
     );
-    const custFollowUps = followUps.filter((f) => f.customerId === selectedCustomer.id);
-    const custComms = communications.filter((m) => m.customerId === selectedCustomer.id);
+    const custFollowUps = followUps.filter(
+      (f) =>
+        f.customerId === selectedCustomer.id ||
+        (!f.customerId && matchesCustomerPhone(f.customerPhone))
+    );
+    const custDosageFollowUps = dosageFollowUps.filter(
+      (d) =>
+        d.customerId === selectedCustomer.id ||
+        (!d.customerId && matchesCustomerPhone(d.phone))
+    );
+    const custComms = communications.filter(
+      (m) =>
+        m.customerId === selectedCustomer.id ||
+        (!m.customerId && matchesCustomerPhone(m.customerPhone))
+    );
     const metrics = customerMetrics[selectedCustomer.id] || {
       visits: 0,
       totalPaid: 0,
@@ -414,8 +440,16 @@ export function CustomersView({
       lastPurchaseDate: '',
       hasFinancialHistory: false,
     };
-    return { custSales, custDebts, custOrders, custFollowUps, custComms, metrics };
-  }, [selectedCustomer, sales, debts, orders, followUps, communications, customerMetrics]);
+    return {
+      custSales,
+      custDebts,
+      custOrders,
+      custFollowUps,
+      custDosageFollowUps,
+      custComms,
+      metrics,
+    };
+  }, [selectedCustomer, sales, debts, orders, followUps, dosageFollowUps, communications, customerMetrics]);
 
   return (
     <div className="space-y-6 animate-erp-in">
@@ -1045,7 +1079,10 @@ export function CustomersView({
                   { id: 'sales', label: `Purchases (${profileData.custSales.length})` },
                   { id: 'debts', label: `Debts (${profileData.custDebts.length})` },
                   { id: 'orders', label: `Orders (${profileData.custOrders.length})` },
-                  { id: 'care', label: `Care & Enquiries (${profileData.custFollowUps.length + profileData.custComms.length})` },
+                  {
+                    id: 'care',
+                    label: `Care & Enquiries (${profileData.custFollowUps.length + profileData.custDosageFollowUps.length + profileData.custComms.length})`,
+                  },
                 ] as const
               ).map((t) => (
                 <button
@@ -1329,21 +1366,163 @@ export function CustomersView({
 
                   <div>
                     <h4 className="text-xs font-bold uppercase tracking-wider text-slate-500 mb-2">
-                      Follow-ups ({profileData.custFollowUps.length})
+                      Follow-Up History ({profileData.custFollowUps.length})
                     </h4>
                     {profileData.custFollowUps.length === 0 ? (
                       <p className="text-xs text-slate-500">No follow-ups recorded.</p>
                     ) : (
-                      <div className="space-y-2">
-                        {profileData.custFollowUps.map((f) => (
-                          <div key={f.id} className="p-3 rounded-xl border border-slate-200 dark:border-slate-800">
-                            <div className="flex items-center justify-between">
-                              <span className="font-semibold text-slate-900 dark:text-white">{f.reason}</span>
-                              <span className="text-[11px] uppercase font-semibold text-slate-500">{f.status.replace('_', ' ')}</span>
+                      <div className="space-y-2.5">
+                        {profileData.custFollowUps.map((f) => {
+                          const statusBadgeClass =
+                            f.status === 'moved_to_customers'
+                              ? 'bg-emerald-50 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300 border-emerald-200 dark:border-emerald-800'
+                              : f.status === 'completed'
+                              ? 'bg-sky-50 dark:bg-sky-950/60 text-sky-700 dark:text-sky-300 border-sky-200 dark:border-sky-800'
+                              : f.status === 'overdue' || f.status === 'due_today'
+                              ? 'bg-amber-50 dark:bg-amber-950/60 text-amber-700 dark:text-amber-300 border-amber-200 dark:border-amber-800'
+                              : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 border-slate-200 dark:border-slate-700';
+                          const statusLabel =
+                            f.status === 'moved_to_customers'
+                              ? 'Moved to Customers'
+                              : f.status.replace(/_/g, ' ');
+                          const conversations = f.conversations || [];
+                          return (
+                            <div
+                              key={f.id}
+                              className="p-3 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/50 dark:bg-slate-900/40 space-y-2"
+                            >
+                              <div className="flex items-start justify-between gap-2">
+                                <span className="font-semibold text-slate-900 dark:text-white">
+                                  {f.reason}
+                                </span>
+                                <span
+                                  className={`shrink-0 px-2 py-0.5 rounded-full text-[10px] font-bold uppercase border ${statusBadgeClass}`}
+                                >
+                                  {statusLabel}
+                                </span>
+                              </div>
+                              <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-slate-500">
+                                <span>Due: {formatDate(f.dueDate)}</span>
+                                {f.assignedToName && <span>Staff: {f.assignedToName}</span>}
+                                {f.movedToCustomerAt && (
+                                  <span className="text-emerald-700 dark:text-emerald-400 font-medium">
+                                    Transferred {formatDate(f.movedToCustomerAt)}
+                                    {f.movedToCustomerByName ? ` by ${f.movedToCustomerByName}` : ''}
+                                  </span>
+                                )}
+                              </div>
+                              {f.customerNotes && (
+                                <p className="text-xs text-slate-600 dark:text-slate-300 whitespace-pre-wrap">
+                                  {f.customerNotes}
+                                </p>
+                              )}
+                              {conversations.length > 0 && (
+                                <div className="pt-2 border-t border-slate-200/80 dark:border-slate-800 space-y-1.5">
+                                  <div className="text-[10px] font-bold uppercase tracking-wider text-slate-400">
+                                    Conversation Log ({conversations.length})
+                                  </div>
+                                  {conversations.map((c, idx) => (
+                                    <div
+                                      key={`${f.id}-conv-${idx}`}
+                                      className="p-2 rounded-lg bg-white dark:bg-slate-950/60 border border-slate-200/70 dark:border-slate-800 text-[11px]"
+                                    >
+                                      <div className="flex items-center justify-between gap-2 text-slate-400">
+                                        <span className="uppercase font-bold text-slate-600 dark:text-slate-300">
+                                          {c.method.replace('_', ' ')} · {c.staffName}
+                                        </span>
+                                        <span>{formatDateTime(c.date)}</span>
+                                      </div>
+                                      {c.outcome && (
+                                        <div className="text-[10px] font-semibold text-indigo-600 dark:text-indigo-400 mt-0.5">
+                                          Outcome: {c.outcome}
+                                        </div>
+                                      )}
+                                      <p className="text-slate-700 dark:text-slate-300 mt-1 whitespace-pre-wrap">
+                                        {c.notes}
+                                      </p>
+                                    </div>
+                                  ))}
+                                </div>
+                              )}
                             </div>
-                            <div className="text-xs text-slate-500 mt-0.5">Due: {formatDate(f.dueDate)}</div>
-                          </div>
-                        ))}
+                          );
+                        })}
+                      </div>
+                    )}
+                  </div>
+
+                  {/* Linked Patient Dosage Follow-Up Plans */}
+                  <div>
+                    <h4 className="text-xs font-bold uppercase tracking-wider text-slate-500 mb-2">
+                      Patient Dosage Follow-Up Plans ({profileData.custDosageFollowUps.length})
+                    </h4>
+                    {profileData.custDosageFollowUps.length === 0 ? (
+                      <p className="text-xs text-slate-500">No patient dosage follow-up plans linked.</p>
+                    ) : (
+                      <div className="space-y-2.5">
+                        {profileData.custDosageFollowUps.map((d) => {
+                          const allDone = (['day_10', 'day_20', 'day_30'] as const).every(
+                            (k) => d.milestones?.[k]?.status === 'approved_sent' || d.milestones?.[k]?.status === 'dismissed'
+                          );
+                          return (
+                            <div
+                              key={d.id}
+                              className="p-3 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/50 dark:bg-slate-900/40 space-y-2"
+                            >
+                              <div className="flex items-start justify-between gap-2">
+                                <div>
+                                  <div className="font-semibold text-slate-900 dark:text-white">
+                                    {d.productName}
+                                  </div>
+                                  <div className="text-[11px] text-slate-500">
+                                    Started: {formatDate(d.dosageDate)}
+                                    {d.movedToCustomerAt
+                                      ? ` · Linked ${formatDate(d.movedToCustomerAt)}`
+                                      : ''}
+                                  </div>
+                                </div>
+                                <span className="shrink-0 px-2 py-0.5 rounded-full text-[10px] font-bold uppercase border bg-indigo-50 dark:bg-indigo-950/60 text-indigo-700 dark:text-indigo-300 border-indigo-200 dark:border-indigo-800">
+                                  {allDone ? 'Completed' : 'Active'}
+                                </span>
+                              </div>
+                              <div className="grid grid-cols-3 gap-1.5 text-[11px]">
+                                {(
+                                  [
+                                    { label: 'Day 10', m: d.milestones?.day_10 },
+                                    { label: 'Day 20', m: d.milestones?.day_20 },
+                                    { label: 'Day 30', m: d.milestones?.day_30 },
+                                  ] as const
+                                ).map(({ label, m }) => (
+                                  <div
+                                    key={label}
+                                    className="px-2 py-1.5 rounded-lg bg-white dark:bg-slate-950/60 border border-slate-200/80 dark:border-slate-800"
+                                  >
+                                    <div className="font-bold text-slate-700 dark:text-slate-200">{label}</div>
+                                    <div className="text-[10px] text-slate-500">
+                                      {m?.dueDate ? formatDate(m.dueDate) : '—'}
+                                    </div>
+                                    <div
+                                      className={`text-[10px] font-semibold capitalize mt-0.5 ${
+                                        m?.status === 'approved_sent'
+                                          ? 'text-emerald-600 dark:text-emerald-400'
+                                          : m?.status === 'dismissed'
+                                          ? 'text-slate-500'
+                                          : 'text-amber-600 dark:text-amber-400'
+                                      }`}
+                                    >
+                                      {m?.status ? m.status.replace(/_/g, ' ') : 'pending'}
+                                    </div>
+                                  </div>
+                                ))}
+                              </div>
+                              {d.notes && (
+                                <p className="text-xs text-slate-600 dark:text-slate-300 whitespace-pre-wrap">
+                                  {d.notes}
+                                </p>
+                              )}
+                            </div>
+                          );
+                        })}
                       </div>
                     )}
                   </div>

@@ -16,30 +16,56 @@ import {
   ArrowUpRight,
   Bell,
   Calendar,
+  CheckCircle2,
   Clock,
   CreditCard,
+  Link2,
+  MessageSquare,
   Package,
   Plus,
   Receipt,
   RefreshCw,
+  Search,
+  Send,
   Sunrise,
   Sun,
   Moon,
   TrendingUp,
+  UserCheck,
+  UserPlus,
   Wallet,
 } from 'lucide-react';
-import { daysUntil, formatDateTime, formatMoney, todayIsoDate } from '../lib/format';
+import {
+  FollowUpSmsComposerModal,
+  type QuickSmsContact,
+} from '../components/FollowUpSmsComposerModal';
+import {
+  MoveToCustomerModal,
+  type MoveToCustomerTarget,
+} from '../components/MoveToCustomerModal';
+import { useLanguage } from '../contexts/LanguageContext';
+import { findCustomerByNormalizedPhone } from '../lib/firestoreService';
+import {
+  detectNonPurchasingCustomers72h,
+  getDueDosageReminders,
+} from '../lib/followUpEngine';
+import { daysUntil, formatDate, formatDateTime, formatMoney, todayIsoDate } from '../lib/format';
 import type {
   AuditLog,
   Customer,
   Debt,
   DebtPayment,
+  DosageFollowUp,
   Expense,
+  FollowUpItem,
+  FollowUpStatus,
+  NoPurchaseFollowUp,
   PlatformNotification,
   Product,
   ProductCost,
   Sale,
   SaleFinancial,
+  SmsConfig,
   Tenant,
 } from '../types/erp';
 
@@ -57,10 +83,15 @@ interface DashboardViewProps {
   debts: Debt[];
   debtPayments: DebtPayment[];
   customers: Customer[];
+  followUps?: FollowUpItem[];
+  dosageFollowUps?: DosageFollowUp[];
+  noPurchaseFollowUps?: NoPurchaseFollowUp[];
+  smsConfig?: SmsConfig | null;
+  canManageFollowUps?: boolean;
   auditLogs?: AuditLog[];
   notifications: PlatformNotification[];
   loading: boolean;
-  onRefresh: () => void;
+  onRefresh: () => void | Promise<void>;
   onNavigate: (tab: string) => void;
 }
 
@@ -105,12 +136,18 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
   debts,
   debtPayments,
   customers,
+  followUps = [],
+  dosageFollowUps = [],
+  noPurchaseFollowUps = [],
+  smsConfig = null,
+  canManageFollowUps = false,
   auditLogs = [],
   notifications,
   loading,
   onRefresh,
   onNavigate,
 }) => {
+  const { language } = useLanguage();
   const [preset, setPreset] = useState<DateRangePreset>('month');
   const [now, setNow] = useState(() => new Date());
   const [customFrom, setCustomFrom] = useState(() => {
@@ -119,12 +156,210 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
   });
   const [customTo, setCustomTo] = useState(todayIsoDate);
 
+  // Top-of-dashboard Follow-Ups panel state
+  const [followUpFilter, setFollowUpFilter] = useState<'pending' | 'all' | 'dosage'>('pending');
+  const [followUpSearch, setFollowUpSearch] = useState('');
+  const [smsTarget, setSmsTarget] = useState<QuickSmsContact | null>(null);
+  const [moveTarget, setMoveTarget] = useState<MoveToCustomerTarget | null>(null);
+  const [followUpNotice, setFollowUpNotice] = useState<{
+    type: 'success' | 'error';
+    text: string;
+  } | null>(null);
+
   useEffect(() => {
     const timer = window.setInterval(() => setNow(new Date()), 1000);
     return () => window.clearInterval(timer);
   }, []);
 
   const clock = useMemo(() => getEatClockParts(now), [now]);
+
+  const todayStr = todayIsoDate();
+
+  const dueDosageReminders = useMemo(
+    () => getDueDosageReminders(dosageFollowUps, todayStr),
+    [dosageFollowUps, todayStr]
+  );
+
+  const nonPurchasing72h = useMemo(
+    () =>
+      detectNonPurchasingCustomers72h(
+        customers,
+        sales,
+        noPurchaseFollowUps,
+        tenant.name,
+        language
+      ),
+    [customers, sales, noPurchaseFollowUps, tenant.name, language]
+  );
+
+  type DashboardFollowUpRow = {
+    rowKey: string;
+    sourceKind: 'general' | 'dosage' | 'no_purchase_72h';
+    name: string;
+    phone: string;
+    customerId: string;
+    dueDate: string;
+    statusLabel: string;
+    statusTone: 'overdue' | 'due_today' | 'upcoming' | 'moved' | 'done' | 'contacted';
+    isPending: boolean;
+    isMoved: boolean;
+    reasonOrProduct: string;
+    assignedStaffName?: string;
+    notes?: string;
+    conversationsCount?: number;
+    followUpItem?: FollowUpItem;
+    dosageFollowUp?: DosageFollowUp;
+    sortWeight: number;
+  };
+
+  const allFollowUpRows = useMemo<DashboardFollowUpRow[]>(() => {
+    const rows: DashboardFollowUpRow[] = [];
+
+    for (const f of followUps) {
+      let effStatus: FollowUpStatus = f.status;
+      if (
+        f.status !== 'completed' &&
+        f.status !== 'no_further_action' &&
+        f.status !== 'moved_to_customers' &&
+        f.status !== 'contacted' &&
+        f.status !== 'interested' &&
+        f.dueDate
+      ) {
+        if (f.dueDate < todayStr) effStatus = 'overdue';
+        else if (f.dueDate === todayStr) effStatus = 'due_today';
+        else effStatus = 'upcoming';
+      }
+      const isMoved = effStatus === 'moved_to_customers' || Boolean(f.movedToCustomerAt);
+      const isDone = effStatus === 'completed' || effStatus === 'no_further_action' || isMoved;
+      const isPending = !isDone;
+      const sortWeight =
+        effStatus === 'overdue'
+          ? 0
+          : effStatus === 'due_today'
+            ? 1
+            : effStatus === 'upcoming'
+              ? 2
+              : effStatus === 'interested' || effStatus === 'contacted'
+                ? 3
+                : isMoved
+                  ? 4
+                  : 5;
+      rows.push({
+        rowKey: `gen_${f.id}`,
+        sourceKind: 'general',
+        name: f.customerName,
+        phone: f.customerPhone || '',
+        customerId: f.customerId || '',
+        dueDate: f.dueDate || '',
+        statusLabel:
+          effStatus === 'moved_to_customers'
+            ? 'Moved to Customers'
+            : effStatus.replace(/_/g, ' '),
+        statusTone: isMoved
+          ? 'moved'
+          : effStatus === 'overdue'
+            ? 'overdue'
+            : effStatus === 'due_today'
+              ? 'due_today'
+              : effStatus === 'completed' || effStatus === 'no_further_action'
+                ? 'done'
+                : effStatus === 'contacted' || effStatus === 'interested'
+                  ? 'contacted'
+                  : 'upcoming',
+        isPending,
+        isMoved,
+        reasonOrProduct: f.reason || 'Customer Care Follow-Up',
+        assignedStaffName: f.assignedToName || '',
+        notes: f.customerNotes || '',
+        conversationsCount: f.conversations?.length || 0,
+        followUpItem: f,
+        sortWeight,
+      });
+    }
+
+    for (const d of dosageFollowUps) {
+      const m10 = d.milestones?.day_10;
+      const m20 = d.milestones?.day_20;
+      const m30 = d.milestones?.day_30;
+      const nextPending = [m10, m20, m30].find((m) => m && m.status === 'pending') || null;
+      const dueDate = nextPending?.dueDate || d.dosageDate;
+      const isOverdue = Boolean(nextPending && nextPending.dueDate < todayStr);
+      const isDueToday = Boolean(nextPending && nextPending.dueDate === todayStr);
+      const isPending = Boolean(nextPending);
+      const isMoved = Boolean(d.movedToCustomerAt);
+      rows.push({
+        rowKey: `dos_${d.id}`,
+        sourceKind: 'dosage',
+        name: d.patientName,
+        phone: d.phone || '',
+        customerId: d.customerId || '',
+        dueDate,
+        statusLabel: nextPending
+          ? isOverdue
+            ? `Day ${nextPending.day} Overdue`
+            : isDueToday
+              ? `Day ${nextPending.day} Due Today`
+              : `Day ${nextPending.day} Scheduled`
+          : 'Dosage Completed',
+        statusTone: isOverdue
+          ? 'overdue'
+          : isDueToday
+            ? 'due_today'
+            : nextPending
+              ? 'upcoming'
+              : 'done',
+        isPending,
+        isMoved,
+        reasonOrProduct: `Dosage: ${d.productName}`,
+        assignedStaffName: d.responsibleStaffName || '',
+        notes: d.notes || '',
+        dosageFollowUp: d,
+        sortWeight: isOverdue ? 0 : isDueToday ? 1 : nextPending ? 2 : 5,
+      });
+    }
+
+    for (const cand of nonPurchasing72h) {
+      rows.push({
+        rowKey: `np_${cand.customer.id}`,
+        sourceKind: 'no_purchase_72h',
+        name: cand.customer.fullName,
+        phone: cand.customer.phone || '',
+        customerId: cand.customer.id,
+        dueDate: cand.dueAtIso.slice(0, 10),
+        statusLabel: `72h No Purchase (${cand.hoursSinceRegistration}h)`,
+        statusTone: 'due_today',
+        isPending: true,
+        isMoved: cand.customer.customerType === 'existing',
+        reasonOrProduct: 'Registered >= 72h with 0 purchases',
+        assignedStaffName: cand.customer.assignedStaffName || '',
+        notes: cand.customer.notes || '',
+        sortWeight: 1,
+      });
+    }
+
+    return rows.sort(
+      (a, b) => a.sortWeight - b.sortWeight || (a.dueDate || '9999').localeCompare(b.dueDate || '9999')
+    );
+  }, [followUps, dosageFollowUps, nonPurchasing72h, todayStr]);
+
+  const pendingFollowUpsCount = useMemo(
+    () => allFollowUpRows.filter((r) => r.isPending).length,
+    [allFollowUpRows]
+  );
+
+  const visibleDashboardFollowUps = useMemo(() => {
+    const q = followUpSearch.trim().toLowerCase();
+    return allFollowUpRows.filter((r) => {
+      if (followUpFilter === 'pending' && !r.isPending) return false;
+      if (followUpFilter === 'dosage' && r.sourceKind !== 'dosage') return false;
+      if (!q) return true;
+      return (
+        r.name.toLowerCase().includes(q) ||
+        r.phone.toLowerCase().includes(q) ||
+        r.reasonOrProduct.toLowerCase().includes(q)
+      );
+    });
+  }, [allFollowUpRows, followUpFilter, followUpSearch]);
 
   const dateBounds = useMemo(() => {
     const current = new Date();
@@ -747,6 +982,282 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
       </div>
       )}
 
+      {/* TOP-PRIORITY FOLLOW-UP CUSTOMERS & PENDING FOLLOW-UPS (Immediately Below Summary Cards) */}
+      <section className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl overflow-hidden shadow-[0_4px_16px_-10px_rgba(15,23,42,0.08)]">
+        <div className="px-5 py-4 border-b border-slate-200 dark:border-slate-800 flex flex-col lg:flex-row lg:items-center justify-between gap-3 bg-slate-50/70 dark:bg-slate-800/40">
+          <div className="flex items-start sm:items-center gap-3">
+            <div className="w-10 h-10 rounded-xl bg-[#132B67] text-white flex items-center justify-center shrink-0">
+              <UserCheck className="w-5 h-5" />
+            </div>
+            <div>
+              <div className="flex flex-wrap items-center gap-2">
+                <h2 className="text-sm sm:text-base font-extrabold text-slate-900 dark:text-white">
+                  Pending Follow-Ups &amp; Follow-Up Customers
+                </h2>
+                <span className="px-2 py-0.5 text-[11px] font-bold font-mono-num rounded-md bg-amber-100 dark:bg-amber-950/70 text-amber-900 dark:text-amber-300 border border-amber-200 dark:border-amber-800">
+                  {pendingFollowUpsCount} pending
+                </span>
+                {dueDosageReminders.length > 0 && (
+                  <span className="px-2 py-0.5 text-[11px] font-bold font-mono-num rounded-md bg-rose-100 dark:bg-rose-950/70 text-rose-800 dark:text-rose-300">
+                    {dueDosageReminders.length} dosage due
+                  </span>
+                )}
+              </div>
+              <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+                Send quick SMS/WhatsApp messages or transfer contacts directly into Customers without duplicates.
+              </p>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            <div className="inline-flex rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 p-0.5 text-xs font-semibold">
+              {(
+                [
+                  { id: 'pending', label: `Pending (${pendingFollowUpsCount})` },
+                  { id: 'all', label: `All (${allFollowUpRows.length})` },
+                  { id: 'dosage', label: `Dosage (${dosageFollowUps.length})` },
+                ] as const
+              ).map((tab) => (
+                <button
+                  key={tab.id}
+                  type="button"
+                  onClick={() => setFollowUpFilter(tab.id)}
+                  className={`px-3 py-1.5 rounded-lg transition-colors ${
+                    followUpFilter === tab.id
+                      ? 'bg-[#132B67] text-white'
+                      : 'text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
+                  }`}
+                >
+                  {tab.label}
+                </button>
+              ))}
+            </div>
+
+            <div className="relative w-full sm:w-52">
+              <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+              <input
+                type="text"
+                value={followUpSearch}
+                onChange={(e) => setFollowUpSearch(e.target.value)}
+                placeholder="Search name or phone..."
+                className="w-full pl-8 pr-3 py-1.5 text-xs bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-xl focus:outline-none focus:ring-2 focus:ring-[#132B67]/30"
+              />
+            </div>
+
+            <button
+              type="button"
+              onClick={() => onNavigate('followups')}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-bold text-[#132B67] dark:text-sky-400 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 rounded-xl whitespace-nowrap"
+            >
+              Open Follow-Ups
+              <ArrowUpRight className="w-3.5 h-3.5" />
+            </button>
+          </div>
+        </div>
+
+        {followUpNotice && (
+          <div
+            className={`mx-5 mt-3 flex items-center justify-between gap-3 px-3.5 py-2.5 rounded-xl border text-xs font-medium ${
+              followUpNotice.type === 'success'
+                ? 'bg-emerald-50 dark:bg-emerald-950/50 border-emerald-200 dark:border-emerald-800 text-emerald-800 dark:text-emerald-200'
+                : 'bg-rose-50 dark:bg-rose-950/50 border-rose-200 dark:border-rose-800 text-rose-800 dark:text-rose-200'
+            }`}
+          >
+            <span className="inline-flex items-center gap-2">
+              <CheckCircle2 className="w-4 h-4 shrink-0" />
+              {followUpNotice.text}
+            </span>
+            <div className="flex items-center gap-3 shrink-0">
+              <button
+                type="button"
+                onClick={() => onNavigate('customers')}
+                className="font-bold underline"
+              >
+                View Customers
+              </button>
+              <button
+                type="button"
+                onClick={() => setFollowUpNotice(null)}
+                className="opacity-75 hover:opacity-100"
+              >
+                Dismiss
+              </button>
+            </div>
+          </div>
+        )}
+
+        {visibleDashboardFollowUps.length === 0 ? (
+          <div className="p-6 text-center text-xs text-slate-500 dark:text-slate-400">
+            {allFollowUpRows.length === 0
+              ? 'No follow-up customers scheduled yet. Open Follow-Ups to record patient dosage plans or schedule customer care follow-ups.'
+              : 'No follow-ups match the selected filter or search query.'}
+          </div>
+        ) : (
+          <div className="overflow-x-auto">
+            <table className="w-full text-left text-xs sm:text-sm">
+              <thead>
+                <tr className="border-b border-slate-100 dark:border-slate-800 text-[11px] font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400 bg-slate-50/50 dark:bg-slate-800/30">
+                  <th className="px-5 py-2.5">Customer / Contact</th>
+                  <th className="px-4 py-2.5">Reason / Dosage</th>
+                  <th className="px-4 py-2.5">Due Date</th>
+                  <th className="px-4 py-2.5">Status</th>
+                  <th className="px-5 py-2.5 text-right">Quick Actions</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                {visibleDashboardFollowUps.slice(0, 12).map((row) => {
+                  const matchedCust =
+                    (row.customerId
+                      ? customers.find((c) => c.id === row.customerId)
+                      : null) || findCustomerByNormalizedPhone(customers, row.phone);
+
+                  const statusBadgeCls =
+                    row.statusTone === 'overdue'
+                      ? 'bg-rose-50 dark:bg-rose-950/60 text-rose-700 dark:text-rose-300 border-rose-200 dark:border-rose-800'
+                      : row.statusTone === 'due_today'
+                        ? 'bg-amber-50 dark:bg-amber-950/60 text-amber-800 dark:text-amber-300 border-amber-200 dark:border-amber-800'
+                        : row.statusTone === 'moved' || row.statusTone === 'done'
+                          ? 'bg-emerald-50 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300 border-emerald-200 dark:border-emerald-800'
+                          : row.statusTone === 'contacted'
+                            ? 'bg-teal-50 dark:bg-teal-950/60 text-teal-700 dark:text-teal-300 border-teal-200 dark:border-teal-800'
+                            : 'bg-sky-50 dark:bg-sky-950/60 text-sky-700 dark:text-sky-300 border-sky-200 dark:border-sky-800';
+
+                  return (
+                    <tr
+                      key={row.rowKey}
+                      className="hover:bg-slate-50/80 dark:hover:bg-slate-800/40 transition-colors"
+                    >
+                      <td className="px-5 py-3">
+                        <div className="font-bold text-slate-900 dark:text-white flex items-center gap-1.5 flex-wrap">
+                          <span>{row.name}</span>
+                          {matchedCust && (
+                            <span
+                              title={`Linked to customer: ${matchedCust.fullName}`}
+                              className="inline-flex items-center gap-0.5 px-1.5 py-0.5 text-[10px] font-semibold rounded bg-emerald-50 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800"
+                            >
+                              <Link2 className="w-2.5 h-2.5" />
+                              Customer
+                            </span>
+                          )}
+                        </div>
+                        <div className="text-[11px] font-mono-num text-slate-500 dark:text-slate-400">
+                          {row.phone || 'No phone number'}
+                        </div>
+                      </td>
+                      <td className="px-4 py-3 text-xs text-slate-700 dark:text-slate-300 max-w-[240px]">
+                        <div className="truncate font-medium">{row.reasonOrProduct}</div>
+                        <div className="text-[10px] uppercase tracking-wider text-slate-400 mt-0.5">
+                          {row.sourceKind === 'dosage'
+                            ? 'Dosage Plan'
+                            : row.sourceKind === 'no_purchase_72h'
+                              ? '72h Outreach'
+                              : 'Care Follow-Up'}
+                        </div>
+                      </td>
+                      <td className="px-4 py-3 font-mono-num text-xs text-slate-600 dark:text-slate-300 whitespace-nowrap">
+                        {row.dueDate ? formatDate(row.dueDate) : '—'}
+                      </td>
+                      <td className="px-4 py-3 whitespace-nowrap">
+                        <span
+                          className={`inline-flex items-center px-2 py-0.5 text-[10px] font-bold uppercase rounded-md border ${statusBadgeCls}`}
+                        >
+                          {row.statusLabel}
+                        </span>
+                      </td>
+                      <td className="px-5 py-3 text-right whitespace-nowrap">
+                        <div className="inline-flex items-center justify-end gap-1.5">
+                          {canManageFollowUps && (
+                            <>
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setSmsTarget({
+                                    name: row.name,
+                                    phone: row.phone,
+                                    customerId: matchedCust?.id || row.customerId || '',
+                                    reason: row.reasonOrProduct,
+                                    productName: row.dosageFollowUp?.productName,
+                                    preferredChannel:
+                                      row.dosageFollowUp?.preferredChannel === 'whatsapp'
+                                        ? 'whatsapp'
+                                        : 'sms',
+                                    followUpItem: row.followUpItem || null,
+                                  })
+                                }
+                                title="Send SMS or WhatsApp follow-up"
+                                className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-bold text-white bg-[#132B67] hover:bg-[#0F2557] rounded-lg transition-colors shadow-2xs"
+                              >
+                                <Send className="w-3.5 h-3.5" />
+                                SMS
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setMoveTarget({
+                                    sourceKind: row.sourceKind,
+                                    fullName: row.name,
+                                    phone: row.phone,
+                                    customerId: matchedCust?.id || row.customerId || '',
+                                    notes: row.notes,
+                                    assignedStaffName: row.assignedStaffName,
+                                    reason: row.followUpItem?.reason || row.reasonOrProduct,
+                                    productName: row.dosageFollowUp?.productName,
+                                    conversationsCount: row.conversationsCount,
+                                    followUpItem: row.followUpItem || null,
+                                    dosageFollowUp: row.dosageFollowUp || null,
+                                  })
+                                }
+                                title={
+                                  row.isMoved
+                                    ? 'Already moved to Customers — click to sync or update details'
+                                    : 'Transfer contact into Customers module'
+                                }
+                                className={`inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-bold rounded-lg transition-colors ${
+                                  row.isMoved
+                                    ? 'text-emerald-700 dark:text-emerald-300 bg-emerald-50 dark:bg-emerald-950/50 border border-emerald-200 dark:border-emerald-800 hover:bg-emerald-100'
+                                    : 'text-white bg-emerald-600 hover:bg-emerald-700 shadow-2xs'
+                                }`}
+                              >
+                                <UserPlus className="w-3.5 h-3.5" />
+                                {row.isMoved ? 'In Customers' : 'Move to Customers'}
+                              </button>
+                            </>
+                          )}
+                          {!canManageFollowUps && (
+                            <button
+                              type="button"
+                              onClick={() => onNavigate('followups')}
+                              className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-semibold text-slate-600 dark:text-slate-300 border border-slate-200 dark:border-slate-700 rounded-lg"
+                            >
+                              <MessageSquare className="w-3.5 h-3.5" />
+                              View
+                            </button>
+                          )}
+                        </div>
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+            {visibleDashboardFollowUps.length > 12 && (
+              <div className="px-5 py-2.5 border-t border-slate-100 dark:border-slate-800 bg-slate-50/50 dark:bg-slate-800/30 flex items-center justify-between text-xs text-slate-500">
+                <span>
+                  Showing top 12 of {visibleDashboardFollowUps.length} follow-up contacts
+                </span>
+                <button
+                  type="button"
+                  onClick={() => onNavigate('followups')}
+                  className="font-bold text-[#132B67] dark:text-sky-400 hover:underline"
+                >
+                  View all {visibleDashboardFollowUps.length} follow-ups →
+                </button>
+              </div>
+            )}
+          </div>
+        )}
+      </section>
+
       {/* Charts Row */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
         <div className="lg:col-span-8 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-5">
@@ -1120,6 +1631,37 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
           </div>
         </div>
       </div>
+
+      {/* Quick SMS / WhatsApp Composer Modal */}
+      {smsTarget && (
+        <FollowUpSmsComposerModal
+          tenant={tenant}
+          smsConfig={smsConfig}
+          contact={smsTarget}
+          initialLanguage={language}
+          onClose={() => setSmsTarget(null)}
+          onSent={async (feedbackText) => {
+            setSmsTarget(null);
+            setFollowUpNotice({ type: 'success', text: feedbackText });
+            await onRefresh();
+          }}
+        />
+      )}
+
+      {/* Move Follow-Up Contact to Customers Modal */}
+      {moveTarget && (
+        <MoveToCustomerModal
+          tenant={tenant}
+          customers={customers}
+          target={moveTarget}
+          onClose={() => setMoveTarget(null)}
+          onTransferred={async (_res, feedbackText) => {
+            setMoveTarget(null);
+            setFollowUpNotice({ type: 'success', text: feedbackText });
+            await onRefresh();
+          }}
+        />
+      )}
     </div>
   );
 };

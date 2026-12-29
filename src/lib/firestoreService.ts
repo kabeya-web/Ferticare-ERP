@@ -30,6 +30,7 @@ import {
   generateSafeId,
   maskEmailAddress,
   normalizeLoginPhone,
+  normalizeTanzanianPhone,
   sanitizeId,
   todayIsoDate,
 } from './format';
@@ -107,6 +108,8 @@ import {
   type StaffPermissions,
   type StaffRole,
   type StockMovement,
+  type SubscriptionHistoryActionType,
+  type SubscriptionHistoryEntry,
   type SubscriptionPayment,
   type SubscriptionPlan,
   type SubscriptionStatus,
@@ -2848,6 +2851,315 @@ export async function updateFollowUpStatus(
   }
 }
 
+export function normalizePhoneKeyForMatch(rawPhone: string): string {
+  const tz = normalizeTanzanianPhone(rawPhone || '');
+  const digits = (tz || rawPhone || '').replace(/\D+/g, '');
+  if (digits.length >= 9) return digits.slice(-9);
+  return digits;
+}
+
+export function findCustomerByNormalizedPhone(
+  customers: Customer[],
+  phone: string
+): Customer | null {
+  const targetKey = normalizePhoneKeyForMatch(phone);
+  if (targetKey.length < 7) return null;
+  // Prefer non-archived match first, fall back to archived match so we never duplicate a phone number
+  const activeMatch = customers.find(
+    (c) => !c.archived && normalizePhoneKeyForMatch(c.phone || '') === targetKey
+  );
+  if (activeMatch) return activeMatch;
+  const altActiveMatch = customers.find(
+    (c) => !c.archived && c.altPhone && normalizePhoneKeyForMatch(c.altPhone) === targetKey
+  );
+  if (altActiveMatch) return altActiveMatch;
+  return (
+    customers.find(
+      (c) =>
+        normalizePhoneKeyForMatch(c.phone || '') === targetKey ||
+        (c.altPhone && normalizePhoneKeyForMatch(c.altPhone) === targetKey)
+    ) || null
+  );
+}
+
+export interface TransferFollowUpToCustomerInput {
+  tenantId: string;
+  sourceKind: 'general' | 'dosage' | 'no_purchase_72h';
+  sourceFollowUp?: FollowUpItem | null;
+  sourceDosage?: DosageFollowUp | null;
+  sourceCustomerId?: string;
+  fullName: string;
+  phone: string;
+  altPhone?: string;
+  email?: string;
+  address?: string;
+  region?: string;
+  district?: string;
+  customerType?: CustomerType;
+  assignedStaffName?: string;
+  notes?: string;
+  /** When true and a customer with the same phone already exists, link follow-up history to that existing customer instead of blocking. */
+  linkToExistingIfDuplicate?: boolean;
+}
+
+export interface TransferFollowUpToCustomerResult {
+  customerId: string;
+  customerName: string;
+  customerPhone: string;
+  mode: 'created' | 'linked_existing';
+  linkedFollowUpsCount: number;
+  linkedDosageCount: number;
+  duplicateBlocked?: boolean;
+  existingCustomer?: Customer;
+}
+
+/**
+ * Atomically transfers a Follow-Up contact into the Customers module:
+ * 1. Performs a fresh Firestore duplicate check by normalized phone number.
+ * 2. Either creates a new Customer record or links to the existing matched Customer (preventing duplicates).
+ * 3. Preserves all follow-up conversation/care history and links both the source record and any sibling unlinked follow-ups with the same phone.
+ * 4. Automatically updates the Follow-Up status to 'moved_to_customers' without deleting any historical records.
+ */
+export async function transferFollowUpContactToCustomer(
+  input: TransferFollowUpToCustomerInput
+): Promise<TransferFollowUpToCustomerResult> {
+  const user = auth.currentUser;
+  if (!user) throw new Error('Please sign in to transfer this contact.');
+
+  const cleanName = clampStr(input.fullName.trim(), FIELD_LIMITS.NAME_MAX);
+  const cleanPhone = clampStr(input.phone.trim(), FIELD_LIMITS.PHONE_MAX);
+  if (!cleanName) throw new Error('Customer full name is required.');
+  if (!cleanPhone || cleanPhone.replace(/\D+/g, '').length < 7) {
+    throw new Error('A valid phone number is required before moving to Customers.');
+  }
+
+  const staffName = clampStr(user.displayName || user.email || 'Staff', FIELD_LIMITS.NAME_MAX);
+  const nowIso = new Date().toISOString();
+  const today = todayIsoDate();
+
+  // 1. Fresh Firestore read for authoritative duplicate check & sibling history linking
+  const [freshCustomers, freshFollowUps, freshDosages] = await Promise.all([
+    listCustomers(input.tenantId, 1000),
+    listFollowUps(input.tenantId, 500),
+    listDosageFollowUps(input.tenantId, 500),
+  ]);
+
+  let existingMatch: Customer | null = null;
+  if (input.sourceCustomerId) {
+    existingMatch = freshCustomers.find((c) => c.id === input.sourceCustomerId) || null;
+  }
+  if (!existingMatch) {
+    existingMatch = findCustomerByNormalizedPhone(freshCustomers, cleanPhone);
+  }
+
+  if (existingMatch && !input.linkToExistingIfDuplicate) {
+    return {
+      customerId: existingMatch.id,
+      customerName: existingMatch.fullName,
+      customerPhone: existingMatch.phone,
+      mode: 'linked_existing',
+      linkedFollowUpsCount: 0,
+      linkedDosageCount: 0,
+      duplicateBlocked: true,
+      existingCustomer: existingMatch,
+    };
+  }
+
+  const targetCustomerId = existingMatch ? existingMatch.id : generateSafeId('cust');
+  const targetCustomerName = existingMatch ? existingMatch.fullName : cleanName;
+  const targetCustomerPhone = existingMatch ? existingMatch.phone || cleanPhone : cleanPhone;
+  const mode: 'created' | 'linked_existing' = existingMatch ? 'linked_existing' : 'created';
+  const sourceRecordId = clampStr(
+    input.sourceFollowUp?.id || input.sourceDosage?.id || input.sourceCustomerId || '',
+    128
+  );
+
+  const path = `tenants/${input.tenantId}/customers/${targetCustomerId}`;
+
+  try {
+    const batch = writeBatch(db);
+    const customerRef = doc(db, 'tenants', input.tenantId, 'customers', targetCustomerId);
+
+    const incomingNotes = (input.notes || '').trim();
+    if (!existingMatch) {
+      batch.set(customerRef, {
+        tenantId: input.tenantId,
+        fullName: cleanName,
+        phone: cleanPhone,
+        altPhone: clampStr((input.altPhone || '').trim(), FIELD_LIMITS.PHONE_MAX),
+        email: clampStr((input.email || '').trim(), FIELD_LIMITS.EMAIL_MAX),
+        address: clampStr((input.address || '').trim(), FIELD_LIMITS.ADDRESS_MAX),
+        region: clampStr((input.region || '').trim(), 80),
+        district: clampStr((input.district || '').trim(), 80),
+        customerType: input.customerType || 'existing',
+        optOutMarketing: false,
+        assignedStaffName: clampStr((input.assignedStaffName || staffName).trim(), FIELD_LIMITS.NAME_MAX),
+        archived: false,
+        notes: clampStr(incomingNotes, FIELD_LIMITS.LONG_NOTES_MAX),
+        totalPurchases: 0,
+        totalDebt: 0,
+        lastFollowUpDate: today,
+        sourceRecordId,
+        createdBy: user.uid,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    } else {
+      // Safely enrich existing customer profile without overwriting financial totals or existing notes
+      const mergedNotes = incomingNotes
+        ? existingMatch.notes && existingMatch.notes.includes(incomingNotes)
+          ? existingMatch.notes
+          : [existingMatch.notes, incomingNotes].filter(Boolean).join('\n')
+        : existingMatch.notes || '';
+
+      const customerPatch: Record<string, unknown> = {
+        lastFollowUpDate: today,
+        updatedAt: serverTimestamp(),
+      };
+      if (mergedNotes !== (existingMatch.notes || '')) {
+        customerPatch.notes = clampStr(mergedNotes, FIELD_LIMITS.LONG_NOTES_MAX);
+      }
+      if (!existingMatch.altPhone && input.altPhone?.trim()) {
+        customerPatch.altPhone = clampStr(input.altPhone.trim(), FIELD_LIMITS.PHONE_MAX);
+      }
+      if (!existingMatch.email && input.email?.trim()) {
+        customerPatch.email = clampStr(input.email.trim(), FIELD_LIMITS.EMAIL_MAX);
+      }
+      if (!existingMatch.address && input.address?.trim()) {
+        customerPatch.address = clampStr(input.address.trim(), FIELD_LIMITS.ADDRESS_MAX);
+      }
+      if (!existingMatch.region && input.region?.trim()) {
+        customerPatch.region = clampStr(input.region.trim(), 80);
+      }
+      if (!existingMatch.district && input.district?.trim()) {
+        customerPatch.district = clampStr(input.district.trim(), 80);
+      }
+      if (!existingMatch.assignedStaffName && input.assignedStaffName?.trim()) {
+        customerPatch.assignedStaffName = clampStr(input.assignedStaffName.trim(), FIELD_LIMITS.NAME_MAX);
+      }
+      if (existingMatch.customerType === 'potential' && input.customerType === 'existing') {
+        customerPatch.customerType = 'existing';
+      }
+      batch.update(customerRef, customerPatch);
+    }
+
+    let linkedFollowUpsCount = 0;
+    let linkedDosageCount = 0;
+    const phoneKey = normalizePhoneKeyForMatch(cleanPhone);
+
+    // 2. Update the source general FollowUpItem (preserve full conversation history + update status)
+    const updatedFollowUpIds = new Set<string>();
+    if (input.sourceKind === 'general' && input.sourceFollowUp) {
+      const freshSource =
+        freshFollowUps.find((f) => f.id === input.sourceFollowUp!.id) || input.sourceFollowUp;
+      const transferLog: FollowUpConversation = {
+        date: nowIso,
+        staffName,
+        method: 'in_person',
+        notes:
+          mode === 'created'
+            ? `Moved contact details (${cleanName}, ${cleanPhone}) into Customers module and linked follow-up history.`
+            : `Linked follow-up history to existing Customer profile (${targetCustomerName}, ${targetCustomerPhone}).`,
+        outcome: mode === 'created' ? 'Moved to Customers' : 'Linked to Existing Customer',
+        nextFollowUpDate: '',
+      };
+      const nextConversations = [...(freshSource.conversations || []).slice(-29), transferLog];
+      batch.update(doc(db, 'tenants', input.tenantId, 'followUps', freshSource.id), {
+        customerId: targetCustomerId,
+        customerName: targetCustomerName,
+        customerPhone: targetCustomerPhone,
+        status: 'moved_to_customers' as FollowUpStatus,
+        conversations: nextConversations,
+        completedByUid: user.uid,
+        completedByName: staffName,
+        completedAtIso: nowIso,
+        closedReason:
+          mode === 'created'
+            ? 'Moved to Customers module'
+            : 'Linked to existing Customer profile',
+        movedToCustomerAt: nowIso,
+        movedToCustomerByName: staffName,
+        updatedAt: serverTimestamp(),
+      });
+      updatedFollowUpIds.add(freshSource.id);
+      linkedFollowUpsCount += 1;
+    }
+
+    // 3. Update the source DosageFollowUp if transfer initiated from Dosage tab
+    const updatedDosageIds = new Set<string>();
+    if (input.sourceKind === 'dosage' && input.sourceDosage) {
+      batch.update(doc(db, 'tenants', input.tenantId, 'dosageFollowUps', input.sourceDosage.id), {
+        customerId: targetCustomerId,
+        patientName: targetCustomerName,
+        phone: targetCustomerPhone,
+        movedToCustomerAt: nowIso,
+        movedToCustomerByName: staffName,
+        updatedAt: serverTimestamp(),
+      });
+      updatedDosageIds.add(input.sourceDosage.id);
+      linkedDosageCount += 1;
+    }
+
+    // 4. Link any sibling unlinked follow-ups & dosage plans matching the same phone (preserves complete history)
+    if (phoneKey.length >= 7) {
+      for (const fu of freshFollowUps) {
+        if (updatedFollowUpIds.has(fu.id)) continue;
+        if (linkedFollowUpsCount + linkedDosageCount >= 200) break;
+        const fuKey = normalizePhoneKeyForMatch(fu.customerPhone || '');
+        if (fuKey === phoneKey && (!fu.customerId || fu.customerId !== targetCustomerId)) {
+          batch.update(doc(db, 'tenants', input.tenantId, 'followUps', fu.id), {
+            customerId: targetCustomerId,
+            movedToCustomerAt: fu.movedToCustomerAt || nowIso,
+            movedToCustomerByName: fu.movedToCustomerByName || staffName,
+            updatedAt: serverTimestamp(),
+          });
+          updatedFollowUpIds.add(fu.id);
+          linkedFollowUpsCount += 1;
+        }
+      }
+      for (const df of freshDosages) {
+        if (updatedDosageIds.has(df.id)) continue;
+        if (linkedFollowUpsCount + linkedDosageCount >= 250) break;
+        const dfKey = normalizePhoneKeyForMatch(df.phone || '');
+        if (dfKey === phoneKey && (!df.customerId || df.customerId !== targetCustomerId)) {
+          batch.update(doc(db, 'tenants', input.tenantId, 'dosageFollowUps', df.id), {
+            customerId: targetCustomerId,
+            movedToCustomerAt: df.movedToCustomerAt || nowIso,
+            movedToCustomerByName: df.movedToCustomerByName || staffName,
+            updatedAt: serverTimestamp(),
+          });
+          updatedDosageIds.add(df.id);
+          linkedDosageCount += 1;
+        }
+      }
+    }
+
+    await batch.commit();
+
+    await logAuditEvent({
+      tenantId: input.tenantId,
+      action: 'MOVE_FOLLOW_UP_TO_CUSTOMER',
+      entityType: 'customer',
+      entityId: targetCustomerId,
+      summary:
+        mode === 'created'
+          ? `Moved follow-up contact ${targetCustomerName} (${targetCustomerPhone}) to Customers module (${linkedFollowUpsCount} care follow-ups & ${linkedDosageCount} dosage plans linked)`
+          : `Linked follow-up contact ${targetCustomerName} (${targetCustomerPhone}) to existing Customer profile without creating a duplicate (${linkedFollowUpsCount} care follow-ups & ${linkedDosageCount} dosage plans linked)`,
+    });
+
+    return {
+      customerId: targetCustomerId,
+      customerName: targetCustomerName,
+      customerPhone: targetCustomerPhone,
+      mode,
+      linkedFollowUpsCount,
+      linkedDosageCount,
+    };
+  } catch (err) {
+    handleFirestoreError(err, OperationType.WRITE, path);
+  }
+}
+
 // =========================================================
 // SMS CAMPAIGNS & SHOP SMS CONFIG
 // =========================================================
@@ -4576,20 +4888,33 @@ export async function listAllSubscriptionPayments(): Promise<SubscriptionPayment
   }
 }
 
+export interface ReviewPaymentDateOverrides {
+  customStartDate?: Date;
+  customExpiryDate?: Date;
+  customNextPaymentDueDate?: Date;
+  customDurationDays?: number;
+  customPlanId?: string;
+  customPlanName?: string;
+  customStatus?: SubscriptionStatus;
+}
+
 export async function reviewSubscriptionPayment(
   payment: SubscriptionPayment,
   decision: 'approved' | 'rejected',
   adminNotes: string,
   planDurationDays?: number,
-  planMaxEmployees?: number
+  planMaxEmployees?: number,
+  overrides?: ReviewPaymentDateOverrides
 ): Promise<void> {
   const user = auth.currentUser;
   if (!user) throw new Error('Not signed in');
   const { calculateSubscriptionPeriod, resolvePlanDurationDays } = await import('./subscriptionPackages');
   const resolvedDurationDays =
-    planDurationDays && planDurationDays > 0
-      ? planDurationDays
-      : resolvePlanDurationDays(payment);
+    overrides?.customDurationDays && overrides.customDurationDays > 0
+      ? Math.round(overrides.customDurationDays)
+      : planDurationDays && planDurationDays > 0
+        ? planDurationDays
+        : resolvePlanDurationDays(payment);
   const path = `subscriptionPayments/${payment.id}`;
   try {
     const batch = writeBatch(db);
@@ -4602,23 +4927,59 @@ export async function reviewSubscriptionPayment(
 
     if (decision === 'approved') {
       const tenantSnap = await getDoc(doc(db, 'tenants', payment.tenantId));
-      const existingData = tenantSnap.exists() ? tenantSnap.data() : {};
-      const existingStatus = existingData.subscriptionStatus as SubscriptionStatus | undefined;
-      const existingExp = existingData.subscriptionExpiresAt as Timestamp | undefined;
-      const { startDate, expiryDate } = calculateSubscriptionPeriod({
+      if (!tenantSnap.exists()) throw new Error('Target shop record was not found.');
+      const existingData = tenantSnap.data();
+      const existingStatus = (existingData.subscriptionStatus as SubscriptionStatus | undefined) || 'trial';
+      const existingStart = (existingData.subscriptionStartAt as Timestamp | undefined) || Timestamp.now();
+      const existingExp = (existingData.subscriptionExpiresAt as Timestamp | undefined) || Timestamp.now();
+      const existingNextDue = existingData.nextPaymentDueAt as Timestamp | undefined;
+      const prevPlanId = String(existingData.subscriptionPlanId || '');
+      const prevPlanName = String(existingData.subscriptionPlanName || 'Trial');
+
+      const calculated = calculateSubscriptionPeriod({
         approvalDate: new Date(),
         existingStatus,
         existingExpiresAt: existingExp,
         durationDays: resolvedDurationDays,
       });
-      const nextExpiry = Timestamp.fromDate(expiryDate);
-      const nextExpiryDate = expiryDate;
+
+      const startDate =
+        overrides?.customStartDate && !Number.isNaN(overrides.customStartDate.getTime())
+          ? overrides.customStartDate
+          : calculated.startDate;
+      const expiryDate =
+        overrides?.customExpiryDate && !Number.isNaN(overrides.customExpiryDate.getTime())
+          ? overrides.customExpiryDate
+          : calculated.expiryDate;
+
+      if (expiryDate.getTime() <= startDate.getTime()) {
+        throw new Error('Subscription expiry date and time must be after the start date and time.');
+      }
+
+      const nextDueDate =
+        overrides?.customNextPaymentDueDate && !Number.isNaN(overrides.customNextPaymentDueDate.getTime())
+          ? overrides.customNextPaymentDueDate
+          : expiryDate;
+
+      const finalPlanId = clampStr(overrides?.customPlanId || payment.planId, 128);
+      const finalPlanName = clampStr(overrides?.customPlanName || payment.planName, 80);
+      const finalStatus: SubscriptionStatus = overrides?.customStatus || 'active';
+      const finalDurationDays = Math.max(
+        1,
+        Math.min(3650, Math.round((expiryDate.getTime() - startDate.getTime()) / 86_400_000))
+      );
+
+      const startTs = Timestamp.fromDate(startDate);
+      const expiryTs = Timestamp.fromDate(expiryDate);
+      const nextDueTs = Timestamp.fromDate(nextDueDate);
+
       const tenantPatch: Record<string, unknown> = {
-        subscriptionPlanId: payment.planId,
-        subscriptionPlanName: payment.planName,
-        subscriptionStatus: 'active',
-        subscriptionStartAt: Timestamp.fromDate(startDate),
-        subscriptionExpiresAt: nextExpiry,
+        subscriptionPlanId: finalPlanId,
+        subscriptionPlanName: finalPlanName,
+        subscriptionStatus: finalStatus,
+        subscriptionStartAt: startTs,
+        subscriptionExpiresAt: expiryTs,
+        nextPaymentDueAt: nextDueTs,
         updatedAt: serverTimestamp(),
       };
       if (planMaxEmployees && planMaxEmployees > 0) {
@@ -4626,12 +4987,46 @@ export async function reviewSubscriptionPayment(
       }
       batch.update(doc(db, 'tenants', payment.tenantId), tenantPatch);
 
-      // Notify shop owner of approved subscription activation
+      // Immutable Subscription History audit record
+      const historyId = generateSafeId('subhist');
+      const historyPayload: Record<string, unknown> = {
+        tenantId: payment.tenantId,
+        tenantName: clampStr(String(existingData.name || payment.tenantName || 'Shop'), FIELD_LIMITS.NAME_MAX),
+        actionType: 'payment_approval' as SubscriptionHistoryActionType,
+        previousPlanId: clampStr(prevPlanId, 128),
+        previousPlanName: clampStr(prevPlanName, 80),
+        newPlanId: finalPlanId,
+        newPlanName: finalPlanName,
+        previousStatus: existingStatus,
+        newStatus: finalStatus,
+        previousStartAt: existingStart,
+        previousExpiresAt: existingExp,
+        newStartAt: startTs,
+        newExpiresAt: expiryTs,
+        newNextPaymentDueAt: nextDueTs,
+        durationDays: finalDurationDays,
+        paymentId: payment.id,
+        transactionReference: clampStr(payment.transactionReference, FIELD_LIMITS.NAME_MAX),
+        adminUid: user.uid,
+        adminEmail: clampStr(user.email || '', FIELD_LIMITS.EMAIL_MAX),
+        adminName: clampStr(user.displayName || user.email || 'System Admin', FIELD_LIMITS.NAME_MAX),
+        reason: clampStr(
+          adminNotes.trim() || `Approved payment ${payment.transactionReference} (${finalPlanName}, ${finalDurationDays} days)`,
+          500
+        ),
+        createdAt: serverTimestamp(),
+      };
+      if (existingNextDue) {
+        historyPayload.previousNextPaymentDueAt = existingNextDue;
+      }
+      batch.set(doc(db, 'subscriptionHistory', historyId), historyPayload);
+
+      // Notify shop owner of approved subscription activation with exact dates
       const notifId = generateSafeId('ntf');
       batch.set(doc(db, 'platformNotifications', notifId), {
-        title: clampStr(`Subscription Activated: ${payment.planName}`, 140),
+        title: clampStr(`Subscription Activated: ${finalPlanName}`, 140),
         message: clampStr(
-          `Your payment (${payment.transactionReference}, ${payment.currency} ${payment.amount.toLocaleString()}) was approved. Your ${payment.planName} package is active until ${nextExpiryDate.toISOString().slice(0, 10)}.`,
+          `Your payment (${payment.transactionReference}, ${payment.currency} ${payment.amount.toLocaleString()}) was approved. Active from ${startDate.toISOString().slice(0, 10)} until ${expiryDate.toISOString().slice(0, 10)}. Next payment due: ${nextDueDate.toISOString().slice(0, 10)}.`,
           800
         ),
         targetTenantId: payment.tenantId,
@@ -4645,7 +5040,7 @@ export async function reviewSubscriptionPayment(
       batch.set(doc(db, 'platformNotifications', notifId), {
         title: clampStr(`Subscription Payment Needs Attention`, 140),
         message: clampStr(
-          `Your payment submission (${payment.transactionReference}) was rejected by Super Admin. Note: ${adminNotes || 'Please verify payment proof and resubmit.'}`,
+          `Your payment submission (${payment.transactionReference}) was rejected by System Admin. Note: ${adminNotes || 'Please verify payment proof and resubmit.'}`,
           800
         ),
         targetTenantId: payment.tenantId,
@@ -4667,6 +5062,155 @@ export async function reviewSubscriptionPayment(
   }
 }
 
+export async function adminUpdateTenantSubscriptionDates(params: {
+  tenantId: string;
+  startDate: Date;
+  expiryDate: Date;
+  nextPaymentDueDate: Date;
+  subscriptionStatus: SubscriptionStatus;
+  subscriptionPlanId: string;
+  subscriptionPlanName: string;
+  reason: string;
+}): Promise<void> {
+  const user = auth.currentUser;
+  if (!user) throw new Error('Not signed in');
+  if (Number.isNaN(params.startDate.getTime())) {
+    throw new Error('Please enter a valid subscription start date and time.');
+  }
+  if (Number.isNaN(params.expiryDate.getTime())) {
+    throw new Error('Please enter a valid subscription expiry date and time.');
+  }
+  if (Number.isNaN(params.nextPaymentDueDate.getTime())) {
+    throw new Error('Please enter a valid next payment due date and time.');
+  }
+  if (params.expiryDate.getTime() <= params.startDate.getTime()) {
+    throw new Error('Subscription expiry date and time must be strictly after the start date and time.');
+  }
+  const cleanReason = clampStr(params.reason, 500);
+  if (cleanReason.length < 3) {
+    throw new Error('Please provide a clear reason for modifying the subscription dates (at least 3 characters).');
+  }
+
+  const path = `tenants/${params.tenantId}`;
+  try {
+    const tenantSnap = await getDoc(doc(db, 'tenants', params.tenantId));
+    if (!tenantSnap.exists()) throw new Error('Shop record not found.');
+    const existingData = tenantSnap.data();
+
+    const prevStatus = (existingData.subscriptionStatus as SubscriptionStatus | undefined) || 'trial';
+    const prevPlanId = String(existingData.subscriptionPlanId || '');
+    const prevPlanName = String(existingData.subscriptionPlanName || 'Trial');
+    const prevStart = (existingData.subscriptionStartAt as Timestamp | undefined) || Timestamp.now();
+    const prevExp = (existingData.subscriptionExpiresAt as Timestamp | undefined) || Timestamp.now();
+    const prevNextDue = existingData.nextPaymentDueAt as Timestamp | undefined;
+
+    const newStartTs = Timestamp.fromDate(params.startDate);
+    const newExpTs = Timestamp.fromDate(params.expiryDate);
+    const newNextDueTs = Timestamp.fromDate(params.nextPaymentDueDate);
+    const durationDays = Math.max(
+      1,
+      Math.min(3650, Math.round((params.expiryDate.getTime() - params.startDate.getTime()) / 86_400_000))
+    );
+
+    const prevExpMs = prevExp.toDate().getTime();
+    const newExpMs = params.expiryDate.getTime();
+    let actionType: SubscriptionHistoryActionType = 'date_adjustment';
+    if (params.subscriptionPlanId !== prevPlanId && params.subscriptionPlanName !== prevPlanName) {
+      actionType = 'package_change';
+    } else if (newExpMs > prevExpMs + 60_000) {
+      actionType = 'extension';
+    } else if (newExpMs < prevExpMs - 60_000) {
+      actionType = 'shortening';
+    } else if (params.subscriptionStatus !== prevStatus) {
+      actionType = 'status_change';
+    }
+
+    const batch = writeBatch(db);
+    batch.update(doc(db, 'tenants', params.tenantId), {
+      subscriptionPlanId: clampStr(params.subscriptionPlanId, 128),
+      subscriptionPlanName: clampStr(params.subscriptionPlanName, 80),
+      subscriptionStatus: params.subscriptionStatus,
+      subscriptionStartAt: newStartTs,
+      subscriptionExpiresAt: newExpTs,
+      nextPaymentDueAt: newNextDueTs,
+      updatedAt: serverTimestamp(),
+    });
+
+    const historyId = generateSafeId('subhist');
+    const historyPayload: Record<string, unknown> = {
+      tenantId: params.tenantId,
+      tenantName: clampStr(String(existingData.name || 'Shop'), FIELD_LIMITS.NAME_MAX),
+      actionType,
+      previousPlanId: clampStr(prevPlanId, 128),
+      previousPlanName: clampStr(prevPlanName, 80),
+      newPlanId: clampStr(params.subscriptionPlanId, 128),
+      newPlanName: clampStr(params.subscriptionPlanName, 80),
+      previousStatus: prevStatus,
+      newStatus: params.subscriptionStatus,
+      previousStartAt: prevStart,
+      previousExpiresAt: prevExp,
+      newStartAt: newStartTs,
+      newExpiresAt: newExpTs,
+      newNextPaymentDueAt: newNextDueTs,
+      durationDays,
+      adminUid: user.uid,
+      adminEmail: clampStr(user.email || '', FIELD_LIMITS.EMAIL_MAX),
+      adminName: clampStr(user.displayName || user.email || 'System Admin', FIELD_LIMITS.NAME_MAX),
+      reason: cleanReason,
+      createdAt: serverTimestamp(),
+    };
+    if (prevNextDue) {
+      historyPayload.previousNextPaymentDueAt = prevNextDue;
+    }
+    batch.set(doc(db, 'subscriptionHistory', historyId), historyPayload);
+
+    const notifId = generateSafeId('ntf');
+    batch.set(doc(db, 'platformNotifications', notifId), {
+      title: clampStr(`Subscription Updated: ${params.subscriptionPlanName}`, 140),
+      message: clampStr(
+        `System Admin updated your subscription (${params.subscriptionStatus.toUpperCase()}). Active period: ${params.startDate.toISOString().slice(0, 10)} to ${params.expiryDate.toISOString().slice(0, 10)}. Next payment due: ${params.nextPaymentDueDate.toISOString().slice(0, 10)}. Note: ${cleanReason}`,
+        800
+      ),
+      targetTenantId: params.tenantId,
+      severity: params.subscriptionStatus === 'suspended' || params.subscriptionStatus === 'expired' ? 'warning' : 'info',
+      createdBy: user.uid,
+      createdAt: serverTimestamp(),
+    });
+
+    await batch.commit();
+    await logAuditEvent({
+      tenantId: params.tenantId,
+      action: 'ADMIN_SUBSCRIPTION_DATES_UPDATE',
+      entityType: 'tenant',
+      entityId: params.tenantId,
+      summary: `Updated subscription dates (${params.subscriptionPlanName}, ${params.subscriptionStatus}, ${params.startDate.toISOString().slice(0, 10)} → ${params.expiryDate.toISOString().slice(0, 10)}): ${cleanReason}`,
+      previousValue: `${prevPlanName} (${prevStatus}) ${prevStart.toDate().toISOString().slice(0, 10)} → ${prevExp.toDate().toISOString().slice(0, 10)}`,
+      newValue: `${params.subscriptionPlanName} (${params.subscriptionStatus}) ${params.startDate.toISOString().slice(0, 10)} → ${params.expiryDate.toISOString().slice(0, 10)}`,
+    });
+  } catch (err) {
+    handleFirestoreError(err, OperationType.UPDATE, path);
+  }
+}
+
+export async function listSubscriptionHistory(tenantId?: string): Promise<SubscriptionHistoryEntry[]> {
+  const path = 'subscriptionHistory';
+  try {
+    const q = tenantId
+      ? query(collection(db, 'subscriptionHistory'), where('tenantId', '==', tenantId), limit(100))
+      : query(collection(db, 'subscriptionHistory'), orderBy('createdAt', 'desc'), limit(150));
+    const snap = await getDocs(q);
+    const items = mapDocs<SubscriptionHistoryEntry>(snap);
+    items.sort((a, b) => {
+      const aMs = a.createdAt?.toDate ? a.createdAt.toDate().getTime() : 0;
+      const bMs = b.createdAt?.toDate ? b.createdAt.toDate().getTime() : 0;
+      return bMs - aMs;
+    });
+    return items;
+  } catch (err) {
+    handleFirestoreError(err, OperationType.LIST, path);
+  }
+}
+
 export async function adminUpdateTenantSubscription(
   tenantId: string,
   updates: {
@@ -4674,27 +5218,91 @@ export async function adminUpdateTenantSubscription(
     subscriptionPlanId?: string;
     subscriptionPlanName?: string;
     extendDays?: number;
+    reason?: string;
   }
 ): Promise<void> {
+  const user = auth.currentUser;
+  if (!user) throw new Error('Not signed in');
   const path = `tenants/${tenantId}`;
   try {
     const tenantSnap = await getDoc(doc(db, 'tenants', tenantId));
     if (!tenantSnap.exists()) throw new Error('Tenant not found');
     const data = tenantSnap.data();
-    const curExp = (data.subscriptionExpiresAt as Timestamp | undefined)?.toDate()?.getTime() ?? Date.now();
+    const prevStart = (data.subscriptionStartAt as Timestamp | undefined) || Timestamp.now();
+    const prevExp = (data.subscriptionExpiresAt as Timestamp | undefined) || Timestamp.now();
+    const prevNextDue = data.nextPaymentDueAt as Timestamp | undefined;
+    const prevStatus = (data.subscriptionStatus as SubscriptionStatus | undefined) || 'trial';
+    const prevPlanId = String(data.subscriptionPlanId || '');
+    const prevPlanName = String(data.subscriptionPlanName || 'Trial');
+    const curExp = prevExp.toDate().getTime();
 
-    const patch: Record<string, unknown> = {
+    const nextExpDate =
+      typeof updates.extendDays === 'number' && updates.extendDays !== 0
+        ? new Date((updates.extendDays > 0 ? Math.max(Date.now(), curExp) : Date.now()) + updates.extendDays * 86_400_000)
+        : prevExp.toDate();
+    const safeStartDate =
+      prevStart.toDate().getTime() < nextExpDate.getTime()
+        ? prevStart.toDate()
+        : new Date(nextExpDate.getTime() - 86_400_000);
+
+    const newStartTs = Timestamp.fromDate(safeStartDate);
+    const newExpTs = Timestamp.fromDate(nextExpDate);
+    const newPlanId = updates.subscriptionPlanId || prevPlanId;
+    const newPlanName = updates.subscriptionPlanName || prevPlanName;
+    const reason = clampStr(
+      updates.reason ||
+        (updates.extendDays
+          ? `Quick ${updates.extendDays > 0 ? 'extension' : 'adjustment'} (${updates.extendDays > 0 ? '+' : ''}${updates.extendDays}d)`
+          : `Status updated to ${updates.subscriptionStatus}`),
+      500
+    );
+
+    const batch = writeBatch(db);
+    batch.update(doc(db, 'tenants', tenantId), {
       subscriptionStatus: updates.subscriptionStatus,
+      subscriptionPlanId: newPlanId,
+      subscriptionPlanName: newPlanName,
+      subscriptionStartAt: newStartTs,
+      subscriptionExpiresAt: newExpTs,
+      nextPaymentDueAt: newExpTs,
       updatedAt: serverTimestamp(),
-    };
-    if (updates.subscriptionPlanId) patch.subscriptionPlanId = updates.subscriptionPlanId;
-    if (updates.subscriptionPlanName) patch.subscriptionPlanName = updates.subscriptionPlanName;
-    if (typeof updates.extendDays === 'number' && updates.extendDays !== 0) {
-      const baseMs = updates.extendDays > 0 ? Math.max(Date.now(), curExp) : Date.now();
-      patch.subscriptionExpiresAt = Timestamp.fromMillis(baseMs + updates.extendDays * 86_400_000);
-    }
+    });
 
-    await updateDoc(doc(db, 'tenants', tenantId), patch);
+    const historyId = generateSafeId('subhist');
+    const actionType: SubscriptionHistoryActionType =
+      typeof updates.extendDays === 'number' && updates.extendDays > 0
+        ? 'extension'
+        : typeof updates.extendDays === 'number' && updates.extendDays < 0
+          ? 'shortening'
+          : 'status_change';
+    const historyPayload: Record<string, unknown> = {
+      tenantId,
+      tenantName: clampStr(String(data.name || 'Shop'), FIELD_LIMITS.NAME_MAX),
+      actionType,
+      previousPlanId: clampStr(prevPlanId, 128),
+      previousPlanName: clampStr(prevPlanName, 80),
+      newPlanId: clampStr(newPlanId, 128),
+      newPlanName: clampStr(newPlanName, 80),
+      previousStatus: prevStatus,
+      newStatus: updates.subscriptionStatus,
+      previousStartAt: prevStart,
+      previousExpiresAt: prevExp,
+      newStartAt: newStartTs,
+      newExpiresAt: newExpTs,
+      newNextPaymentDueAt: newExpTs,
+      durationDays: Math.max(1, Math.min(3650, Math.round((nextExpDate.getTime() - safeStartDate.getTime()) / 86_400_000))),
+      adminUid: user.uid,
+      adminEmail: clampStr(user.email || '', FIELD_LIMITS.EMAIL_MAX),
+      adminName: clampStr(user.displayName || user.email || 'System Admin', FIELD_LIMITS.NAME_MAX),
+      reason,
+      createdAt: serverTimestamp(),
+    };
+    if (prevNextDue) {
+      historyPayload.previousNextPaymentDueAt = prevNextDue;
+    }
+    batch.set(doc(db, 'subscriptionHistory', historyId), historyPayload);
+    await batch.commit();
+
     await logAuditEvent({
       tenantId,
       action: 'ADMIN_SUBSCRIPTION_UPDATE',

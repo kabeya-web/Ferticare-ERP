@@ -80,7 +80,8 @@ export type FollowUpStatus =
   | 'interested'
   | 'contacted'
   | 'completed'
-  | 'no_further_action';
+  | 'no_further_action'
+  | 'moved_to_customers';
 
 export type FollowUpActionCode =
   | 'call_customer'
@@ -434,6 +435,7 @@ export interface Tenant {
   subscriptionStatus: SubscriptionStatus;
   subscriptionStartAt: Timestamp | null;
   subscriptionExpiresAt: Timestamp | null;
+  nextPaymentDueAt?: Timestamp | null;
   createdAt: Timestamp | null;
   updatedAt: Timestamp | null;
 }
@@ -937,6 +939,8 @@ export interface FollowUpItem {
   escalatedByName?: string;
   escalationNotes?: string;
   closedReason?: string;
+  movedToCustomerAt?: string;
+  movedToCustomerByName?: string;
   createdBy: string;
   createdAt: Timestamp | null;
   updatedAt: Timestamp | null;
@@ -1092,6 +1096,41 @@ export interface SubscriptionPayment {
   reviewedByUid: string;
   createdAt: Timestamp | null;
   updatedAt: Timestamp | null;
+}
+
+export type SubscriptionHistoryActionType =
+  | 'payment_approval'
+  | 'date_adjustment'
+  | 'extension'
+  | 'shortening'
+  | 'status_change'
+  | 'package_change';
+
+export interface SubscriptionHistoryEntry {
+  id: string;
+  tenantId: string;
+  tenantName: string;
+  actionType: SubscriptionHistoryActionType;
+  previousPlanId: string;
+  previousPlanName: string;
+  newPlanId: string;
+  newPlanName: string;
+  previousStatus: SubscriptionStatus;
+  newStatus: SubscriptionStatus;
+  previousStartAt: Timestamp | null;
+  previousExpiresAt: Timestamp | null;
+  previousNextPaymentDueAt?: Timestamp | null;
+  newStartAt: Timestamp | null;
+  newExpiresAt: Timestamp | null;
+  newNextPaymentDueAt: Timestamp | null;
+  durationDays: number;
+  paymentId?: string;
+  transactionReference?: string;
+  adminUid: string;
+  adminEmail: string;
+  adminName: string;
+  reason: string;
+  createdAt: Timestamp | null;
 }
 
 export interface AuditLog {
@@ -1329,6 +1368,8 @@ export interface DosageFollowUp {
   consentGiven: boolean;
   preferredChannel: 'whatsapp' | 'sms' | 'call';
   milestones: Record<DosageMilestoneKey, DosageMilestone>;
+  movedToCustomerAt?: string;
+  movedToCustomerByName?: string;
   createdBy: string;
   createdAt: Timestamp | null;
   updatedAt: Timestamp | null;

@@ -122,6 +122,7 @@
         "subscriptionStatus": { "type": "string", "enum": ["trial", "active", "expired", "suspended"] },
         "subscriptionStartAt": { "type": "string", "format": "date-time" },
         "subscriptionExpiresAt": { "type": "string", "format": "date-time" },
+        "nextPaymentDueAt": { "type": "string", "format": "date-time" },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
       },
@@ -550,7 +551,7 @@
         "customerName": { "type": "string", "minLength": 1, "maxLength": 120 },
         "customerPhone": { "type": "string", "maxLength": 40 },
         "dueDate": { "type": "string", "maxLength": 32 },
-        "status": { "type": "string", "enum": ["overdue", "due_today", "upcoming", "interested", "contacted", "completed"] },
+        "status": { "type": "string", "enum": ["overdue", "due_today", "upcoming", "interested", "contacted", "completed", "no_further_action", "moved_to_customers"] },
         "reason": { "type": "string", "minLength": 1, "maxLength": 300 },
         "recommendedAction": { "type": "string", "maxLength": 300 },
         "lastVisitDate": { "type": "string", "maxLength": 32 },
@@ -559,6 +560,8 @@
         "conversations": { "type": "array" },
         "assignedToUid": { "type": "string", "maxLength": 128 },
         "assignedToName": { "type": "string", "maxLength": 120 },
+        "movedToCustomerAt": { "type": "string", "maxLength": 40 },
+        "movedToCustomerByName": { "type": "string", "maxLength": 120 },
         "createdBy": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
@@ -689,6 +692,37 @@
         "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["tenantId", "tenantName", "planId", "planName", "amount", "currency", "paymentMethod", "transactionReference", "submittedByUid", "status", "adminNotes", "reviewedByUid", "createdAt", "updatedAt"]
+    },
+    "SubscriptionHistory": {
+      "title": "Subscription History Entry",
+      "description": "Immutable System Admin audit record of every subscription activation, payment approval, date edit, extension, shortening, or status change.",
+      "type": "object",
+      "properties": {
+        "tenantId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "tenantName": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "actionType": { "type": "string", "enum": ["payment_approval", "date_adjustment", "extension", "shortening", "status_change", "package_change"] },
+        "previousPlanId": { "type": "string", "maxLength": 128 },
+        "previousPlanName": { "type": "string", "maxLength": 80 },
+        "newPlanId": { "type": "string", "maxLength": 128 },
+        "newPlanName": { "type": "string", "maxLength": 80 },
+        "previousStatus": { "type": "string", "enum": ["trial", "active", "expired", "suspended"] },
+        "newStatus": { "type": "string", "enum": ["trial", "active", "expired", "suspended"] },
+        "previousStartAt": { "type": "string", "format": "date-time" },
+        "previousExpiresAt": { "type": "string", "format": "date-time" },
+        "previousNextPaymentDueAt": { "type": "string", "format": "date-time" },
+        "newStartAt": { "type": "string", "format": "date-time" },
+        "newExpiresAt": { "type": "string", "format": "date-time" },
+        "newNextPaymentDueAt": { "type": "string", "format": "date-time" },
+        "durationDays": { "type": "integer" },
+        "paymentId": { "type": "string", "maxLength": 128 },
+        "transactionReference": { "type": "string", "maxLength": 120 },
+        "adminUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "adminEmail": { "type": "string", "maxLength": 200 },
+        "adminName": { "type": "string", "maxLength": 120 },
+        "reason": { "type": "string", "minLength": 1, "maxLength": 500 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["tenantId", "tenantName", "actionType", "previousPlanId", "previousPlanName", "newPlanId", "newPlanName", "previousStatus", "newStatus", "previousStartAt", "previousExpiresAt", "newStartAt", "newExpiresAt", "newNextPaymentDueAt", "durationDays", "adminUid", "adminEmail", "adminName", "reason", "createdAt"]
     },
     "AuditLog": {
       "title": "Audit Log",
@@ -903,6 +937,8 @@
         "consentGiven": { "type": "boolean" },
         "preferredChannel": { "type": "string", "enum": ["whatsapp", "sms", "call"] },
         "milestones": { "type": "object" },
+        "movedToCustomerAt": { "type": "string", "maxLength": 40 },
+        "movedToCustomerByName": { "type": "string", "maxLength": 120 },
         "createdBy": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
@@ -1149,6 +1185,7 @@
     "/tenants/{tenantId}/purchaseOrders/{poId}": { "schema": { "type": "object" }, "description": "Pharmacy purchase orders and goods received logs." },
     "/tenants/{tenantId}/patientAccessLogs/{logId}": { "schema": { "type": "object" }, "description": "Append-only EMR patient record access audit trail." },
     "/subscriptionPayments/{paymentId}": { "schema": { "$ref": "#/entities/SubscriptionPayment" }, "description": "Tenant subscription renewal payments." },
+    "/subscriptionHistory/{historyId}": { "schema": { "$ref": "#/entities/SubscriptionHistory" }, "description": "Immutable System Admin subscription date and package modification history." },
     "/auditLogs/{logId}": { "schema": { "$ref": "#/entities/AuditLog" }, "description": "Platform-wide immutable security audit logs." },
     "/supportTickets/{ticketId}": { "schema": { "$ref": "#/entities/SupportTicket" }, "description": "Tenant support requests." },
     "/platformNotifications/{notifId}": { "schema": { "$ref": "#/entities/PlatformNotification" }, "description": "Platform announcements." }

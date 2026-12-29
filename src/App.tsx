@@ -2461,6 +2461,16 @@ export default function App() {
                     debts={debts}
                     debtPayments={debtPayments}
                     customers={customers}
+                    followUps={followUps}
+                    dosageFollowUps={dosageFollowUps}
+                    noPurchaseFollowUps={noPurchaseFollowUps}
+                    smsConfig={smsConfig}
+                    canManageFollowUps={
+                      !isSubscriptionExpired &&
+                      (canViewAdminFinancials ||
+                        Boolean(permissions.canManageFollowUps) ||
+                        permissions.canManageCustomers)
+                    }
                     auditLogs={auditLogs}
                     notifications={notifications}
                     loading={loadingTenantData}
@@ -2567,6 +2577,7 @@ export default function App() {
                     debts={debts}
                     orders={orders}
                     followUps={followUps}
+                    dosageFollowUps={dosageFollowUps}
                     communications={communications}
                     canWrite={!isSubscriptionExpired && (canViewAdminFinancials || permissions.canManageCustomers)}
                     isOwner={canViewAdminFinancials}
@@ -2703,6 +2714,7 @@ export default function App() {
                     isOwner={canViewAdminFinancials}
                     readOnlyReason={readOnlyReason}
                     onRefresh={loadTenantData}
+                    onOpenCustomers={() => setActiveTab('customers')}
                   />
                 )}
 
