@@ -10,7 +10,7 @@ import {
   updateProfile,
   type User,
 } from 'firebase/auth';
-import { doc, getDoc, serverTimestamp, setDoc, updateDoc } from 'firebase/firestore';
+import { doc, getDoc, onSnapshot, serverTimestamp, setDoc, updateDoc } from 'firebase/firestore';
 import { auth, db, googleProvider } from '../lib/firebase';
 import {
   checkPhoneAvailability,
@@ -718,6 +718,57 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   };
 
   const effectiveTenant = supportSession ? supportSession.tenant : tenant;
+  const liveTenantId = effectiveTenant?.id || '';
+  const [subscriptionClockMs, setSubscriptionClockMs] = useState(() => Date.now());
+
+  // Real-time Firestore listener so any System Admin subscription date, package, or status change
+  // immediately updates the shop owner's & staff's dashboard and access without reloading.
+  useEffect(() => {
+    if (!firebaseUser || !liveTenantId) return;
+    const tenantRef = doc(db, 'tenants', liveTenantId);
+    const unsub = onSnapshot(
+      tenantRef,
+      (snap) => {
+        if (!snap.exists()) return;
+        const freshTenant = { id: snap.id, ...(snap.data() as Omit<Tenant, 'id'>) };
+        setTenant((prev) => (prev && prev.id === snap.id ? freshTenant : prev));
+        setSupportSession((prev) =>
+          prev && prev.tenant.id === snap.id ? { ...prev, tenant: freshTenant } : prev
+        );
+        setSubscriptionClockMs(Date.now());
+      },
+      () => {
+        // Ignore transient snapshot errors; manual refresh still works
+      }
+    );
+    return () => unsub();
+  }, [firebaseUser, liveTenantId]);
+
+  // Automatic real-time expiry enforcement timer: checks every 15s and schedules an exact tick
+  // at subscriptionExpiresAt (when within 24h) so expired shops are immediately restricted.
+  const tenantExpiryMs = tenant?.subscriptionExpiresAt?.toDate
+    ? tenant.subscriptionExpiresAt.toDate().getTime()
+    : 0;
+  useEffect(() => {
+    if (!tenant || !tenantExpiryMs) return;
+    const intervalId = window.setInterval(() => {
+      setSubscriptionClockMs(Date.now());
+    }, 15_000);
+    const msUntilExpiry = tenantExpiryMs - Date.now();
+    let exactTimeoutId: number | undefined;
+    if (msUntilExpiry > 0 && msUntilExpiry <= 86_400_000) {
+      exactTimeoutId = window.setTimeout(() => {
+        setSubscriptionClockMs(Date.now());
+      }, msUntilExpiry + 500);
+    }
+    return () => {
+      window.clearInterval(intervalId);
+      if (exactTimeoutId !== undefined) {
+        window.clearTimeout(exactTimeoutId);
+      }
+    };
+  }, [tenant, tenantExpiryMs]);
+
   const isTenantOwner = Boolean(
     effectiveTenant && firebaseUser && (effectiveTenant.ownerId === firebaseUser.uid || Boolean(supportSession))
   );
@@ -733,7 +784,8 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     tenant &&
       (tenant.subscriptionStatus === 'expired' ||
         tenant.subscriptionStatus === 'suspended' ||
-        isTimestampExpired(tenant.subscriptionExpiresAt))
+        isTimestampExpired(tenant.subscriptionExpiresAt) ||
+        (tenantExpiryMs > 0 && tenantExpiryMs <= subscriptionClockMs))
   );
 
   const permissions: StaffPermissions = isSuperAdmin || isTenantOwner

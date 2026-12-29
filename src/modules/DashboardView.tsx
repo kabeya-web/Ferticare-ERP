@@ -541,12 +541,17 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
   const startIso = tenant.subscriptionStartAt?.toDate
     ? tenant.subscriptionStartAt.toDate().toISOString().slice(0, 10)
     : null;
-  const expiryIso = tenant.subscriptionExpiresAt?.toDate
-    ? tenant.subscriptionExpiresAt.toDate().toISOString().slice(0, 10)
+  const expiryMs = tenant.subscriptionExpiresAt?.toDate
+    ? tenant.subscriptionExpiresAt.toDate().getTime()
+    : 0;
+  const expiryDisplay = tenant.subscriptionExpiresAt
+    ? formatDateTime(tenant.subscriptionExpiresAt)
     : '—';
+  const nextDueDisplay = formatDate(tenant.nextPaymentDueAt || tenant.subscriptionExpiresAt);
   const isSubExpiredOrSuspended =
     tenant.subscriptionStatus === 'expired' ||
     tenant.subscriptionStatus === 'suspended' ||
+    (expiryMs > 0 && expiryMs <= Date.now()) ||
     daysLeft <= 0;
   const isSubExpiringSoon = !isSubExpiredOrSuspended && daysLeft <= 14;
   const subStatusLabel =
@@ -606,12 +611,16 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
               </span>
               <span className="text-slate-400">·</span>
               <span className="font-mono-num text-xs text-slate-700 dark:text-slate-300">
-                Expires <strong>{expiryIso}</strong> ({daysLeft <= 0 ? '0 days left' : `${daysLeft} ${daysLeft === 1 ? 'day' : 'days'} left`})
+                Expires <strong>{expiryDisplay}</strong> ({isSubExpiredOrSuspended ? '0 days left' : `${daysLeft} ${daysLeft === 1 ? 'day' : 'days'} left`})
+              </span>
+              <span className="text-slate-400">·</span>
+              <span className="font-mono-num text-xs text-indigo-700 dark:text-indigo-300">
+                Next Payment Due: <strong>{nextDueDisplay}</strong>
               </span>
             </div>
             <div className="text-xs text-slate-600 dark:text-slate-400">
               {isSubExpiredOrSuspended
-                ? 'Select a subscription package and submit payment proof for System Admin verification to restore full access.'
+                ? 'Operational access is restricted until your renewal payment is submitted and approved by System Admin.'
                 : isSubExpiringSoon || tenant.subscriptionStatus === 'trial'
                   ? 'Choose a 1 Month, 3 Months, 6 Months, or 1 Year package anytime before expiry to avoid interruption.'
                   : startIso

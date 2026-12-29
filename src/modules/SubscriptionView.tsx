@@ -3,10 +3,12 @@ import {
   AlertTriangle,
   Building2,
   Calendar,
+  CalendarClock,
   Check,
   CheckCircle2,
   CreditCard,
   Eye,
+  History,
   LifeBuoy,
   Send,
   ShieldCheck,
@@ -15,7 +17,11 @@ import {
   X,
 } from 'lucide-react';
 import { ErpEmptyState, ErpPageHero, ErpStatCard } from '../components/ErpUi';
-import { createSupportTicket, submitSubscriptionPayment } from '../lib/firestoreService';
+import {
+  createSupportTicket,
+  listSubscriptionHistory,
+  submitSubscriptionPayment,
+} from '../lib/firestoreService';
 import {
   calculateSubscriptionPeriod,
   getPackageMetadata,
@@ -32,6 +38,7 @@ import {
 import type {
   ExpensePaymentMethod,
   PlatformSettings,
+  SubscriptionHistoryEntry,
   SubscriptionPayment,
   SubscriptionPlan,
   SupportTicket,
@@ -86,6 +93,22 @@ export function SubscriptionView({
   const [viewProofPayment, setViewProofPayment] = useState<SubscriptionPayment | null>(null);
   const [saving, setSaving] = useState(false);
   const [banner, setBanner] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
+  const [subHistory, setSubHistory] = useState<SubscriptionHistoryEntry[]>([]);
+
+  useEffect(() => {
+    let active = true;
+    if (!isOwner) return;
+    listSubscriptionHistory(tenant.id)
+      .then((rows) => {
+        if (active) setSubHistory(rows);
+      })
+      .catch(() => {
+        if (active) setSubHistory([]);
+      });
+    return () => {
+      active = false;
+    };
+  }, [tenant.id, tenant.subscriptionExpiresAt, tenant.subscriptionStatus, isOwner]);
 
   useEffect(() => {
     if (!selectedPlanId && effectivePlans[0]) {
@@ -244,28 +267,28 @@ export function SubscriptionView({
         <ErpStatCard
           label="Current Plan"
           value={tenant.subscriptionPlanName || 'Trial'}
-          sub={`ID: ${tenant.id}`}
+          sub={`Start: ${formatDate(tenant.subscriptionStartAt)} · ID: ${tenant.id}`}
           icon={<CreditCard className="w-5 h-5" />}
           featured
         />
         <ErpStatCard
           label="Days Remaining"
           value={`${daysLeft}d`}
-          sub={`Paid until ${formatDate(tenant.subscriptionExpiresAt)}`}
+          sub={`Expires ${formatDateTime(tenant.subscriptionExpiresAt)}`}
           icon={<CheckCircle2 className="w-5 h-5" />}
           tone={isExpired || daysLeft <= 5 ? 'rose' : 'emerald'}
         />
         <ErpStatCard
-          label="Plan Price"
-          value={currentPlan ? formatMoney(currentPlan.price, currentPlan.currency) : '—'}
-          sub={currentPlan ? `${currentPlan.durationDays}-day billing cycle` : 'Custom plan'}
-          icon={<Building2 className="w-5 h-5" />}
+          label="Next Payment Due"
+          value={formatDate(tenant.nextPaymentDueAt || tenant.subscriptionExpiresAt)}
+          sub={currentPlan ? `${formatMoney(currentPlan.price, currentPlan.currency)} / ${currentPlan.durationDays}d` : 'Based on approved expiry date'}
+          icon={<CalendarClock className="w-5 h-5" />}
           tone="sky"
         />
         <ErpStatCard
           label="Renewal Submissions"
           value={payments.length.toLocaleString()}
-          sub={`${tickets.length} support ticket(s) logged`}
+          sub={`${subHistory.length} date update(s) · ${tickets.length} ticket(s)`}
           icon={<LifeBuoy className="w-5 h-5" />}
           tone="amber"
         />
@@ -675,74 +698,127 @@ export function SubscriptionView({
         </div>
       )}
 
-      {/* TAB 3: PAYMENT HISTORY */}
+      {/* TAB 3: PAYMENT & SUBSCRIPTION HISTORY */}
       {activeTab === 'history' && (
-        <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-5 shadow-xs overflow-x-auto">
-          <table className="w-full text-left border-collapse text-xs sm:text-sm">
-            <thead>
-              <tr className="border-b border-slate-200 dark:border-slate-800 text-[11px] font-bold uppercase text-slate-500">
-                <th className="py-3 px-3">Date</th>
-                <th className="py-3 px-3">Plan</th>
-                <th className="py-3 px-3">Reference</th>
-                <th className="py-3 px-3 text-right">Amount</th>
-                <th className="py-3 px-3">Status</th>
-                <th className="py-3 px-3">Proof</th>
-                <th className="py-3 px-3">Admin Notes</th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
-              {payments.length === 0 ? (
-                <tr>
-                  <td colSpan={7} className="p-0">
-                    <ErpEmptyState
-                      icon={<CreditCard className="w-6 h-6" />}
-                      title="No subscription payments submitted yet"
-                      description="Submit your renewal payment proof in the Pay & Renew tab to extend your shop subscription."
-                    />
-                  </td>
+        <div className="space-y-5">
+          <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-5 shadow-xs overflow-x-auto">
+            <h3 className="text-sm font-bold text-slate-900 dark:text-white mb-3">
+              Submitted Payment Confirmations ({payments.length})
+            </h3>
+            <table className="w-full text-left border-collapse text-xs sm:text-sm">
+              <thead>
+                <tr className="border-b border-slate-200 dark:border-slate-800 text-[11px] font-bold uppercase text-slate-500">
+                  <th className="py-3 px-3">Date</th>
+                  <th className="py-3 px-3">Plan</th>
+                  <th className="py-3 px-3">Reference</th>
+                  <th className="py-3 px-3 text-right">Amount</th>
+                  <th className="py-3 px-3">Status</th>
+                  <th className="py-3 px-3">Proof</th>
+                  <th className="py-3 px-3">Admin Notes</th>
                 </tr>
-              ) : (
-                payments.map((p) => (
-                  <tr key={p.id}>
-                    <td className="py-3 px-3 text-xs text-slate-500 whitespace-nowrap">{formatDateTime(p.createdAt)}</td>
-                    <td className="py-3 px-3 font-semibold text-slate-900 dark:text-white">{p.planName}</td>
-                    <td className="py-3 px-3 font-mono-num text-xs">{p.transactionReference}</td>
-                    <td className="py-3 px-3 text-right font-mono-num font-bold">
-                      {formatMoney(p.amount, p.currency)}
+              </thead>
+              <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                {payments.length === 0 ? (
+                  <tr>
+                    <td colSpan={7} className="p-0">
+                      <ErpEmptyState
+                        icon={<CreditCard className="w-6 h-6" />}
+                        title="No subscription payments submitted yet"
+                        description="Submit your renewal payment proof in the Pay & Renew tab to extend your shop subscription."
+                      />
                     </td>
-                    <td className="py-3 px-3">
-                      <span
-                        className={`inline-flex px-2 py-0.5 text-[11px] font-semibold rounded-md capitalize ${
-                          p.status === 'approved'
-                            ? 'bg-emerald-50 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300'
-                            : p.status === 'rejected'
-                              ? 'bg-rose-50 dark:bg-rose-950/60 text-rose-700 dark:text-rose-300'
-                              : 'bg-amber-50 dark:bg-amber-950/60 text-amber-700 dark:text-amber-300'
-                        }`}
-                      >
-                        {p.status}
-                      </span>
-                    </td>
-                    <td className="py-3 px-3">
-                      {p.proofUrl && isSafeMediaUrl(p.proofUrl) ? (
-                        <button
-                          type="button"
-                          onClick={() => setViewProofPayment(p)}
-                          className="inline-flex items-center gap-1 text-xs font-semibold text-sky-600 hover:underline"
-                        >
-                          <Eye className="w-3.5 h-3.5" />
-                          View
-                        </button>
-                      ) : (
-                        '—'
-                      )}
-                    </td>
-                    <td className="py-3 px-3 text-xs text-slate-500">{p.adminNotes || '—'}</td>
                   </tr>
-                ))
+                ) : (
+                  payments.map((p) => (
+                    <tr key={p.id}>
+                      <td className="py-3 px-3 text-xs text-slate-500 whitespace-nowrap">{formatDateTime(p.createdAt)}</td>
+                      <td className="py-3 px-3 font-semibold text-slate-900 dark:text-white">{p.planName}</td>
+                      <td className="py-3 px-3 font-mono-num text-xs">{p.transactionReference}</td>
+                      <td className="py-3 px-3 text-right font-mono-num font-bold">
+                        {formatMoney(p.amount, p.currency)}
+                      </td>
+                      <td className="py-3 px-3">
+                        <span
+                          className={`inline-flex px-2 py-0.5 text-[11px] font-semibold rounded-md capitalize ${
+                            p.status === 'approved'
+                              ? 'bg-emerald-50 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300'
+                              : p.status === 'rejected'
+                                ? 'bg-rose-50 dark:bg-rose-950/60 text-rose-700 dark:text-rose-300'
+                                : 'bg-amber-50 dark:bg-amber-950/60 text-amber-700 dark:text-amber-300'
+                          }`}
+                        >
+                          {p.status}
+                        </span>
+                      </td>
+                      <td className="py-3 px-3">
+                        {p.proofUrl && isSafeMediaUrl(p.proofUrl) ? (
+                          <button
+                            type="button"
+                            onClick={() => setViewProofPayment(p)}
+                            className="inline-flex items-center gap-1 text-xs font-semibold text-sky-600 hover:underline"
+                          >
+                            <Eye className="w-3.5 h-3.5" />
+                            View
+                          </button>
+                        ) : (
+                          '—'
+                        )}
+                      </td>
+                      <td className="py-3 px-3 text-xs text-slate-500">{p.adminNotes || '—'}</td>
+                    </tr>
+                  ))
+                )}
+              </tbody>
+            </table>
+          </div>
+
+          {isOwner && (
+            <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-5 shadow-xs space-y-3">
+              <h3 className="text-sm font-bold text-slate-900 dark:text-white flex items-center gap-2">
+                <History className="w-4 h-4 text-[#132B67] dark:text-sky-400" />
+                Subscription Date &amp; Package History ({subHistory.length})
+              </h3>
+              {subHistory.length === 0 ? (
+                <p className="text-xs text-slate-500">
+                  No subscription date modifications have been recorded by System Admin yet.
+                </p>
+              ) : (
+                <div className="space-y-2.5">
+                  {subHistory.map((h) => (
+                    <div
+                      key={h.id}
+                      className="p-3.5 rounded-xl bg-slate-50 dark:bg-slate-800/50 border border-slate-200 dark:border-slate-700/70 text-xs space-y-1.5"
+                    >
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="flex items-center gap-2">
+                          <span className="px-2 py-0.5 text-[10px] font-bold uppercase rounded bg-indigo-50 dark:bg-indigo-950/60 text-indigo-700 dark:text-indigo-300">
+                            {h.actionType.replace(/_/g, ' ')}
+                          </span>
+                          <span className="font-bold text-slate-900 dark:text-white">
+                            {h.previousPlanName} → {h.newPlanName} ({h.durationDays}d)
+                          </span>
+                        </div>
+                        <span className="font-mono-num text-[11px] text-slate-500">
+                          {formatDateTime(h.createdAt)}
+                        </span>
+                      </div>
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 font-mono-num text-[11px]">
+                        <div className="text-slate-500">
+                          Previous: {formatDateTime(h.previousStartAt)} → {formatDateTime(h.previousExpiresAt)} ({h.previousStatus})
+                        </div>
+                        <div className="text-emerald-700 dark:text-emerald-400 font-semibold">
+                          New: {formatDateTime(h.newStartAt)} → {formatDateTime(h.newExpiresAt)} · Next Due: {formatDate(h.newNextPaymentDueAt)}
+                        </div>
+                      </div>
+                      <div className="text-[11px] text-slate-600 dark:text-slate-300">
+                        <strong>Reason:</strong> {h.reason} · <span className="text-slate-500">Modified by {h.adminName}</span>
+                      </div>
+                    </div>
+                  ))}
+                </div>
               )}
-            </tbody>
-          </table>
+            </div>
+          )}
         </div>
       )}
 

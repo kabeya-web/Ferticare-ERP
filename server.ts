@@ -389,6 +389,7 @@ function parseFirestoreValue(val: Record<string, unknown> | undefined): unknown 
 
 function toFirestoreValue(value: unknown): Record<string, unknown> {
   if (value === null || value === undefined) return { nullValue: null };
+  if (value instanceof Date) return { timestampValue: value.toISOString() };
   if (typeof value === 'boolean') return { booleanValue: value };
   if (typeof value === 'number') {
     if (Number.isInteger(value)) return { integerValue: String(value) };
@@ -4971,6 +4972,602 @@ ${JSON.stringify(compactCustomers)}`;
           success: false,
           errorCode: 'FIRESTORE_PERMISSION_DENIED',
           error: `Firestore denied the shop owner update (${msg.replace('FIRESTORE_PERMISSION_DENIED: ', '')}).`,
+        });
+        return;
+      }
+      res.status(500).json({ success: false, error: msg });
+    }
+  });
+
+  // =========================================================================
+  // SYSTEM ADMIN — SUBSCRIPTION DATE MANAGEMENT & PAYMENT APPROVAL
+  // Enforces verified System Admin auth + strict date/status validation + atomic
+  // Firestore batch commit (tenant + payment + immutable subscriptionHistory +
+  // shop notification + platform audit log).
+  // =========================================================================
+
+  const VALID_SUBSCRIPTION_STATUSES = new Set(['trial', 'active', 'expired', 'suspended']);
+
+  function parseIsoDateStrict(raw: unknown): Date | null {
+    if (typeof raw !== 'string' || !raw.trim()) return null;
+    const d = new Date(raw.trim());
+    if (Number.isNaN(d.getTime())) return null;
+    const yr = d.getUTCFullYear();
+    if (yr < 2000 || yr > 2100) return null;
+    return d;
+  }
+
+  function parseStoredTimestampOrNow(raw: unknown): Date {
+    if (typeof raw === 'string' && raw.trim()) {
+      const d = new Date(raw.trim());
+      if (!Number.isNaN(d.getTime())) return d;
+    }
+    return new Date();
+  }
+
+  function clampText(val: unknown, maxLen: number): string {
+    return typeof val === 'string' ? val.trim().slice(0, maxLen) : '';
+  }
+
+  function safeDocId(prefix: string): string {
+    return `${prefix}_${Date.now().toString(36)}_${crypto.randomBytes(4).toString('hex')}`;
+  }
+
+  app.post('/api/admin/subscriptions/update-dates', async (req: Request, res: Response) => {
+    try {
+      const caller = await requireSuperAdmin(req);
+      const body = (req.body || {}) as Record<string, unknown>;
+
+      const tenantId = clampText(body.tenantId, 128);
+      if (!tenantId || !/^[a-zA-Z0-9_-]{1,128}$/.test(tenantId)) {
+        res.status(400).json({ success: false, error: 'A valid shop (tenant) ID is required.' });
+        return;
+      }
+
+      const startDate = parseIsoDateStrict(body.startDateIso);
+      const expiryDate = parseIsoDateStrict(body.expiryDateIso);
+      const nextPaymentDueDate = body.nextPaymentDueDateIso
+        ? parseIsoDateStrict(body.nextPaymentDueDateIso)
+        : expiryDate;
+
+      if (!startDate || !expiryDate || !nextPaymentDueDate) {
+        res.status(400).json({
+          success: false,
+          error: 'Valid subscription start date, expiry date, and next payment due date are required.',
+        });
+        return;
+      }
+      if (expiryDate.getTime() <= startDate.getTime()) {
+        res.status(400).json({
+          success: false,
+          error: 'Subscription expiry date and time must be strictly after the start date and time.',
+        });
+        return;
+      }
+
+      const subscriptionStatus = clampText(body.subscriptionStatus, 20);
+      if (!VALID_SUBSCRIPTION_STATUSES.has(subscriptionStatus)) {
+        res.status(400).json({
+          success: false,
+          error: 'Invalid subscription status. Allowed values: trial, active, expired, suspended.',
+        });
+        return;
+      }
+
+      const reason = clampText(body.reason, 500);
+      if (reason.length < 3) {
+        res.status(400).json({
+          success: false,
+          error: 'Please enter a clear reason for this subscription modification (at least 3 characters).',
+        });
+        return;
+      }
+
+      const tenantDoc = await fetchFirestoreDocAsUser(`tenants/${tenantId}`, caller.token);
+      if (!tenantDoc) {
+        res.status(404).json({ success: false, error: 'Target shop record was not found.' });
+        return;
+      }
+
+      const tenantName = clampText(tenantDoc.name, 120) || 'Shop';
+      const prevStatusRaw = clampText(tenantDoc.subscriptionStatus, 20);
+      const prevStatus = VALID_SUBSCRIPTION_STATUSES.has(prevStatusRaw) ? prevStatusRaw : 'trial';
+      const prevPlanId = clampText(tenantDoc.subscriptionPlanId, 128);
+      const prevPlanName = clampText(tenantDoc.subscriptionPlanName, 80) || 'Trial';
+      const prevStartDate = parseStoredTimestampOrNow(tenantDoc.subscriptionStartAt);
+      const prevExpiryDate = parseStoredTimestampOrNow(tenantDoc.subscriptionExpiresAt);
+      const prevNextDueRaw = tenantDoc.nextPaymentDueAt;
+      const prevNextDueDate =
+        typeof prevNextDueRaw === 'string' && prevNextDueRaw.trim()
+          ? parseIsoDateStrict(prevNextDueRaw)
+          : null;
+
+      const newPlanId = clampText(body.subscriptionPlanId, 128) || prevPlanId;
+      const newPlanName = clampText(body.subscriptionPlanName, 80) || prevPlanName;
+      const durationDays = Math.max(
+        1,
+        Math.min(3650, Math.round((expiryDate.getTime() - startDate.getTime()) / 86_400_000))
+      );
+
+      let actionType = 'date_adjustment';
+      if (newPlanId !== prevPlanId && newPlanName !== prevPlanName) {
+        actionType = 'package_change';
+      } else if (expiryDate.getTime() > prevExpiryDate.getTime() + 60_000) {
+        actionType = 'extension';
+      } else if (expiryDate.getTime() < prevExpiryDate.getTime() - 60_000) {
+        actionType = 'shortening';
+      } else if (subscriptionStatus !== prevStatus) {
+        actionType = 'status_change';
+      }
+
+      const historyId = safeDocId('subhist');
+      const notifId = safeDocId('ntf');
+      const auditId = safeDocId('aud');
+      const adminDisplayName = clampText(caller.email || 'System Admin', 120) || 'System Admin';
+      const adminEmail = clampText(caller.email, 200);
+
+      const historyFields: Record<string, unknown> = {
+        tenantId,
+        tenantName,
+        actionType,
+        previousPlanId: prevPlanId,
+        previousPlanName: prevPlanName,
+        newPlanId,
+        newPlanName,
+        previousStatus: prevStatus,
+        newStatus: subscriptionStatus,
+        previousStartAt: prevStartDate,
+        previousExpiresAt: prevExpiryDate,
+        newStartAt: startDate,
+        newExpiresAt: expiryDate,
+        newNextPaymentDueAt: nextPaymentDueDate,
+        durationDays,
+        adminUid: caller.uid,
+        adminEmail,
+        adminName: adminDisplayName,
+        reason,
+      };
+      if (prevNextDueDate) {
+        historyFields.previousNextPaymentDueAt = prevNextDueDate;
+      }
+
+      const isRestricted =
+        subscriptionStatus === 'expired' ||
+        subscriptionStatus === 'suspended' ||
+        expiryDate.getTime() <= Date.now();
+
+      await commitFirestoreBatchAsUser(
+        [
+          {
+            docPath: `tenants/${tenantId}`,
+            fields: {
+              subscriptionPlanId: newPlanId,
+              subscriptionPlanName: newPlanName,
+              subscriptionStatus,
+              subscriptionStartAt: startDate,
+              subscriptionExpiresAt: expiryDate,
+              nextPaymentDueAt: nextPaymentDueDate,
+            },
+            updateMaskFields: [
+              'subscriptionPlanId',
+              'subscriptionPlanName',
+              'subscriptionStatus',
+              'subscriptionStartAt',
+              'subscriptionExpiresAt',
+              'nextPaymentDueAt',
+            ],
+            serverTimestampFields: ['updatedAt'],
+          },
+          {
+            docPath: `subscriptionHistory/${historyId}`,
+            fields: historyFields,
+            serverTimestampFields: ['createdAt'],
+            mustNotExist: true,
+          },
+          {
+            docPath: `platformNotifications/${notifId}`,
+            fields: {
+              title: clampText(`Subscription Updated: ${newPlanName}`, 140),
+              message: clampText(
+                `System Admin updated your subscription (${subscriptionStatus.toUpperCase()}). Active period: ${startDate.toISOString().slice(0, 10)} to ${expiryDate.toISOString().slice(0, 10)}. Next payment due: ${nextPaymentDueDate.toISOString().slice(0, 10)}. Note: ${reason}`,
+                800
+              ),
+              targetTenantId: tenantId,
+              severity: isRestricted ? 'warning' : 'info',
+              createdBy: caller.uid,
+            },
+            serverTimestampFields: ['createdAt'],
+            mustNotExist: true,
+          },
+          {
+            docPath: `auditLogs/${auditId}`,
+            fields: {
+              tenantId,
+              actorUid: caller.uid,
+              actorEmail: adminEmail,
+              actorName: adminDisplayName,
+              action: 'ADMIN_SUBSCRIPTION_DATES_UPDATE',
+              entityType: 'tenant',
+              entityId: tenantId,
+              summary: clampText(
+                `Updated subscription dates (${newPlanName}, ${subscriptionStatus}, ${startDate.toISOString().slice(0, 10)} -> ${expiryDate.toISOString().slice(0, 10)}): ${reason}`,
+                400
+              ),
+              previousValue: clampText(
+                `${prevPlanName} (${prevStatus}) ${prevStartDate.toISOString().slice(0, 10)} -> ${prevExpiryDate.toISOString().slice(0, 10)}`,
+                400
+              ),
+              newValue: clampText(
+                `${newPlanName} (${subscriptionStatus}) ${startDate.toISOString().slice(0, 10)} -> ${expiryDate.toISOString().slice(0, 10)}`,
+                400
+              ),
+            },
+            serverTimestampFields: ['createdAt'],
+            mustNotExist: true,
+          },
+        ],
+        caller.token
+      );
+
+      res.json({
+        success: true,
+        tenantId,
+        historyId,
+        actionType,
+        subscriptionStatus,
+        subscriptionPlanId: newPlanId,
+        subscriptionPlanName: newPlanName,
+        startDateIso: startDate.toISOString(),
+        expiryDateIso: expiryDate.toISOString(),
+        nextPaymentDueDateIso: nextPaymentDueDate.toISOString(),
+        durationDays,
+        operationalAccessRestricted: isRestricted,
+        authorizedBy: caller.adminVerificationSource,
+      });
+    } catch (err) {
+      if (err instanceof AdminAuthError) {
+        res.status(403).json({
+          success: false,
+          errorCode: err.errorCode,
+          error: err.diagnosticMessage,
+          diagnostics: err.diagnostics,
+        });
+        return;
+      }
+      if (err instanceof FirestoreAccessError) {
+        res.status(err.firestoreStatus === 401 ? 401 : 403).json({
+          success: false,
+          errorCode: err.firestoreStatus === 401 ? 'FIRESTORE_UNAUTHENTICATED' : 'FIRESTORE_PERMISSION_DENIED',
+          error: `Firestore rejected subscription update on "${err.firestorePath}" (${err.firestoreDetail}).`,
+        });
+        return;
+      }
+      const msg = err instanceof Error ? err.message : 'Unable to update subscription dates.';
+      if (msg === 'UNAUTHENTICATED' || msg.startsWith('FIRESTORE_UNAUTHENTICATED')) {
+        res.status(401).json({
+          success: false,
+          errorCode: 'UNAUTHENTICATED',
+          error: 'Authentication required. Please sign in as System Admin.',
+        });
+        return;
+      }
+      if (msg.startsWith('FIRESTORE_PERMISSION_DENIED')) {
+        res.status(403).json({
+          success: false,
+          errorCode: 'FIRESTORE_PERMISSION_DENIED',
+          error: `Database security rules rejected the subscription update (${msg.replace('FIRESTORE_PERMISSION_DENIED: ', '')}).`,
+        });
+        return;
+      }
+      res.status(500).json({ success: false, error: msg });
+    }
+  });
+
+  app.post('/api/admin/subscriptions/review-payment', async (req: Request, res: Response) => {
+    try {
+      const caller = await requireSuperAdmin(req);
+      const body = (req.body || {}) as Record<string, unknown>;
+
+      const paymentId = clampText(body.paymentId, 128);
+      if (!paymentId || !/^[a-zA-Z0-9_-]{1,128}$/.test(paymentId)) {
+        res.status(400).json({ success: false, error: 'A valid payment ID is required.' });
+        return;
+      }
+      const decision = clampText(body.decision, 20);
+      if (decision !== 'approved' && decision !== 'rejected') {
+        res.status(400).json({ success: false, error: 'Decision must be "approved" or "rejected".' });
+        return;
+      }
+      const adminNotes = clampText(body.adminNotes, 400);
+
+      const paymentDoc = await fetchFirestoreDocAsUser(`subscriptionPayments/${paymentId}`, caller.token);
+      if (!paymentDoc) {
+        res.status(404).json({ success: false, error: 'Subscription payment submission was not found.' });
+        return;
+      }
+      if (String(paymentDoc.status || '') !== 'pending') {
+        res.status(409).json({
+          success: false,
+          error: `Payment ${paymentId} has already been processed (current status: ${String(paymentDoc.status || 'unknown')}).`,
+        });
+        return;
+      }
+
+      const tenantId = clampText(paymentDoc.tenantId, 128);
+      const tenantNameFallback = clampText(paymentDoc.tenantName, 120) || 'Shop';
+      const paymentPlanId = clampText(paymentDoc.planId, 128);
+      const paymentPlanName = clampText(paymentDoc.planName, 80) || 'Subscription Plan';
+      const paymentRef = clampText(paymentDoc.transactionReference, 120);
+      const paymentCurrency = clampText(paymentDoc.currency, 10) || 'TZS';
+      const paymentAmount = typeof paymentDoc.amount === 'number' ? paymentDoc.amount : Number(paymentDoc.amount || 0);
+
+      const adminDisplayName = clampText(caller.email || 'System Admin', 120) || 'System Admin';
+      const adminEmail = clampText(caller.email, 200);
+      const notifId = safeDocId('ntf');
+      const auditId = safeDocId('aud');
+
+      const writes: FirestoreBatchWriteSpec[] = [
+        {
+          docPath: `subscriptionPayments/${paymentId}`,
+          fields: {
+            status: decision,
+            adminNotes,
+            reviewedByUid: caller.uid,
+          },
+          updateMaskFields: ['status', 'adminNotes', 'reviewedByUid'],
+          serverTimestampFields: ['updatedAt'],
+        },
+      ];
+
+      let responseMeta: Record<string, unknown> = {
+        success: true,
+        paymentId,
+        tenantId,
+        decision,
+        authorizedBy: caller.adminVerificationSource,
+      };
+
+      if (decision === 'approved') {
+        const tenantDoc = await fetchFirestoreDocAsUser(`tenants/${tenantId}`, caller.token);
+        if (!tenantDoc) {
+          res.status(404).json({ success: false, error: 'Target shop record was not found.' });
+          return;
+        }
+
+        const tenantName = clampText(tenantDoc.name, 120) || tenantNameFallback;
+        const prevStatusRaw = clampText(tenantDoc.subscriptionStatus, 20);
+        const prevStatus = VALID_SUBSCRIPTION_STATUSES.has(prevStatusRaw) ? prevStatusRaw : 'trial';
+        const prevPlanId = clampText(tenantDoc.subscriptionPlanId, 128);
+        const prevPlanName = clampText(tenantDoc.subscriptionPlanName, 80) || 'Trial';
+        const prevStartDate = parseStoredTimestampOrNow(tenantDoc.subscriptionStartAt);
+        const prevExpiryDate = parseStoredTimestampOrNow(tenantDoc.subscriptionExpiresAt);
+        const prevNextDueRaw = tenantDoc.nextPaymentDueAt;
+        const prevNextDueDate =
+          typeof prevNextDueRaw === 'string' && prevNextDueRaw.trim()
+            ? parseIsoDateStrict(prevNextDueRaw)
+            : null;
+
+        const now = new Date();
+        const fallbackDaysRaw = Number(body.durationDays || 30);
+        const fallbackDays = Number.isFinite(fallbackDaysRaw) && fallbackDaysRaw >= 1 && fallbackDaysRaw <= 3650
+          ? Math.round(fallbackDaysRaw)
+          : 30;
+        const baseStart =
+          prevStatus === 'active' && prevExpiryDate.getTime() > now.getTime()
+            ? prevExpiryDate
+            : now;
+
+        const startDate = parseIsoDateStrict(body.customStartDateIso) || baseStart;
+        const expiryDate =
+          parseIsoDateStrict(body.customExpiryDateIso) ||
+          new Date(startDate.getTime() + fallbackDays * 86_400_000);
+        const nextDueDate = parseIsoDateStrict(body.customNextPaymentDueDateIso) || expiryDate;
+
+        if (expiryDate.getTime() <= startDate.getTime()) {
+          res.status(400).json({
+            success: false,
+            error: 'Subscription expiry date and time must be strictly after the start date and time.',
+          });
+          return;
+        }
+
+        const requestedStatus = clampText(body.customStatus, 20);
+        const finalStatus = VALID_SUBSCRIPTION_STATUSES.has(requestedStatus) ? requestedStatus : 'active';
+        const finalPlanId = clampText(body.customPlanId, 128) || paymentPlanId;
+        const finalPlanName = clampText(body.customPlanName, 80) || paymentPlanName;
+        const finalDurationDays = Math.max(
+          1,
+          Math.min(3650, Math.round((expiryDate.getTime() - startDate.getTime()) / 86_400_000))
+        );
+
+        const tenantFields: Record<string, unknown> = {
+          subscriptionPlanId: finalPlanId,
+          subscriptionPlanName: finalPlanName,
+          subscriptionStatus: finalStatus,
+          subscriptionStartAt: startDate,
+          subscriptionExpiresAt: expiryDate,
+          nextPaymentDueAt: nextDueDate,
+        };
+        const tenantMask = [
+          'subscriptionPlanId',
+          'subscriptionPlanName',
+          'subscriptionStatus',
+          'subscriptionStartAt',
+          'subscriptionExpiresAt',
+          'nextPaymentDueAt',
+        ];
+        const maxEmpNum = Number(body.planMaxEmployees || 0);
+        if (Number.isInteger(maxEmpNum) && maxEmpNum >= 1 && maxEmpNum <= 10000) {
+          tenantFields.maxStaffAccounts = maxEmpNum;
+          tenantMask.push('maxStaffAccounts');
+        }
+
+        writes.push({
+          docPath: `tenants/${tenantId}`,
+          fields: tenantFields,
+          updateMaskFields: tenantMask,
+          serverTimestampFields: ['updatedAt'],
+        });
+
+        const historyId = safeDocId('subhist');
+        const historyFields: Record<string, unknown> = {
+          tenantId,
+          tenantName,
+          actionType: 'payment_approval',
+          previousPlanId: prevPlanId,
+          previousPlanName: prevPlanName,
+          newPlanId: finalPlanId,
+          newPlanName: finalPlanName,
+          previousStatus: prevStatus,
+          newStatus: finalStatus,
+          previousStartAt: prevStartDate,
+          previousExpiresAt: prevExpiryDate,
+          newStartAt: startDate,
+          newExpiresAt: expiryDate,
+          newNextPaymentDueAt: nextDueDate,
+          durationDays: finalDurationDays,
+          paymentId,
+          transactionReference: paymentRef,
+          adminUid: caller.uid,
+          adminEmail,
+          adminName: adminDisplayName,
+          reason: clampText(
+            adminNotes || `Approved payment ${paymentRef} (${finalPlanName}, ${finalDurationDays} days)`,
+            500
+          ),
+        };
+        if (prevNextDueDate) {
+          historyFields.previousNextPaymentDueAt = prevNextDueDate;
+        }
+        writes.push({
+          docPath: `subscriptionHistory/${historyId}`,
+          fields: historyFields,
+          serverTimestampFields: ['createdAt'],
+          mustNotExist: true,
+        });
+
+        writes.push({
+          docPath: `platformNotifications/${notifId}`,
+          fields: {
+            title: clampText(`Subscription Activated: ${finalPlanName}`, 140),
+            message: clampText(
+              `Your payment (${paymentRef}, ${paymentCurrency} ${paymentAmount.toLocaleString()}) was approved. Active from ${startDate.toISOString().slice(0, 10)} until ${expiryDate.toISOString().slice(0, 10)}. Next payment due: ${nextDueDate.toISOString().slice(0, 10)}.`,
+              800
+            ),
+            targetTenantId: tenantId,
+            severity: 'info',
+            createdBy: caller.uid,
+          },
+          serverTimestampFields: ['createdAt'],
+          mustNotExist: true,
+        });
+
+        writes.push({
+          docPath: `auditLogs/${auditId}`,
+          fields: {
+            tenantId,
+            actorUid: caller.uid,
+            actorEmail: adminEmail,
+            actorName: adminDisplayName,
+            action: 'APPROVE_SUBSCRIPTION_PAYMENT',
+            entityType: 'subscriptionPayment',
+            entityId: paymentId,
+            summary: clampText(
+              `APPROVED payment ${paymentRef} for ${tenantName} (${finalPlanName}, ${startDate.toISOString().slice(0, 10)} -> ${expiryDate.toISOString().slice(0, 10)})`,
+              400
+            ),
+            previousValue: clampText(
+              `${prevPlanName} (${prevStatus}) -> ${prevExpiryDate.toISOString().slice(0, 10)}`,
+              400
+            ),
+            newValue: clampText(
+              `${finalPlanName} (${finalStatus}) ${startDate.toISOString().slice(0, 10)} -> ${expiryDate.toISOString().slice(0, 10)}`,
+              400
+            ),
+          },
+          serverTimestampFields: ['createdAt'],
+          mustNotExist: true,
+        });
+
+        responseMeta = {
+          ...responseMeta,
+          historyId,
+          subscriptionStatus: finalStatus,
+          subscriptionPlanId: finalPlanId,
+          subscriptionPlanName: finalPlanName,
+          startDateIso: startDate.toISOString(),
+          expiryDateIso: expiryDate.toISOString(),
+          nextPaymentDueDateIso: nextDueDate.toISOString(),
+          durationDays: finalDurationDays,
+        };
+      } else {
+        writes.push({
+          docPath: `platformNotifications/${notifId}`,
+          fields: {
+            title: 'Subscription Payment Needs Attention',
+            message: clampText(
+              `Your payment submission (${paymentRef}) was rejected by System Admin. Note: ${adminNotes || 'Please verify payment proof and resubmit.'}`,
+              800
+            ),
+            targetTenantId: tenantId,
+            severity: 'warning',
+            createdBy: caller.uid,
+          },
+          serverTimestampFields: ['createdAt'],
+          mustNotExist: true,
+        });
+
+        writes.push({
+          docPath: `auditLogs/${auditId}`,
+          fields: {
+            tenantId,
+            actorUid: caller.uid,
+            actorEmail: adminEmail,
+            actorName: adminDisplayName,
+            action: 'REJECT_SUBSCRIPTION_PAYMENT',
+            entityType: 'subscriptionPayment',
+            entityId: paymentId,
+            summary: clampText(`REJECTED payment ${paymentRef} for ${tenantNameFallback}`, 400),
+          },
+          serverTimestampFields: ['createdAt'],
+          mustNotExist: true,
+        });
+      }
+
+      await commitFirestoreBatchAsUser(writes, caller.token);
+      res.json(responseMeta);
+    } catch (err) {
+      if (err instanceof AdminAuthError) {
+        res.status(403).json({
+          success: false,
+          errorCode: err.errorCode,
+          error: err.diagnosticMessage,
+          diagnostics: err.diagnostics,
+        });
+        return;
+      }
+      if (err instanceof FirestoreAccessError) {
+        res.status(err.firestoreStatus === 401 ? 401 : 403).json({
+          success: false,
+          errorCode: err.firestoreStatus === 401 ? 'FIRESTORE_UNAUTHENTICATED' : 'FIRESTORE_PERMISSION_DENIED',
+          error: `Firestore rejected payment review on "${err.firestorePath}" (${err.firestoreDetail}).`,
+        });
+        return;
+      }
+      const msg = err instanceof Error ? err.message : 'Unable to review subscription payment.';
+      if (msg === 'UNAUTHENTICATED' || msg.startsWith('FIRESTORE_UNAUTHENTICATED')) {
+        res.status(401).json({
+          success: false,
+          errorCode: 'UNAUTHENTICATED',
+          error: 'Authentication required. Please sign in as System Admin.',
+        });
+        return;
+      }
+      if (msg.startsWith('FIRESTORE_PERMISSION_DENIED')) {
+        res.status(403).json({
+          success: false,
+          errorCode: 'FIRESTORE_PERMISSION_DENIED',
+          error: `Database security rules rejected the payment review (${msg.replace('FIRESTORE_PERMISSION_DENIED: ', '')}).`,
         });
         return;
       }

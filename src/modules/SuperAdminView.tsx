@@ -4,6 +4,7 @@ import {
   BadgeCheck,
   Bell,
   Building2,
+  CalendarClock,
   CheckCircle2,
   CreditCard,
   Database,
@@ -34,6 +35,7 @@ import { ChangeShopOwnerModal } from './ChangeShopOwnerModal';
 import { LoginAdsPanel } from './LoginAdsPanel';
 import { OwnershipTransfersHub } from './OwnershipTransfersHub';
 import { WebsiteCmsPanel } from './WebsiteCmsPanel';
+import { SubscriptionDateManagerModal } from '../components/SubscriptionDateManagerModal';
 import { auth } from '../lib/firebase';
 import { generateRequestId, safeFetchJson } from '../lib/apiClient';
 import {
@@ -49,6 +51,7 @@ import {
   listAllUsersAdmin,
   listAuditLogs,
   listPlatformNotifications,
+  listSubscriptionHistory,
   listSubscriptionPlans,
   listSupportAccessLogs,
   listSupportTickets,
@@ -80,6 +83,7 @@ import {
   type BusinessType,
   type PlatformNotification,
   type PlatformSettings,
+  type SubscriptionHistoryEntry,
   type SubscriptionPayment,
   type SubscriptionPlan,
   type SubscriptionStatus,
@@ -123,6 +127,12 @@ export function SuperAdminView({ onEnteredSupportShop }: { onEnteredSupportShop?
   const [notifications, setNotifications] = useState<PlatformNotification[]>([]);
   const [auditLogs, setAuditLogs] = useState<AuditLog[]>([]);
   const [supportAccessLogs, setSupportAccessLogs] = useState<SupportAccessLog[]>([]);
+  const [subscriptionHistory, setSubscriptionHistory] = useState<SubscriptionHistoryEntry[]>([]);
+  const [subscriptionModalState, setSubscriptionModalState] = useState<{
+    tenant: Tenant;
+    pendingPayment?: SubscriptionPayment | null;
+  } | null>(null);
+  const [subHistorySearch, setSubHistorySearch] = useState('');
   const [changeOwnerTenant, setChangeOwnerTenant] = useState<Tenant | null>(null);
   const [supportModalTenant, setSupportModalTenant] = useState<Tenant | null>(null);
   const [supportReason, setSupportReason] = useState('');
@@ -214,7 +224,7 @@ export function SuperAdminView({ onEnteredSupportShop }: { onEnteredSupportShop?
   const loadAll = useCallback(async () => {
     setLoading(true);
     try {
-      const [tList, uList, initialPlans, payList, tkList, nList, logList, ps, saLogs] = await Promise.all([
+      const [tList, uList, initialPlans, payList, tkList, nList, logList, ps, saLogs, subHist] = await Promise.all([
         listAllTenantsAdmin(),
         listAllUsersAdmin(),
         listSubscriptionPlans(true),
@@ -224,6 +234,7 @@ export function SuperAdminView({ onEnteredSupportShop }: { onEnteredSupportShop?
         listAuditLogs(),
         fetchPlatformSettings(),
         listSupportAccessLogs(50).catch(() => []),
+        listSubscriptionHistory().catch(() => []),
       ]);
 
       // Automatically sync the 4 official subscription packages into Firestore if missing or legacy plans are still active
@@ -259,6 +270,7 @@ export function SuperAdminView({ onEnteredSupportShop }: { onEnteredSupportShop?
       setNotifications(nList);
       setAuditLogs(logList);
       setSupportAccessLogs(saLogs);
+      setSubscriptionHistory(subHist);
       setPlatformSettings(ps);
       setPsForm({
         platformName: ps.platformName,
@@ -727,76 +739,194 @@ export function SuperAdminView({ onEnteredSupportShop }: { onEnteredSupportShop?
 
       {/* TAB 1: DASHBOARD */}
       {activeTab === 'dashboard' && (
-        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
-          <ErpStatCard
-            label="Registered Pharmacies"
-            value={kpis.totalShops.toLocaleString()}
-            sub={`${kpis.verifiedShops} verified on marketplace`}
-            icon={<Building2 className="w-5 h-5" />}
-            featured
-            onClick={() => setActiveTab('pharmacies')}
-          />
-          <ErpStatCard
-            label="Active Subscriptions"
-            value={kpis.activeShops.toLocaleString()}
-            sub={`${plans.filter((p) => p.isActive).length} active plan(s) available`}
-            icon={<CheckCircle2 className="w-5 h-5" />}
-            tone="emerald"
-            onClick={() => setActiveTab('plans')}
-          />
-          <ErpStatCard
-            label="Expired & Suspended"
-            value={kpis.expiredShops.toLocaleString()}
-            sub="Pharmacies needing renewal or action"
-            icon={<AlertTriangle className="w-5 h-5" />}
-            tone="rose"
-            onClick={() => setActiveTab('pharmacies')}
-          />
-          <ErpStatCard
-            label="Pending Payments"
-            value={kpis.pendingPays.toLocaleString()}
-            sub="Subscription proofs awaiting approval"
-            icon={<CreditCard className="w-5 h-5" />}
-            tone="amber"
-            onClick={() => setActiveTab('payments')}
-          />
-          <ErpStatCard
-            label="Approved Revenue"
-            value={formatMoney(kpis.approvedRevenue, 'TZS')}
-            sub={`${payments.filter((p) => p.status === 'approved').length} approved payment(s)`}
-            icon={<Wallet className="w-5 h-5" />}
-            tone="emerald"
-            onClick={() => setActiveTab('payments')}
-          />
-          <ErpStatCard
-            label="Total Users & Customers"
-            value={kpis.totalUsers.toLocaleString()}
-            sub={`${kpis.shopStaffAndOwners} shop users · ${kpis.customerAccounts} customers`}
-            icon={<Users className="w-5 h-5" />}
-            tone="sky"
-          />
-          <ErpStatCard
-            label="Open Support Tickets"
-            value={kpis.openTickets.toLocaleString()}
-            sub={`${tickets.length} total support requests`}
-            icon={<LifeBuoy className="w-5 h-5" />}
-            tone="amber"
-            onClick={() => setActiveTab('support')}
-          />
-          <ErpStatCard
-            label="Platform NextSMS"
-            value={platformSettings.platformSmsEnabled ? 'Enabled' : 'Disabled'}
-            sub={
-              platformSettings.platformSmsBalance
-                ? `Balance: ${platformSettings.platformSmsBalance}`
-                : platformSettings.platformSmsSenderId
-                  ? `Sender: ${platformSettings.platformSmsSenderId}`
-                  : 'Configure in Platform SMS tab'
-            }
-            icon={<KeyRound className="w-5 h-5" />}
-            tone="navy"
-            onClick={() => setActiveTab('sms')}
-          />
+        <div className="space-y-6">
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+            <ErpStatCard
+              label="Registered Pharmacies"
+              value={kpis.totalShops.toLocaleString()}
+              sub={`${kpis.verifiedShops} verified on marketplace`}
+              icon={<Building2 className="w-5 h-5" />}
+              featured
+              onClick={() => setActiveTab('pharmacies')}
+            />
+            <ErpStatCard
+              label="Active Subscriptions"
+              value={kpis.activeShops.toLocaleString()}
+              sub={`${plans.filter((p) => p.isActive).length} active plan(s) available`}
+              icon={<CheckCircle2 className="w-5 h-5" />}
+              tone="emerald"
+              onClick={() => setActiveTab('plans')}
+            />
+            <ErpStatCard
+              label="Expired & Suspended"
+              value={kpis.expiredShops.toLocaleString()}
+              sub="Pharmacies needing renewal or action"
+              icon={<AlertTriangle className="w-5 h-5" />}
+              tone="rose"
+              onClick={() => setActiveTab('pharmacies')}
+            />
+            <ErpStatCard
+              label="Pending Payments"
+              value={kpis.pendingPays.toLocaleString()}
+              sub="Subscription proofs awaiting approval"
+              icon={<CreditCard className="w-5 h-5" />}
+              tone="amber"
+              onClick={() => setActiveTab('payments')}
+            />
+            <ErpStatCard
+              label="Approved Revenue"
+              value={formatMoney(kpis.approvedRevenue, 'TZS')}
+              sub={`${payments.filter((p) => p.status === 'approved').length} approved payment(s)`}
+              icon={<Wallet className="w-5 h-5" />}
+              tone="emerald"
+              onClick={() => setActiveTab('payments')}
+            />
+            <ErpStatCard
+              label="Total Users & Customers"
+              value={kpis.totalUsers.toLocaleString()}
+              sub={`${kpis.shopStaffAndOwners} shop users · ${kpis.customerAccounts} customers`}
+              icon={<Users className="w-5 h-5" />}
+              tone="sky"
+            />
+            <ErpStatCard
+              label="Open Support Tickets"
+              value={kpis.openTickets.toLocaleString()}
+              sub={`${tickets.length} total support requests`}
+              icon={<LifeBuoy className="w-5 h-5" />}
+              tone="amber"
+              onClick={() => setActiveTab('support')}
+            />
+            <ErpStatCard
+              label="Platform NextSMS"
+              value={platformSettings.platformSmsEnabled ? 'Enabled' : 'Disabled'}
+              sub={
+                platformSettings.platformSmsBalance
+                  ? `Balance: ${platformSettings.platformSmsBalance}`
+                  : platformSettings.platformSmsSenderId
+                    ? `Sender: ${platformSettings.platformSmsSenderId}`
+                    : 'Configure in Platform SMS tab'
+              }
+              icon={<KeyRound className="w-5 h-5" />}
+              tone="navy"
+              onClick={() => setActiveTab('sms')}
+            />
+          </div>
+
+          {/* Direct Shop Owner Subscription Date Control Panel */}
+          <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-5 shadow-xs space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <h3 className="text-sm font-bold text-slate-900 dark:text-white flex items-center gap-2">
+                  <CalendarClock className="w-4 h-4 text-[#132B67] dark:text-sky-400" />
+                  Shop Owner Subscription Records ({tenants.length})
+                </h3>
+                <p className="text-xs text-slate-500">
+                  Manage start dates, expiry dates, next payment due dates, renewals, and live operational access for every shop.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setActiveTab('payments')}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-[#132B67] dark:text-sky-300 bg-sky-50 dark:bg-sky-950/60 border border-sky-200 dark:border-sky-800 rounded-xl"
+              >
+                <History className="w-3.5 h-3.5" />
+                Payments &amp; Modification History ({subscriptionHistory.length})
+              </button>
+            </div>
+            <div className="overflow-x-auto">
+              <table className="w-full text-left border-collapse text-xs">
+                <thead>
+                  <tr className="border-b border-slate-200 dark:border-slate-800 text-[11px] font-bold uppercase text-slate-500">
+                    <th className="py-2.5 px-3">Shop &amp; Owner</th>
+                    <th className="py-2.5 px-3">Package</th>
+                    <th className="py-2.5 px-3">Start Date</th>
+                    <th className="py-2.5 px-3">Expiry Date</th>
+                    <th className="py-2.5 px-3">Next Payment Due</th>
+                    <th className="py-2.5 px-3">Status</th>
+                    <th className="py-2.5 px-3 text-right">Subscription Control</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                  {tenants.length === 0 ? (
+                    <tr>
+                      <td colSpan={7} className="py-8 text-center text-slate-500">
+                        No registered shops yet.
+                      </td>
+                    </tr>
+                  ) : (
+                    tenants.map((t) => {
+                      const pendingPay = payments.find((p) => p.tenantId === t.id && p.status === 'pending') || null;
+                      const expMs = t.subscriptionExpiresAt?.toDate ? t.subscriptionExpiresAt.toDate().getTime() : 0;
+                      const isTimeExpired = expMs > 0 && expMs <= Date.now();
+                      const effectiveStatus =
+                        t.subscriptionStatus === 'suspended'
+                          ? 'suspended'
+                          : t.subscriptionStatus === 'expired' || isTimeExpired
+                            ? 'expired'
+                            : t.subscriptionStatus;
+                      return (
+                        <tr key={t.id} className="hover:bg-slate-50/70 dark:hover:bg-slate-800/40">
+                          <td className="py-2.5 px-3">
+                            <div className="font-bold text-slate-900 dark:text-white">{t.name}</div>
+                            <div className="text-[11px] text-slate-500">{t.ownerName}</div>
+                          </td>
+                          <td className="py-2.5 px-3 font-semibold text-slate-800 dark:text-slate-200">
+                            {t.subscriptionPlanName || '14-Day Free Trial'}
+                          </td>
+                          <td className="py-2.5 px-3 font-mono-num text-slate-600 dark:text-slate-300 whitespace-nowrap">
+                            {formatDateTime(t.subscriptionStartAt)}
+                          </td>
+                          <td className="py-2.5 px-3 font-mono-num font-semibold text-slate-800 dark:text-slate-200 whitespace-nowrap">
+                            {formatDateTime(t.subscriptionExpiresAt)}
+                          </td>
+                          <td className="py-2.5 px-3 font-mono-num text-slate-600 dark:text-slate-300 whitespace-nowrap">
+                            {formatDateTime(t.nextPaymentDueAt || t.subscriptionExpiresAt)}
+                          </td>
+                          <td className="py-2.5 px-3">
+                            <span
+                              className={`inline-flex px-2 py-0.5 text-[10px] font-bold uppercase rounded-md ${
+                                effectiveStatus === 'active'
+                                  ? 'bg-emerald-50 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300'
+                                  : effectiveStatus === 'suspended' || effectiveStatus === 'expired'
+                                    ? 'bg-rose-50 dark:bg-rose-950/60 text-rose-700 dark:text-rose-300'
+                                    : 'bg-amber-50 dark:bg-amber-950/60 text-amber-700 dark:text-amber-300'
+                              }`}
+                            >
+                              {effectiveStatus}
+                            </span>
+                          </td>
+                          <td className="py-2.5 px-3 text-right">
+                            <div className="inline-flex flex-wrap items-center justify-end gap-1.5">
+                              {pendingPay && (
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    setSubscriptionModalState({ tenant: t, pendingPayment: pendingPay })
+                                  }
+                                  className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-bold text-white bg-emerald-600 hover:bg-emerald-700 rounded-lg"
+                                >
+                                  <CheckCircle2 className="w-3 h-3" />
+                                  Approve &amp; Edit Dates
+                                </button>
+                              )}
+                              <button
+                                type="button"
+                                onClick={() => setSubscriptionModalState({ tenant: t, pendingPayment: null })}
+                                className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-bold text-indigo-700 dark:text-indigo-300 bg-indigo-50 dark:bg-indigo-950/60 hover:bg-indigo-100 border border-indigo-200 dark:border-indigo-800 rounded-lg"
+                              >
+                                <CalendarClock className="w-3 h-3" />
+                                Edit Subscription Dates
+                              </button>
+                            </div>
+                          </td>
+                        </tr>
+                      );
+                    })
+                  )}
+                </tbody>
+              </table>
+            </div>
+          </div>
         </div>
       )}
 
@@ -877,22 +1007,41 @@ export function SuperAdminView({ onEnteredSupportShop }: { onEnteredSupportShop?
                         ID: {t.id}
                       </div>
                     </td>
-                    <td className="py-3 px-3 text-xs">
-                      <div className="font-semibold">{t.subscriptionPlanName}</div>
-                      <div className="text-slate-500 font-mono-num">Until {formatDate(t.subscriptionExpiresAt)}</div>
+                    <td className="py-3 px-3 text-xs space-y-0.5">
+                      <div className="font-semibold text-slate-900 dark:text-white">{t.subscriptionPlanName}</div>
+                      <div className="text-[11px] text-slate-500 font-mono-num">
+                        Start: {formatDate(t.subscriptionStartAt)}
+                      </div>
+                      <div className="text-[11px] text-slate-700 dark:text-slate-300 font-mono-num font-semibold">
+                        Expires: {formatDateTime(t.subscriptionExpiresAt)}
+                      </div>
+                      <div className="text-[10px] text-indigo-700 dark:text-indigo-300 font-mono-num">
+                        Next Due: {formatDate(t.nextPaymentDueAt || t.subscriptionExpiresAt)}
+                      </div>
                     </td>
                     <td className="py-3 px-3">
-                      <span
-                        className={`inline-flex px-2 py-0.5 text-[11px] font-semibold rounded-md capitalize ${
-                          t.subscriptionStatus === 'active'
-                            ? 'bg-emerald-50 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300'
-                            : t.subscriptionStatus === 'suspended'
-                              ? 'bg-rose-50 dark:bg-rose-950/60 text-rose-700 dark:text-rose-300'
-                              : 'bg-amber-50 dark:bg-amber-950/60 text-amber-700 dark:text-amber-300'
-                        }`}
-                      >
-                        {t.subscriptionStatus}
-                      </span>
+                      {(() => {
+                        const expMs = t.subscriptionExpiresAt?.toDate ? t.subscriptionExpiresAt.toDate().getTime() : 0;
+                        const effectiveSt =
+                          t.subscriptionStatus === 'suspended'
+                            ? 'suspended'
+                            : t.subscriptionStatus === 'expired' || (expMs > 0 && expMs <= Date.now())
+                              ? 'expired'
+                              : t.subscriptionStatus;
+                        return (
+                          <span
+                            className={`inline-flex px-2 py-0.5 text-[11px] font-semibold rounded-md capitalize ${
+                              effectiveSt === 'active'
+                                ? 'bg-emerald-50 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300'
+                                : effectiveSt === 'suspended' || effectiveSt === 'expired'
+                                  ? 'bg-rose-50 dark:bg-rose-950/60 text-rose-700 dark:text-rose-300'
+                                  : 'bg-amber-50 dark:bg-amber-950/60 text-amber-700 dark:text-amber-300'
+                            }`}
+                          >
+                            {effectiveSt}
+                          </span>
+                        );
+                      })()}
                     </td>
                     <td className="py-3 px-3">
                       <button
@@ -915,6 +1064,15 @@ export function SuperAdminView({ onEnteredSupportShop }: { onEnteredSupportShop?
                     <td className="py-3 px-3 font-mono-num text-xs">{t.maxStaffAccounts || 5}</td>
                     <td className="py-3 px-3 text-right">
                       <div className="inline-flex flex-wrap items-center justify-end gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() => setSubscriptionModalState({ tenant: t, pendingPayment: null })}
+                          className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-bold text-indigo-700 dark:text-indigo-300 bg-indigo-50 dark:bg-indigo-950/60 hover:bg-indigo-100 border border-indigo-200 dark:border-indigo-800 rounded-lg"
+                          title="Edit subscription start date, expiry date, next payment due date, and status"
+                        >
+                          <CalendarClock className="w-3 h-3" />
+                          Edit Subscription Dates
+                        </button>
                         {canApproveOwnershipTransfers && (
                           <button
                             type="button"
@@ -1301,18 +1459,35 @@ export function SuperAdminView({ onEnteredSupportShop }: { onEnteredSupportShop?
                             type="text"
                             value={reviewNotes[pay.id] || ''}
                             onChange={(e) => setReviewNotes((prev) => ({ ...prev, [pay.id]: e.target.value }))}
-                            placeholder="Optional note..."
-                            className="w-40 px-2 py-1 text-[11px] bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-lg"
+                            placeholder="Optional rejection note..."
+                            className="w-44 px-2 py-1 text-[11px] bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-lg"
                           />
-                          <div className="flex gap-1.5">
-                            <button
-                              type="button"
-                              disabled={saving}
-                              onClick={() => handleReviewPayment(pay, 'approved')}
-                              className="px-2.5 py-1 text-[11px] font-semibold text-white bg-emerald-600 hover:bg-emerald-700 rounded-lg"
-                            >
-                              Approve
-                            </button>
+                          <div className="flex flex-wrap justify-end gap-1.5">
+                            {targetTenant ? (
+                              <button
+                                type="button"
+                                disabled={saving}
+                                onClick={() =>
+                                  setSubscriptionModalState({
+                                    tenant: targetTenant,
+                                    pendingPayment: pay,
+                                  })
+                                }
+                                className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-bold text-white bg-emerald-600 hover:bg-emerald-700 rounded-lg"
+                              >
+                                <CalendarClock className="w-3 h-3" />
+                                Approve &amp; Edit Dates
+                              </button>
+                            ) : (
+                              <button
+                                type="button"
+                                disabled={saving}
+                                onClick={() => handleReviewPayment(pay, 'approved')}
+                                className="px-2.5 py-1 text-[11px] font-semibold text-white bg-emerald-600 hover:bg-emerald-700 rounded-lg"
+                              >
+                                Approve
+                              </button>
+                            )}
                             <button
                               type="button"
                               disabled={saving}
@@ -1324,7 +1499,24 @@ export function SuperAdminView({ onEnteredSupportShop }: { onEnteredSupportShop?
                           </div>
                         </div>
                       ) : (
-                        <span className="text-xs text-slate-500">{pay.adminNotes || 'Reviewed'}</span>
+                        <div className="flex flex-col items-end gap-1">
+                          <span className="text-xs text-slate-500">{pay.adminNotes || 'Reviewed'}</span>
+                          {targetTenant && (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setSubscriptionModalState({
+                                  tenant: targetTenant,
+                                  pendingPayment: null,
+                                })
+                              }
+                              className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-bold text-indigo-700 dark:text-indigo-300 bg-indigo-50 dark:bg-indigo-950/60 hover:bg-indigo-100 border border-indigo-200 dark:border-indigo-800 rounded-lg"
+                            >
+                              <CalendarClock className="w-3 h-3" />
+                              Edit Subscription Dates
+                            </button>
+                          )}
+                        </div>
                       )}
                     </td>
                   </tr>
@@ -1333,6 +1525,111 @@ export function SuperAdminView({ onEnteredSupportShop }: { onEnteredSupportShop?
               )}
             </tbody>
           </table>
+
+          {/* Global Subscription Date & Package Modification History */}
+          <div className="mt-6 pt-6 border-t border-slate-200 dark:border-slate-800 space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <h4 className="text-sm font-bold text-slate-900 dark:text-white flex items-center gap-2">
+                  <History className="w-4 h-4 text-[#132B67] dark:text-sky-400" />
+                  Complete Subscription Modification History ({subscriptionHistory.length})
+                </h4>
+                <p className="text-xs text-slate-500">
+                  Immutable record of every payment approval, date correction, extension, shortening, and package change.
+                </p>
+              </div>
+              <input
+                type="text"
+                value={subHistorySearch}
+                onChange={(e) => setSubHistorySearch(e.target.value)}
+                placeholder="Filter by shop, admin, or reason..."
+                className="w-full sm:w-64 px-3 py-1.5 text-xs bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl"
+              />
+            </div>
+
+            {(() => {
+              const q = subHistorySearch.trim().toLowerCase();
+              const filtered = subscriptionHistory.filter(
+                (h) =>
+                  !q ||
+                  h.tenantName.toLowerCase().includes(q) ||
+                  h.adminName.toLowerCase().includes(q) ||
+                  (h.adminEmail || '').toLowerCase().includes(q) ||
+                  h.reason.toLowerCase().includes(q) ||
+                  h.newPlanName.toLowerCase().includes(q)
+              );
+              if (filtered.length === 0) {
+                return (
+                  <div className="py-8 text-center text-xs text-slate-500">
+                    No subscription modification history entries match your filter.
+                  </div>
+                );
+              }
+              return (
+                <div className="overflow-x-auto">
+                  <table className="w-full text-left border-collapse text-xs">
+                    <thead>
+                      <tr className="border-b border-slate-200 dark:border-slate-800 text-[11px] font-bold uppercase text-slate-500">
+                        <th className="py-2.5 px-3">Modified At</th>
+                        <th className="py-2.5 px-3">Shop &amp; Action</th>
+                        <th className="py-2.5 px-3">Package Change</th>
+                        <th className="py-2.5 px-3">Previous Dates</th>
+                        <th className="py-2.5 px-3">New Dates &amp; Next Due</th>
+                        <th className="py-2.5 px-3">Admin &amp; Reason</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                      {filtered.map((h) => (
+                        <tr key={h.id} className="align-top">
+                          <td className="py-2.5 px-3 font-mono-num text-[11px] text-slate-500 whitespace-nowrap">
+                            {formatDateTime(h.createdAt)}
+                          </td>
+                          <td className="py-2.5 px-3">
+                            <div className="font-bold text-slate-900 dark:text-white">{h.tenantName}</div>
+                            <span className="inline-flex mt-0.5 px-2 py-0.5 text-[10px] font-bold uppercase rounded bg-indigo-50 dark:bg-indigo-950/60 text-indigo-700 dark:text-indigo-300">
+                              {h.actionType.replace(/_/g, ' ')}
+                            </span>
+                          </td>
+                          <td className="py-2.5 px-3">
+                            <div className="text-[11px] text-slate-500">{h.previousPlanName}</div>
+                            <div className="font-semibold text-slate-900 dark:text-white">
+                              → {h.newPlanName} ({h.durationDays}d)
+                            </div>
+                          </td>
+                          <td className="py-2.5 px-3 font-mono-num text-[11px] text-slate-500 whitespace-nowrap">
+                            <div>{formatDateTime(h.previousStartAt)}</div>
+                            <div>→ {formatDateTime(h.previousExpiresAt)}</div>
+                            <div className="uppercase text-[10px]">Status: {h.previousStatus}</div>
+                          </td>
+                          <td className="py-2.5 px-3 font-mono-num text-[11px] text-slate-900 dark:text-white whitespace-nowrap">
+                            <div className="font-semibold">{formatDateTime(h.newStartAt)}</div>
+                            <div className="font-semibold text-emerald-700 dark:text-emerald-400">
+                              → {formatDateTime(h.newExpiresAt)}
+                            </div>
+                            <div className="text-[10px] text-indigo-700 dark:text-indigo-300">
+                              Next Due: {formatDateTime(h.newNextPaymentDueAt)} · {h.newStatus.toUpperCase()}
+                            </div>
+                          </td>
+                          <td className="py-2.5 px-3 text-[11px]">
+                            <div className="font-semibold text-slate-800 dark:text-slate-200">
+                              {h.adminName}
+                              {h.adminEmail ? ` (${h.adminEmail})` : ''}
+                            </div>
+                            <div className="text-slate-600 dark:text-slate-300 mt-0.5">{h.reason}</div>
+                            {h.transactionReference && (
+                              <div className="text-[10px] font-mono-num text-emerald-700 dark:text-emerald-400 mt-0.5">
+                                Ref: {h.transactionReference}
+                              </div>
+                            )}
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              );
+            })()}
+          </div>
         </div>
       )}
 
@@ -2191,6 +2488,20 @@ export function SuperAdminView({ onEnteredSupportShop }: { onEnteredSupportShop?
                   : ''
               }`,
             });
+            await loadAll();
+          }}
+        />
+      )}
+
+      {/* System Admin — Subscription Date Management & Payment Approval Modal */}
+      {subscriptionModalState && (
+        <SubscriptionDateManagerModal
+          tenant={subscriptionModalState.tenant}
+          plans={plans}
+          pendingPayment={subscriptionModalState.pendingPayment || null}
+          onClose={() => setSubscriptionModalState(null)}
+          onSaved={async (msg) => {
+            setBanner({ type: 'success', text: msg });
             await loadAll();
           }}
         />

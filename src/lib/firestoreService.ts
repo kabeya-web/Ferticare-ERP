@@ -4908,157 +4908,58 @@ export async function reviewSubscriptionPayment(
 ): Promise<void> {
   const user = auth.currentUser;
   if (!user) throw new Error('Not signed in');
-  const { calculateSubscriptionPeriod, resolvePlanDurationDays } = await import('./subscriptionPackages');
+  const { resolvePlanDurationDays } = await import('./subscriptionPackages');
   const resolvedDurationDays =
     overrides?.customDurationDays && overrides.customDurationDays > 0
       ? Math.round(overrides.customDurationDays)
       : planDurationDays && planDurationDays > 0
         ? planDurationDays
         : resolvePlanDurationDays(payment);
-  const path = `subscriptionPayments/${payment.id}`;
-  try {
-    const batch = writeBatch(db);
-    batch.update(doc(db, 'subscriptionPayments', payment.id), {
-      status: decision,
-      adminNotes: clampStr(adminNotes, FIELD_LIMITS.NOTES_MAX),
-      reviewedByUid: user.uid,
-      updatedAt: serverTimestamp(),
-    });
 
-    if (decision === 'approved') {
-      const tenantSnap = await getDoc(doc(db, 'tenants', payment.tenantId));
-      if (!tenantSnap.exists()) throw new Error('Target shop record was not found.');
-      const existingData = tenantSnap.data();
-      const existingStatus = (existingData.subscriptionStatus as SubscriptionStatus | undefined) || 'trial';
-      const existingStart = (existingData.subscriptionStartAt as Timestamp | undefined) || Timestamp.now();
-      const existingExp = (existingData.subscriptionExpiresAt as Timestamp | undefined) || Timestamp.now();
-      const existingNextDue = existingData.nextPaymentDueAt as Timestamp | undefined;
-      const prevPlanId = String(existingData.subscriptionPlanId || '');
-      const prevPlanName = String(existingData.subscriptionPlanName || 'Trial');
+  if (
+    decision === 'approved' &&
+    overrides?.customStartDate &&
+    overrides?.customExpiryDate &&
+    overrides.customExpiryDate.getTime() <= overrides.customStartDate.getTime()
+  ) {
+    throw new Error('Subscription expiry date and time must be strictly after the start date and time.');
+  }
 
-      const calculated = calculateSubscriptionPeriod({
-        approvalDate: new Date(),
-        existingStatus,
-        existingExpiresAt: existingExp,
-        durationDays: resolvedDurationDays,
-      });
-
-      const startDate =
-        overrides?.customStartDate && !Number.isNaN(overrides.customStartDate.getTime())
-          ? overrides.customStartDate
-          : calculated.startDate;
-      const expiryDate =
-        overrides?.customExpiryDate && !Number.isNaN(overrides.customExpiryDate.getTime())
-          ? overrides.customExpiryDate
-          : calculated.expiryDate;
-
-      if (expiryDate.getTime() <= startDate.getTime()) {
-        throw new Error('Subscription expiry date and time must be after the start date and time.');
-      }
-
-      const nextDueDate =
-        overrides?.customNextPaymentDueDate && !Number.isNaN(overrides.customNextPaymentDueDate.getTime())
-          ? overrides.customNextPaymentDueDate
-          : expiryDate;
-
-      const finalPlanId = clampStr(overrides?.customPlanId || payment.planId, 128);
-      const finalPlanName = clampStr(overrides?.customPlanName || payment.planName, 80);
-      const finalStatus: SubscriptionStatus = overrides?.customStatus || 'active';
-      const finalDurationDays = Math.max(
-        1,
-        Math.min(3650, Math.round((expiryDate.getTime() - startDate.getTime()) / 86_400_000))
-      );
-
-      const startTs = Timestamp.fromDate(startDate);
-      const expiryTs = Timestamp.fromDate(expiryDate);
-      const nextDueTs = Timestamp.fromDate(nextDueDate);
-
-      const tenantPatch: Record<string, unknown> = {
-        subscriptionPlanId: finalPlanId,
-        subscriptionPlanName: finalPlanName,
-        subscriptionStatus: finalStatus,
-        subscriptionStartAt: startTs,
-        subscriptionExpiresAt: expiryTs,
-        nextPaymentDueAt: nextDueTs,
-        updatedAt: serverTimestamp(),
-      };
-      if (planMaxEmployees && planMaxEmployees > 0) {
-        tenantPatch.maxStaffAccounts = planMaxEmployees;
-      }
-      batch.update(doc(db, 'tenants', payment.tenantId), tenantPatch);
-
-      // Immutable Subscription History audit record
-      const historyId = generateSafeId('subhist');
-      const historyPayload: Record<string, unknown> = {
-        tenantId: payment.tenantId,
-        tenantName: clampStr(String(existingData.name || payment.tenantName || 'Shop'), FIELD_LIMITS.NAME_MAX),
-        actionType: 'payment_approval' as SubscriptionHistoryActionType,
-        previousPlanId: clampStr(prevPlanId, 128),
-        previousPlanName: clampStr(prevPlanName, 80),
-        newPlanId: finalPlanId,
-        newPlanName: finalPlanName,
-        previousStatus: existingStatus,
-        newStatus: finalStatus,
-        previousStartAt: existingStart,
-        previousExpiresAt: existingExp,
-        newStartAt: startTs,
-        newExpiresAt: expiryTs,
-        newNextPaymentDueAt: nextDueTs,
-        durationDays: finalDurationDays,
+  const idToken = await user.getIdToken(true);
+  const res = await safeFetchJson<{ success?: boolean; error?: string }>(
+    '/api/admin/subscriptions/review-payment',
+    {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${idToken}`,
+      },
+      body: JSON.stringify({
         paymentId: payment.id,
-        transactionReference: clampStr(payment.transactionReference, FIELD_LIMITS.NAME_MAX),
-        adminUid: user.uid,
-        adminEmail: clampStr(user.email || '', FIELD_LIMITS.EMAIL_MAX),
-        adminName: clampStr(user.displayName || user.email || 'System Admin', FIELD_LIMITS.NAME_MAX),
-        reason: clampStr(
-          adminNotes.trim() || `Approved payment ${payment.transactionReference} (${finalPlanName}, ${finalDurationDays} days)`,
-          500
-        ),
-        createdAt: serverTimestamp(),
-      };
-      if (existingNextDue) {
-        historyPayload.previousNextPaymentDueAt = existingNextDue;
-      }
-      batch.set(doc(db, 'subscriptionHistory', historyId), historyPayload);
-
-      // Notify shop owner of approved subscription activation with exact dates
-      const notifId = generateSafeId('ntf');
-      batch.set(doc(db, 'platformNotifications', notifId), {
-        title: clampStr(`Subscription Activated: ${finalPlanName}`, 140),
-        message: clampStr(
-          `Your payment (${payment.transactionReference}, ${payment.currency} ${payment.amount.toLocaleString()}) was approved. Active from ${startDate.toISOString().slice(0, 10)} until ${expiryDate.toISOString().slice(0, 10)}. Next payment due: ${nextDueDate.toISOString().slice(0, 10)}.`,
-          800
-        ),
-        targetTenantId: payment.tenantId,
-        severity: 'info',
-        createdBy: user.uid,
-        createdAt: serverTimestamp(),
-      });
-    } else {
-      // Notify shop owner of rejection with clear reason
-      const notifId = generateSafeId('ntf');
-      batch.set(doc(db, 'platformNotifications', notifId), {
-        title: clampStr(`Subscription Payment Needs Attention`, 140),
-        message: clampStr(
-          `Your payment submission (${payment.transactionReference}) was rejected by System Admin. Note: ${adminNotes || 'Please verify payment proof and resubmit.'}`,
-          800
-        ),
-        targetTenantId: payment.tenantId,
-        severity: 'warning',
-        createdBy: user.uid,
-        createdAt: serverTimestamp(),
-      });
+        decision,
+        adminNotes: clampStr(adminNotes, FIELD_LIMITS.NOTES_MAX),
+        durationDays: resolvedDurationDays,
+        planMaxEmployees: planMaxEmployees && planMaxEmployees > 0 ? planMaxEmployees : undefined,
+        customStartDateIso:
+          overrides?.customStartDate && !Number.isNaN(overrides.customStartDate.getTime())
+            ? overrides.customStartDate.toISOString()
+            : undefined,
+        customExpiryDateIso:
+          overrides?.customExpiryDate && !Number.isNaN(overrides.customExpiryDate.getTime())
+            ? overrides.customExpiryDate.toISOString()
+            : undefined,
+        customNextPaymentDueDateIso:
+          overrides?.customNextPaymentDueDate && !Number.isNaN(overrides.customNextPaymentDueDate.getTime())
+            ? overrides.customNextPaymentDueDate.toISOString()
+            : undefined,
+        customPlanId: overrides?.customPlanId ? clampStr(overrides.customPlanId, 128) : undefined,
+        customPlanName: overrides?.customPlanName ? clampStr(overrides.customPlanName, 80) : undefined,
+        customStatus: overrides?.customStatus || undefined,
+      }),
     }
-    await batch.commit();
-    await logAuditEvent({
-      tenantId: payment.tenantId,
-      action: decision === 'approved' ? 'APPROVE_SUBSCRIPTION_PAYMENT' : 'REJECT_SUBSCRIPTION_PAYMENT',
-      entityType: 'subscriptionPayment',
-      entityId: payment.id,
-      summary: `${decision.toUpperCase()} payment ${payment.transactionReference} for ${payment.tenantName}`,
-    });
-  } catch (err) {
-    handleFirestoreError(err, OperationType.UPDATE, path);
+  );
+  if (!res.ok) {
+    throw new Error(res.error || 'Failed to review subscription payment.');
   }
 }
 
@@ -5091,104 +4992,29 @@ export async function adminUpdateTenantSubscriptionDates(params: {
     throw new Error('Please provide a clear reason for modifying the subscription dates (at least 3 characters).');
   }
 
-  const path = `tenants/${params.tenantId}`;
-  try {
-    const tenantSnap = await getDoc(doc(db, 'tenants', params.tenantId));
-    if (!tenantSnap.exists()) throw new Error('Shop record not found.');
-    const existingData = tenantSnap.data();
-
-    const prevStatus = (existingData.subscriptionStatus as SubscriptionStatus | undefined) || 'trial';
-    const prevPlanId = String(existingData.subscriptionPlanId || '');
-    const prevPlanName = String(existingData.subscriptionPlanName || 'Trial');
-    const prevStart = (existingData.subscriptionStartAt as Timestamp | undefined) || Timestamp.now();
-    const prevExp = (existingData.subscriptionExpiresAt as Timestamp | undefined) || Timestamp.now();
-    const prevNextDue = existingData.nextPaymentDueAt as Timestamp | undefined;
-
-    const newStartTs = Timestamp.fromDate(params.startDate);
-    const newExpTs = Timestamp.fromDate(params.expiryDate);
-    const newNextDueTs = Timestamp.fromDate(params.nextPaymentDueDate);
-    const durationDays = Math.max(
-      1,
-      Math.min(3650, Math.round((params.expiryDate.getTime() - params.startDate.getTime()) / 86_400_000))
-    );
-
-    const prevExpMs = prevExp.toDate().getTime();
-    const newExpMs = params.expiryDate.getTime();
-    let actionType: SubscriptionHistoryActionType = 'date_adjustment';
-    if (params.subscriptionPlanId !== prevPlanId && params.subscriptionPlanName !== prevPlanName) {
-      actionType = 'package_change';
-    } else if (newExpMs > prevExpMs + 60_000) {
-      actionType = 'extension';
-    } else if (newExpMs < prevExpMs - 60_000) {
-      actionType = 'shortening';
-    } else if (params.subscriptionStatus !== prevStatus) {
-      actionType = 'status_change';
+  const idToken = await user.getIdToken(true);
+  const res = await safeFetchJson<{ success?: boolean; error?: string }>(
+    '/api/admin/subscriptions/update-dates',
+    {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${idToken}`,
+      },
+      body: JSON.stringify({
+        tenantId: params.tenantId,
+        startDateIso: params.startDate.toISOString(),
+        expiryDateIso: params.expiryDate.toISOString(),
+        nextPaymentDueDateIso: params.nextPaymentDueDate.toISOString(),
+        subscriptionStatus: params.subscriptionStatus,
+        subscriptionPlanId: clampStr(params.subscriptionPlanId, 128),
+        subscriptionPlanName: clampStr(params.subscriptionPlanName, 80),
+        reason: cleanReason,
+      }),
     }
-
-    const batch = writeBatch(db);
-    batch.update(doc(db, 'tenants', params.tenantId), {
-      subscriptionPlanId: clampStr(params.subscriptionPlanId, 128),
-      subscriptionPlanName: clampStr(params.subscriptionPlanName, 80),
-      subscriptionStatus: params.subscriptionStatus,
-      subscriptionStartAt: newStartTs,
-      subscriptionExpiresAt: newExpTs,
-      nextPaymentDueAt: newNextDueTs,
-      updatedAt: serverTimestamp(),
-    });
-
-    const historyId = generateSafeId('subhist');
-    const historyPayload: Record<string, unknown> = {
-      tenantId: params.tenantId,
-      tenantName: clampStr(String(existingData.name || 'Shop'), FIELD_LIMITS.NAME_MAX),
-      actionType,
-      previousPlanId: clampStr(prevPlanId, 128),
-      previousPlanName: clampStr(prevPlanName, 80),
-      newPlanId: clampStr(params.subscriptionPlanId, 128),
-      newPlanName: clampStr(params.subscriptionPlanName, 80),
-      previousStatus: prevStatus,
-      newStatus: params.subscriptionStatus,
-      previousStartAt: prevStart,
-      previousExpiresAt: prevExp,
-      newStartAt: newStartTs,
-      newExpiresAt: newExpTs,
-      newNextPaymentDueAt: newNextDueTs,
-      durationDays,
-      adminUid: user.uid,
-      adminEmail: clampStr(user.email || '', FIELD_LIMITS.EMAIL_MAX),
-      adminName: clampStr(user.displayName || user.email || 'System Admin', FIELD_LIMITS.NAME_MAX),
-      reason: cleanReason,
-      createdAt: serverTimestamp(),
-    };
-    if (prevNextDue) {
-      historyPayload.previousNextPaymentDueAt = prevNextDue;
-    }
-    batch.set(doc(db, 'subscriptionHistory', historyId), historyPayload);
-
-    const notifId = generateSafeId('ntf');
-    batch.set(doc(db, 'platformNotifications', notifId), {
-      title: clampStr(`Subscription Updated: ${params.subscriptionPlanName}`, 140),
-      message: clampStr(
-        `System Admin updated your subscription (${params.subscriptionStatus.toUpperCase()}). Active period: ${params.startDate.toISOString().slice(0, 10)} to ${params.expiryDate.toISOString().slice(0, 10)}. Next payment due: ${params.nextPaymentDueDate.toISOString().slice(0, 10)}. Note: ${cleanReason}`,
-        800
-      ),
-      targetTenantId: params.tenantId,
-      severity: params.subscriptionStatus === 'suspended' || params.subscriptionStatus === 'expired' ? 'warning' : 'info',
-      createdBy: user.uid,
-      createdAt: serverTimestamp(),
-    });
-
-    await batch.commit();
-    await logAuditEvent({
-      tenantId: params.tenantId,
-      action: 'ADMIN_SUBSCRIPTION_DATES_UPDATE',
-      entityType: 'tenant',
-      entityId: params.tenantId,
-      summary: `Updated subscription dates (${params.subscriptionPlanName}, ${params.subscriptionStatus}, ${params.startDate.toISOString().slice(0, 10)} → ${params.expiryDate.toISOString().slice(0, 10)}): ${cleanReason}`,
-      previousValue: `${prevPlanName} (${prevStatus}) ${prevStart.toDate().toISOString().slice(0, 10)} → ${prevExp.toDate().toISOString().slice(0, 10)}`,
-      newValue: `${params.subscriptionPlanName} (${params.subscriptionStatus}) ${params.startDate.toISOString().slice(0, 10)} → ${params.expiryDate.toISOString().slice(0, 10)}`,
-    });
-  } catch (err) {
-    handleFirestoreError(err, OperationType.UPDATE, path);
+  );
+  if (!res.ok) {
+    throw new Error(res.error || 'Failed to update subscription dates.');
   }
 }
 
@@ -5223,96 +5049,42 @@ export async function adminUpdateTenantSubscription(
 ): Promise<void> {
   const user = auth.currentUser;
   if (!user) throw new Error('Not signed in');
-  const path = `tenants/${tenantId}`;
-  try {
-    const tenantSnap = await getDoc(doc(db, 'tenants', tenantId));
-    if (!tenantSnap.exists()) throw new Error('Tenant not found');
-    const data = tenantSnap.data();
-    const prevStart = (data.subscriptionStartAt as Timestamp | undefined) || Timestamp.now();
-    const prevExp = (data.subscriptionExpiresAt as Timestamp | undefined) || Timestamp.now();
-    const prevNextDue = data.nextPaymentDueAt as Timestamp | undefined;
-    const prevStatus = (data.subscriptionStatus as SubscriptionStatus | undefined) || 'trial';
-    const prevPlanId = String(data.subscriptionPlanId || '');
-    const prevPlanName = String(data.subscriptionPlanName || 'Trial');
-    const curExp = prevExp.toDate().getTime();
+  const tenantSnap = await getDoc(doc(db, 'tenants', tenantId));
+  if (!tenantSnap.exists()) throw new Error('Shop record not found.');
+  const data = tenantSnap.data();
+  const prevStart = (data.subscriptionStartAt as Timestamp | undefined) || Timestamp.now();
+  const prevExp = (data.subscriptionExpiresAt as Timestamp | undefined) || Timestamp.now();
+  const prevPlanId = String(data.subscriptionPlanId || '');
+  const prevPlanName = String(data.subscriptionPlanName || 'Trial');
+  const curExp = prevExp.toDate().getTime();
 
-    const nextExpDate =
-      typeof updates.extendDays === 'number' && updates.extendDays !== 0
-        ? new Date((updates.extendDays > 0 ? Math.max(Date.now(), curExp) : Date.now()) + updates.extendDays * 86_400_000)
-        : prevExp.toDate();
-    const safeStartDate =
-      prevStart.toDate().getTime() < nextExpDate.getTime()
-        ? prevStart.toDate()
-        : new Date(nextExpDate.getTime() - 86_400_000);
+  const nextExpDate =
+    typeof updates.extendDays === 'number' && updates.extendDays !== 0
+      ? new Date((updates.extendDays > 0 ? Math.max(Date.now(), curExp) : Date.now()) + updates.extendDays * 86_400_000)
+      : prevExp.toDate();
+  const safeStartDate =
+    prevStart.toDate().getTime() < nextExpDate.getTime()
+      ? prevStart.toDate()
+      : new Date(nextExpDate.getTime() - 86_400_000);
 
-    const newStartTs = Timestamp.fromDate(safeStartDate);
-    const newExpTs = Timestamp.fromDate(nextExpDate);
-    const newPlanId = updates.subscriptionPlanId || prevPlanId;
-    const newPlanName = updates.subscriptionPlanName || prevPlanName;
-    const reason = clampStr(
-      updates.reason ||
-        (updates.extendDays
-          ? `Quick ${updates.extendDays > 0 ? 'extension' : 'adjustment'} (${updates.extendDays > 0 ? '+' : ''}${updates.extendDays}d)`
-          : `Status updated to ${updates.subscriptionStatus}`),
-      500
-    );
+  const reason = clampStr(
+    updates.reason ||
+      (updates.extendDays
+        ? `Quick ${updates.extendDays > 0 ? 'extension' : 'adjustment'} (${updates.extendDays > 0 ? '+' : ''}${updates.extendDays}d)`
+        : `Status updated to ${updates.subscriptionStatus}`),
+    500
+  );
 
-    const batch = writeBatch(db);
-    batch.update(doc(db, 'tenants', tenantId), {
-      subscriptionStatus: updates.subscriptionStatus,
-      subscriptionPlanId: newPlanId,
-      subscriptionPlanName: newPlanName,
-      subscriptionStartAt: newStartTs,
-      subscriptionExpiresAt: newExpTs,
-      nextPaymentDueAt: newExpTs,
-      updatedAt: serverTimestamp(),
-    });
-
-    const historyId = generateSafeId('subhist');
-    const actionType: SubscriptionHistoryActionType =
-      typeof updates.extendDays === 'number' && updates.extendDays > 0
-        ? 'extension'
-        : typeof updates.extendDays === 'number' && updates.extendDays < 0
-          ? 'shortening'
-          : 'status_change';
-    const historyPayload: Record<string, unknown> = {
-      tenantId,
-      tenantName: clampStr(String(data.name || 'Shop'), FIELD_LIMITS.NAME_MAX),
-      actionType,
-      previousPlanId: clampStr(prevPlanId, 128),
-      previousPlanName: clampStr(prevPlanName, 80),
-      newPlanId: clampStr(newPlanId, 128),
-      newPlanName: clampStr(newPlanName, 80),
-      previousStatus: prevStatus,
-      newStatus: updates.subscriptionStatus,
-      previousStartAt: prevStart,
-      previousExpiresAt: prevExp,
-      newStartAt: newStartTs,
-      newExpiresAt: newExpTs,
-      newNextPaymentDueAt: newExpTs,
-      durationDays: Math.max(1, Math.min(3650, Math.round((nextExpDate.getTime() - safeStartDate.getTime()) / 86_400_000))),
-      adminUid: user.uid,
-      adminEmail: clampStr(user.email || '', FIELD_LIMITS.EMAIL_MAX),
-      adminName: clampStr(user.displayName || user.email || 'System Admin', FIELD_LIMITS.NAME_MAX),
-      reason,
-      createdAt: serverTimestamp(),
-    };
-    if (prevNextDue) {
-      historyPayload.previousNextPaymentDueAt = prevNextDue;
-    }
-    batch.set(doc(db, 'subscriptionHistory', historyId), historyPayload);
-    await batch.commit();
-
-    await logAuditEvent({
-      tenantId,
-      action: 'ADMIN_SUBSCRIPTION_UPDATE',
-      entityType: 'tenant',
-      entityId: tenantId,
-      summary: `Updated subscription status to ${updates.subscriptionStatus}${updates.extendDays ? ` (${updates.extendDays > 0 ? '+' : ''}${updates.extendDays}d)` : ''}`,
-    });
-  } catch (err) {
-    handleFirestoreError(err, OperationType.UPDATE, path);
-  }
+  await adminUpdateTenantSubscriptionDates({
+    tenantId,
+    startDate: safeStartDate,
+    expiryDate: nextExpDate,
+    nextPaymentDueDate: nextExpDate,
+    subscriptionStatus: updates.subscriptionStatus,
+    subscriptionPlanId: updates.subscriptionPlanId || prevPlanId,
+    subscriptionPlanName: updates.subscriptionPlanName || prevPlanName,
+    reason,
+  });
 }
 
 export async function listAllTenantsAdmin(): Promise<Tenant[]> {
