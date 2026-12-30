@@ -35,12 +35,14 @@ service cloud.firestore {
       return isSignedIn() && request.auth.uid == uid;
     }
 
-    function isAdmin() {
-      return isVerified() && (
-        exists(/databases/$(database)/documents/admins/$(request.auth.uid))
+    function isAdminUid() {
+      return exists(/databases/$(database)/documents/admins/$(request.auth.uid))
         || (exists(/databases/$(database)/documents/users/$(request.auth.uid))
-            && get(/databases/$(database)/documents/users/$(request.auth.uid)).data.get('role', '') == 'super_admin')
-      );
+            && get(/databases/$(database)/documents/users/$(request.auth.uid)).data.get('role', '') == 'super_admin');
+    }
+
+    function isAdmin() {
+      return isVerified() && isAdminUid();
     }
 
     function isTenantOwner(tenantId) {
@@ -121,12 +123,25 @@ service cloud.firestore {
       return isVerified() && (
         (exists(/databases/$(database)/documents/tenants/$(tenantId))
           && tenantDocCanWrite(get(/databases/$(database)/documents/tenants/$(tenantId)).data, tenantId, p1, p2, p3, p4))
-        || isAdmin()
+        || isAdminUid()
       );
     }
 
     function canTenantWrite1(tenantId, permField) {
       return canTenantWriteAny(tenantId, permField, '', '', '');
+    }
+
+    function tenantDocCanManageProducts(t, tenantId) {
+      return tenantSubActive(t)
+        && (t.get('ownerId', '') == request.auth.uid
+            || (exists(/databases/$(database)/documents/tenants/$(tenantId)/employees/$(request.auth.uid))
+                && empHasPerm(get(/databases/$(database)/documents/tenants/$(tenantId)/employees/$(request.auth.uid)).data, 'canManageInventory')));
+    }
+
+    function canManageProducts(tenantId) {
+      return isAdminUid()
+        || (exists(/databases/$(database)/documents/tenants/$(tenantId))
+            && tenantDocCanManageProducts(get(/databases/$(database)/documents/tenants/$(tenantId)).data, tenantId));
     }
 
     function canReadDoc(tenantId, docId) {
@@ -143,7 +158,8 @@ service cloud.firestore {
     }
 
     function hasKeys(data, req, opt) {
-      return data.keys().hasAll(req) && data.keys().hasOnly(req.concat(opt));
+      let k = data.keys();
+      return k.hasAll(req) && k.hasOnly(req.concat(opt));
     }
 
     function isValidTenantMutation(tenantId, docId, creatorField) {
@@ -169,8 +185,12 @@ service cloud.firestore {
       return val is int || val is float;
     }
 
+    function optStr(val, maxLen) {
+      return val is string && val.size() <= maxLen;
+    }
+
     function isOptString(data, key, maxLen) {
-      return !(key in data) || isValidString(data[key], 0, maxLen);
+      return !(key in data) || (data[key] is string && data[key].size() <= maxLen);
     }
 
     function isOptBool(data, key) {
@@ -187,7 +207,7 @@ service cloud.firestore {
     }
 
     function isOptNonNeg(data, key) {
-      return !(key in data) || isNonNegNumber(data[key]);
+      return !(key in data) || ((data[key] is int || data[key] is float) && data[key] >= 0);
     }
 
     function isOptId(data, key) {
@@ -537,23 +557,20 @@ service cloud.firestore {
     }
 
     function isValidStaffInvite(data) {
-      return data.keys().hasAll([
+      return hasKeys(data, [
           'tenantId', 'tenantName', 'email', 'fullName', 'role',
           'canManageSales', 'canManageInventory', 'canManageExpenses',
           'canManageCustomers', 'canManageDebts', 'canViewReports',
           'status', 'createdBy', 'createdAt', 'updatedAt'
-        ])
-        && data.keys().hasOnly([
-          'tenantId', 'tenantName', 'branchName', 'email', 'fullName', 'role',
-          'canViewDashboard', 'canManageSales', 'canManageOrders', 'canManageMarketplace',
-          'canManageInventory', 'canManageExpenses', 'canManageCustomers', 'canManageSms',
-          'canManageFollowUps', 'canManageDebts', 'canManageSavings', 'canManageSuppliers',
-          'canViewReports', 'canManageTeam', 'canViewAuditTrail', 'canManageSettings',
+        ], [
+          'branchName', 'canViewDashboard', 'canManageOrders', 'canManageMarketplace',
+          'canManageSms', 'canManageFollowUps', 'canManageSavings', 'canManageSuppliers',
+          'canManageTeam', 'canViewAuditTrail', 'canManageSettings',
           'canManagePatients', 'canManageTriage', 'canManageConsultations', 'canManageLab',
           'canManageDental', 'canManageRadiology', 'canManagePrescriptions', 'canManageInpatient',
           'canManageInsurance', 'canManageMedicalCatalogue',
-          'status', 'expiresAt', 'expiresAtIso', 'claimedByUid', 'claimedByEmail',
-          'claimedAtIso', 'replacedByInviteId', 'createdBy', 'createdAt', 'updatedAt'
+          'expiresAt', 'expiresAtIso', 'claimedByUid', 'claimedByEmail',
+          'claimedAtIso', 'replacedByInviteId'
         ])
         && isValidId(data.tenantId)
         && isValidString(data.tenantName, 1, 120)
@@ -575,13 +592,9 @@ service cloud.firestore {
     }
 
     function isValidStaffInvitePreview(data) {
-      return data.keys().hasAll([
+      return hasKeys(data, [
           'code', 'tenantId', 'tenantName', 'role', 'status', 'emailRestricted', 'createdBy', 'updatedAt'
-        ])
-        && data.keys().hasOnly([
-          'code', 'tenantId', 'tenantName', 'branchName', 'role', 'status',
-          'expiresAtIso', 'emailRestricted', 'maskedEmail', 'createdBy', 'updatedAt'
-        ])
+        ], ['branchName', 'expiresAtIso', 'maskedEmail'])
         && isValidId(data.code)
         && isValidId(data.tenantId)
         && isValidString(data.tenantName, 1, 120)
@@ -596,22 +609,18 @@ service cloud.firestore {
     }
 
     function isValidEmployee(data, tenantId) {
-      return data.keys().hasAll([
+      return hasKeys(data, [
           'tenantId', 'userId', 'inviteId', 'email', 'fullName', 'role',
           'canManageSales', 'canManageInventory', 'canManageExpenses',
           'canManageCustomers', 'canManageDebts', 'canViewReports',
           'isActive', 'createdAt', 'updatedAt'
-        ])
-        && data.keys().hasOnly([
-          'tenantId', 'userId', 'inviteId', 'email', 'fullName', 'role', 'branchName',
-          'canViewDashboard', 'canManageSales', 'canManageOrders', 'canManageMarketplace',
-          'canManageInventory', 'canManageExpenses', 'canManageCustomers', 'canManageSms',
-          'canManageFollowUps', 'canManageDebts', 'canManageSavings', 'canManageSuppliers',
-          'canViewReports', 'canManageTeam', 'canViewAuditTrail', 'canManageSettings',
+        ], [
+          'branchName', 'canViewDashboard', 'canManageOrders', 'canManageMarketplace',
+          'canManageSms', 'canManageFollowUps', 'canManageSavings', 'canManageSuppliers',
+          'canManageTeam', 'canViewAuditTrail', 'canManageSettings',
           'canManagePatients', 'canManageTriage', 'canManageConsultations', 'canManageLab',
           'canManageDental', 'canManageRadiology', 'canManagePrescriptions', 'canManageInpatient',
-          'canManageInsurance', 'canManageMedicalCatalogue',
-          'isActive', 'createdAt', 'updatedAt'
+          'canManageInsurance', 'canManageMedicalCatalogue'
         ])
         && data.tenantId == tenantId
         && isValidId(data.userId)
@@ -697,39 +706,39 @@ service cloud.firestore {
         && data.tenantId == tenantId
         && isValidString(data.sku, 1, 64)
         && isValidString(data.name, 1, 160)
-        && isOptString(data, 'brandName', 120)
-        && isOptString(data, 'genericName', 120)
-        && isOptString(data, 'strength', 80)
-        && isOptString(data, 'dosageForm', 80)
-        && isOptString(data, 'packaging', 100)
-        && isOptString(data, 'batchNumber', 80)
-        && isOptString(data, 'manufacturer', 140)
-        && isOptString(data, 'barcode', 80)
-        && isOptString(data, 'storageRequirements', 160)
-        && isOptString(data, 'supplierName', 140)
         && isValidString(data.category, 1, 80)
-        && isValidString(data.description, 0, 800)
-        && isOptString(data, 'intendedUse', 500)
-        && isOptString(data, 'dosageInfo', 400)
-        && isOptString(data, 'precautions', 500)
-        && isOptString(data, 'imageUrl', 200000)
+        && optStr(data.description, 800)
+        && optStr(data.expiryDate, 32)
+        && isValidString(data.unit, 1, 32)
         && isNonNegNumber(data.purchasePrice)
         && isNonNegNumber(data.sellingPrice)
         && isNonNegNumber(data.stockQuantity)
         && isNonNegNumber(data.lowStockThreshold)
-        && isValidString(data.expiryDate, 0, 32)
-        && isValidString(data.unit, 1, 32)
         && data.isPublic is bool
-        && isOptBool(data, 'isVisible')
-        && isOptBool(data, 'isMapped')
-        && isOptString(data, 'mappedCatalogCode', 80)
-        && isOptBool(data, 'requiresPrescription')
-        && isOptBool(data, 'hideWhenOutOfStock')
-        && isOptBool(data, 'showOutOfStock')
-        && isOptString(data, 'sourceRecordId', 128)
         && isValidId(data.createdBy)
         && data.createdAt is timestamp
-        && data.updatedAt is timestamp;
+        && data.updatedAt is timestamp
+        && optStr(data.get('brandName', ''), 120)
+        && optStr(data.get('genericName', ''), 120)
+        && optStr(data.get('strength', ''), 80)
+        && optStr(data.get('dosageForm', ''), 80)
+        && optStr(data.get('packaging', ''), 100)
+        && optStr(data.get('batchNumber', ''), 80)
+        && optStr(data.get('manufacturer', ''), 140)
+        && optStr(data.get('barcode', ''), 80)
+        && optStr(data.get('storageRequirements', ''), 160)
+        && optStr(data.get('supplierName', ''), 140)
+        && optStr(data.get('intendedUse', ''), 500)
+        && optStr(data.get('dosageInfo', ''), 400)
+        && optStr(data.get('precautions', ''), 500)
+        && optStr(data.get('imageUrl', ''), 200000)
+        && optStr(data.get('mappedCatalogCode', ''), 80)
+        && optStr(data.get('sourceRecordId', ''), 128)
+        && data.get('isVisible', true) is bool
+        && data.get('isMapped', false) is bool
+        && data.get('requiresPrescription', false) is bool
+        && data.get('hideWhenOutOfStock', false) is bool
+        && data.get('showOutOfStock', false) is bool;
     }
 
     function isValidProductCost(data, tenantId, productId) {
@@ -753,26 +762,26 @@ service cloud.firestore {
         && data.productId == productId
         && data.tenantId == tenantId
         && isValidString(data.tenantName, 1, 120)
-        && isValidString(data.sku, 0, 64)
+        && optStr(data.sku, 64)
         && isValidString(data.name, 1, 160)
-        && isValidString(data.brandName, 0, 120)
-        && isValidString(data.genericName, 0, 120)
-        && isValidString(data.strength, 0, 80)
-        && isValidString(data.dosageForm, 0, 80)
-        && isValidString(data.packaging, 0, 100)
+        && optStr(data.brandName, 120)
+        && optStr(data.genericName, 120)
+        && optStr(data.strength, 80)
+        && optStr(data.dosageForm, 80)
+        && optStr(data.packaging, 100)
         && isValidString(data.category, 1, 80)
-        && isValidString(data.description, 0, 800)
-        && isOptString(data, 'intendedUse', 500)
-        && isOptString(data, 'dosageInfo', 400)
-        && isOptString(data, 'precautions', 500)
-        && isValidString(data.imageUrl, 0, 200000)
+        && optStr(data.description, 800)
+        && optStr(data.imageUrl, 200000)
         && isNonNegNumber(data.sellingPrice)
         && isValidString(data.currency, 3, 10)
         && data.isAvailable is bool
-        && isOptNonNeg(data, 'availableStock')
         && data.requiresPrescription is bool
         && isValidString(data.unit, 1, 32)
-        && data.updatedAt is timestamp;
+        && data.updatedAt is timestamp
+        && optStr(data.get('intendedUse', ''), 500)
+        && optStr(data.get('dosageInfo', ''), 400)
+        && optStr(data.get('precautions', ''), 500)
+        && isOptNonNeg(data, 'availableStock');
     }
 
     function isValidStockMovement(data, tenantId) {
@@ -787,12 +796,12 @@ service cloud.firestore {
         && isAnyNumber(data.quantityChange)
         && isNonNegNumber(data.previousStock)
         && isNonNegNumber(data.newStock)
-        && isValidString(data.reason, 0, 240)
-        && isOptString(data, 'batchNumber', 80)
-        && isOptString(data, 'expiryDate', 32)
+        && optStr(data.reason, 240)
+        && optStr(data.get('batchNumber', ''), 80)
+        && optStr(data.get('expiryDate', ''), 32)
         && isOptNonNeg(data, 'unitCost')
-        && isOptString(data, 'referenceId', 128)
-        && isOptString(data, 'destinationShop', 140)
+        && optStr(data.get('referenceId', ''), 128)
+        && optStr(data.get('destinationShop', ''), 140)
         && data.performedBy == request.auth.uid
         && isValidString(data.performedByName, 1, 120)
         && data.createdAt is timestamp;
@@ -2775,48 +2784,48 @@ service cloud.firestore {
       match /products/{productId} {
         allow get: if canReadDoc(tenantId, productId);
         allow list: if isValidId(tenantId) && canTenantRead(tenantId);
-        allow create, update: if isVerified()
+        allow create: if isVerified()
           && isValidId(tenantId)
           && isValidId(productId)
-          && isValidProduct(incoming(), tenantId)
+          && incoming().tenantId == tenantId
+          && incoming().createdBy == request.auth.uid
+          && incoming().createdAt == request.time
           && incoming().updatedAt == request.time
+          && (incoming().purchasePrice == 0 || isTenantOwner(tenantId) || isAdminUid())
+          && canManageProducts(tenantId)
+          && isValidProduct(incoming(), tenantId);
+        allow update: if isVerified()
+          && isValidId(tenantId)
+          && isValidId(productId)
+          && incoming().updatedAt == request.time
+          && incoming().tenantId == existing().tenantId
+          && (!('createdBy' in existing()) || incoming().createdBy == existing().createdBy)
+          && (!('createdAt' in existing()) || incoming().createdAt == existing().createdAt)
           && (
-            (
-              resource == null
-              && incoming().createdBy == request.auth.uid
-              && incoming().createdAt == request.time
-              && (incoming().purchasePrice == 0 || isTenantOwner(tenantId) || isAdmin())
-              && canTenantWrite1(tenantId, 'canManageInventory')
+            isAdminUid()
+            || (
+              canManageProducts(tenantId)
+              && (!('purchasePrice' in existing()) || incoming().purchasePrice == existing().purchasePrice || isTenantOwner(tenantId))
+              && incoming().diff(existing()).affectedKeys().hasOnly([
+                'sku', 'name', 'brandName', 'genericName', 'strength', 'dosageForm', 'packaging',
+                'batchNumber', 'manufacturer', 'barcode', 'storageRequirements', 'supplierName',
+                'category', 'description', 'intendedUse', 'dosageInfo', 'precautions', 'imageUrl',
+                'purchasePrice', 'sellingPrice',
+                'stockQuantity', 'lowStockThreshold', 'expiryDate', 'unit', 'isPublic',
+                'isVisible', 'isMapped', 'mappedCatalogCode',
+                'requiresPrescription', 'hideWhenOutOfStock', 'showOutOfStock', 'updatedAt'
+              ])
             )
             || (
-              resource != null
-              && incoming().tenantId == existing().tenantId
-              && (!('createdBy' in existing()) || incoming().createdBy == existing().createdBy)
-              && (!('createdAt' in existing()) || incoming().createdAt == existing().createdAt)
-              && (
-                (
-                  canTenantWrite1(tenantId, 'canManageInventory')
-                  && (!('purchasePrice' in existing()) || incoming().purchasePrice == existing().purchasePrice || isTenantOwner(tenantId) || isAdmin())
-                  && incoming().diff(existing()).affectedKeys().hasOnly([
-                    'sku', 'name', 'brandName', 'genericName', 'strength', 'dosageForm', 'packaging',
-                    'batchNumber', 'manufacturer', 'barcode', 'storageRequirements', 'supplierName',
-                    'category', 'description', 'intendedUse', 'dosageInfo', 'precautions', 'imageUrl',
-                    'purchasePrice', 'sellingPrice',
-                    'stockQuantity', 'lowStockThreshold', 'expiryDate', 'unit', 'isPublic',
-                    'isVisible', 'isMapped', 'mappedCatalogCode',
-                    'requiresPrescription', 'hideWhenOutOfStock', 'showOutOfStock', 'updatedAt'
-                  ])
-                )
-                || (
-                  canTenantWriteAny(tenantId, 'canManageSales', 'canManageOrders', 'canManagePrescriptions', '')
-                  && incoming().diff(existing()).affectedKeys().hasOnly(['stockQuantity', 'updatedAt'])
-                )
-                || isAdmin()
-              )
+              canTenantWriteAny(tenantId, 'canManageSales', 'canManageOrders', 'canManagePrescriptions', '')
+              && incoming().diff(existing()).affectedKeys().hasOnly(['stockQuantity', 'updatedAt'])
             )
-          );
-        allow delete: if isValidId(tenantId) && isValidId(productId)
-          && canTenantWrite1(tenantId, 'canManageInventory');
+          )
+          && isValidProduct(incoming(), tenantId);
+        allow delete: if isVerified()
+          && isValidId(tenantId)
+          && isValidId(productId)
+          && canManageProducts(tenantId);
       }
 
       // 5b-ii. Product Buying Costs (OWNER & SUPER ADMIN ONLY — staff and customers strictly denied!)

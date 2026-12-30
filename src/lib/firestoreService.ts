@@ -782,44 +782,55 @@ export async function createProduct(
     'Staff';
 
   // 1. Create internal product document (purchasePrice is always 0 on /products; owner buying cost goes to /productCosts)
+  const productDoc: Record<string, unknown> = {
+    tenantId: cleanTenantId,
+    sku: safeSku,
+    name: safeName,
+    category: safeCategory,
+    description: clampStr(input.description || '', FIELD_LIMITS.LONG_NOTES_MAX),
+    purchasePrice: 0,
+    sellingPrice: clampNonNeg(input.sellingPrice),
+    stockQuantity: safeStockQty,
+    lowStockThreshold: clampNonNeg(input.lowStockThreshold),
+    expiryDate: clampStr(input.expiryDate || '', 32),
+    unit: safeUnit,
+    isPublic: Boolean(input.isPublic),
+    isVisible: safeVisible,
+    isMapped: Boolean(input.isMapped || (input.mappedCatalogCode && input.mappedCatalogCode.trim().length > 0)),
+    requiresPrescription: Boolean(input.requiresPrescription),
+    hideWhenOutOfStock: Boolean(input.hideWhenOutOfStock),
+    showOutOfStock: input.showOutOfStock !== undefined ? Boolean(input.showOutOfStock) : false,
+    createdBy: user.uid,
+    createdAt: serverTimestamp(),
+    updatedAt: serverTimestamp(),
+  };
+
+  const optStrFields: Array<[string, string | undefined, number]> = [
+    ['brandName', input.brandName, FIELD_LIMITS.NAME_MAX],
+    ['genericName', input.genericName, FIELD_LIMITS.NAME_MAX],
+    ['strength', input.strength, 80],
+    ['dosageForm', input.dosageForm, 80],
+    ['packaging', input.packaging, 100],
+    ['intendedUse', input.intendedUse, 500],
+    ['dosageInfo', input.dosageInfo, 400],
+    ['precautions', input.precautions, 500],
+    ['imageUrl', input.imageUrl, FIELD_LIMITS.MEDIA_DATA_MAX],
+    ['mappedCatalogCode', input.mappedCatalogCode, 80],
+    ['batchNumber', input.batchNumber, 80],
+    ['manufacturer', input.manufacturer, 140],
+    ['barcode', input.barcode, 80],
+    ['storageRequirements', input.storageRequirements, 160],
+    ['supplierName', input.supplierName, 140],
+  ];
+  for (const [key, rawVal, maxLen] of optStrFields) {
+    const cleaned = clampStr(rawVal || '', maxLen);
+    if (cleaned) {
+      productDoc[key] = cleaned;
+    }
+  }
+
   try {
-    await setDoc(doc(db, 'tenants', cleanTenantId, 'products', productId), {
-      tenantId: cleanTenantId,
-      sku: safeSku,
-      name: safeName,
-      brandName: clampStr(input.brandName || '', FIELD_LIMITS.NAME_MAX),
-      genericName: clampStr(input.genericName || '', FIELD_LIMITS.NAME_MAX),
-      strength: clampStr(input.strength || '', 80),
-      dosageForm: clampStr(input.dosageForm || '', 80),
-      packaging: clampStr(input.packaging || '', 100),
-      category: safeCategory,
-      description: clampStr(input.description || '', FIELD_LIMITS.LONG_NOTES_MAX),
-      intendedUse: clampStr(input.intendedUse || '', 500),
-      dosageInfo: clampStr(input.dosageInfo || '', 400),
-      precautions: clampStr(input.precautions || '', 500),
-      imageUrl: clampStr(input.imageUrl || '', FIELD_LIMITS.MEDIA_DATA_MAX),
-      purchasePrice: 0,
-      sellingPrice: clampNonNeg(input.sellingPrice),
-      stockQuantity: safeStockQty,
-      lowStockThreshold: clampNonNeg(input.lowStockThreshold),
-      expiryDate: clampStr(input.expiryDate || '', 32),
-      unit: safeUnit,
-      isPublic: Boolean(input.isPublic),
-      isVisible: safeVisible,
-      isMapped: Boolean(input.isMapped || (input.mappedCatalogCode && input.mappedCatalogCode.trim().length > 0)),
-      mappedCatalogCode: clampStr(input.mappedCatalogCode || '', 80),
-      requiresPrescription: Boolean(input.requiresPrescription),
-      hideWhenOutOfStock: Boolean(input.hideWhenOutOfStock),
-      showOutOfStock: input.showOutOfStock !== undefined ? Boolean(input.showOutOfStock) : false,
-      batchNumber: clampStr(input.batchNumber || '', 80),
-      manufacturer: clampStr(input.manufacturer || '', 140),
-      barcode: clampStr(input.barcode || '', 80),
-      storageRequirements: clampStr(input.storageRequirements || '', 160),
-      supplierName: clampStr(input.supplierName || '', 140),
-      createdBy: user.uid,
-      createdAt: serverTimestamp(),
-      updatedAt: serverTimestamp(),
-    });
+    await setDoc(doc(db, 'tenants', cleanTenantId, 'products', productId), productDoc);
   } catch (err) {
     handleFirestoreError(err, OperationType.CREATE, productPath);
   }
