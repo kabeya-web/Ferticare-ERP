@@ -51,7 +51,7 @@ interface ShopSettingsViewProps {
   userEmail: string;
   roleLabel: string;
   canWrite: boolean;
-  onOpenAuditTrail: () => void;
+  onOpenAuditTrail?: () => void;
   onSignOut: () => Promise<void>;
   onRefresh: () => Promise<void>;
 }
@@ -352,14 +352,16 @@ export function ShopSettingsView({
           </div>
         }
         actions={
-          <button
-            type="button"
-            onClick={onOpenAuditTrail}
-            className="erp-btn-hero-secondary"
-          >
-            <History className="w-4 h-4" />
-            Audit Trail
-          </button>
+          onOpenAuditTrail ? (
+            <button
+              type="button"
+              onClick={onOpenAuditTrail}
+              className="erp-btn-hero-secondary"
+            >
+              <History className="w-4 h-4" />
+              Audit Trail
+            </button>
+          ) : undefined
         }
       />
 
@@ -488,14 +490,16 @@ export function ShopSettingsView({
               </span>
             </li>
           </ul>
-          <button
-            type="button"
-            onClick={onOpenAuditTrail}
-            className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-[#132B67] dark:text-sky-300 bg-sky-50 dark:bg-sky-950/60 border border-sky-200 dark:border-sky-800 hover:bg-sky-100 rounded-xl"
-          >
-            <History className="w-3.5 h-3.5" />
-            Open Audit Trail
-          </button>
+          {onOpenAuditTrail && (
+            <button
+              type="button"
+              onClick={onOpenAuditTrail}
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-[#132B67] dark:text-sky-300 bg-sky-50 dark:bg-sky-950/60 border border-sky-200 dark:border-sky-800 hover:bg-sky-100 rounded-xl"
+            >
+              <History className="w-3.5 h-3.5" />
+              Open Audit Trail
+            </button>
+          )}
         </div>
       </div>
 

@@ -63,7 +63,7 @@ export const INDUSTRY_PROFILES: Record<BusinessType, IndustryProfile> = {
     shortTag: 'Pharmacy',
     description: 'Dedicated retail pharmacy ERP: POS, medicine catalogue, batch & expiry inventory, transfers, stock taking, reports, petty cash & online orders.',
     isHealthcare: false,
-    defaultModules: ['pharmacy_dispensing'],
+    defaultModules: [],
     defaultDepartments: ['POS & Dispensing', 'Catalogue & Inventory', 'Reports & Expenses', 'Administration'],
   },
   dispensary: {
@@ -180,6 +180,8 @@ export function isHealthcareBusinessType(businessType?: BusinessType): boolean {
 
 export function getActiveHealthcareModules(tenant: Tenant | null | undefined): Set<HealthcareModuleKey> {
   if (!tenant) return new Set();
+  // Retail Pharmacy uses its own dedicated 13-module Pharmacy Workspace and MUST NEVER load Clinical & Healthcare modules.
+  if (isRetailPharmacyTenant(tenant)) return new Set();
   if (Array.isArray(tenant.enabledModules) && tenant.enabledModules.length > 0) {
     return new Set(tenant.enabledModules as HealthcareModuleKey[]);
   }
@@ -191,6 +193,7 @@ export function isHealthcareModuleEnabled(
   tenant: Tenant | null | undefined,
   mod: HealthcareModuleKey
 ): boolean {
+  if (isRetailPharmacyTenant(tenant)) return false;
   return getActiveHealthcareModules(tenant).has(mod);
 }
 
@@ -422,6 +425,36 @@ export const ROLE_PERMISSION_PRESETS: Record<StaffRole, StaffPermissions> = {
 };
 
 export function isRetailPharmacyTenant(tenant?: Pick<Tenant, 'businessType'> | null): boolean {
-  return tenant?.businessType === 'pharmacy';
+  return String(tenant?.businessType || '').trim().toLowerCase() === 'pharmacy';
+}
+
+export const PHARMACY_WORKSPACE_TABS = [
+  'pharmacy_home',
+  'dashboard',
+  'pharmacy_pos',
+  'invoices',
+  'pharmacy_catalogue',
+  'customers',
+  'pharmacy_inventory',
+  'orders',
+  'pharmacy_reports',
+  'expenses',
+  'support_center',
+  'subscription',
+  'settings',
+] as const;
+
+export type PharmacyWorkspaceTab = (typeof PHARMACY_WORKSPACE_TABS)[number];
+
+export const PHARMACY_ALLOWED_TABS_SET: ReadonlySet<string> = new Set(PHARMACY_WORKSPACE_TABS);
+
+export function sanitizePharmacyTab(tab: string): PharmacyWorkspaceTab {
+  if (tab === 'sales') return 'pharmacy_pos';
+  if (tab === 'inventory') return 'pharmacy_inventory';
+  if (tab === 'reports' || tab === 'expense_reports') return 'pharmacy_reports';
+  if (PHARMACY_ALLOWED_TABS_SET.has(tab)) {
+    return tab as PharmacyWorkspaceTab;
+  }
+  return 'pharmacy_home';
 }
 

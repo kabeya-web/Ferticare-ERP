@@ -331,11 +331,21 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
       // 6. Create initial profile ONLY if /users/{uid} genuinely does not exist yet (never overwrites existing roles!)
       if (!loadedProfile) {
-        let pendingIntent: { role?: UserRole; phone?: string; displayName?: string } | null = null;
+        let pendingIntent: {
+          role?: UserRole;
+          phone?: string;
+          displayName?: string;
+          businessType?: string;
+        } | null = null;
         try {
           const rawIntent = localStorage.getItem(`${PENDING_REG_INTENT_PREFIX}${user.uid}`);
           if (rawIntent) {
-            pendingIntent = JSON.parse(rawIntent) as { role?: UserRole; phone?: string; displayName?: string };
+            pendingIntent = JSON.parse(rawIntent) as {
+              role?: UserRole;
+              phone?: string;
+              displayName?: string;
+              businessType?: string;
+            };
           }
         } catch {
           pendingIntent = null;
@@ -368,7 +378,18 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         };
         await setDoc(userRef, newProfileData);
         try {
-          localStorage.removeItem(`${PENDING_REG_INTENT_PREFIX}${user.uid}`);
+          // Preserve businessType for first-time shop_owner onboarding so Pharmacy registrations stay Pharmacy
+          if (initialRole === 'shop_owner' && !ownedShop && pendingIntent?.businessType) {
+            localStorage.setItem(
+              `${PENDING_REG_INTENT_PREFIX}${user.uid}`,
+              JSON.stringify({
+                businessType: pendingIntent.businessType,
+                phone: pendingIntent.phone || '',
+              })
+            );
+          } else {
+            localStorage.removeItem(`${PENDING_REG_INTENT_PREFIX}${user.uid}`);
+          }
         } catch {
           // ignore
         }

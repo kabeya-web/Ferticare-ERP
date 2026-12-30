@@ -97,6 +97,7 @@ export function PharmacyPosView({
 
   // Cart state
   const [cart, setCart] = useState<PosCartItem[]>([]);
+  const [showCustomerPanel, setShowCustomerPanel] = useState(false);
   const [selectedCustomerId, setSelectedCustomerId] = useState('');
   const [walkInName, setWalkInName] = useState('');
   const [walkInPhone, setWalkInPhone] = useState('');
@@ -247,6 +248,7 @@ export function PharmacyPosView({
     setWalkInName('');
     setWalkInPhone('');
     setSelectedCustomerId('');
+    setShowCustomerPanel(false);
   };
 
   const handleCheckout = async (e: React.FormEvent) => {
@@ -272,10 +274,19 @@ export function PharmacyPosView({
       }
     }
 
-    if (balanceDue > 0 && !selectedCustomer && !walkInName.trim()) {
+    if (paymentMethod !== 'credit' && amountTenderedInput.trim() && parsedTendered < netTotal) {
       setBanner({
         type: 'error',
-        text: 'Select a customer or enter customer name for credit/partial payment sales.',
+        text: `Amount tendered (${formatMoney(parsedTendered, tenant.currency)}) is less than total (${formatMoney(netTotal, tenant.currency)}). Leave blank for exact payment or choose Credit / Partial.`,
+      });
+      return;
+    }
+
+    if (paymentMethod === 'credit' && balanceDue > 0 && !selectedCustomer && !walkInName.trim()) {
+      setShowCustomerPanel(true);
+      setBanner({
+        type: 'error',
+        text: 'Select a customer or enter customer name when recording a credit balance.',
       });
       return;
     }
@@ -336,10 +347,10 @@ export function PharmacyPosView({
       .filter((s) => {
         if (!q) return true;
         return (
-          s.receiptNumber.toLowerCase().includes(q) ||
-          s.customerName.toLowerCase().includes(q) ||
+          (s.receiptNumber || '').toLowerCase().includes(q) ||
+          (s.customerName || 'Walk-in Customer').toLowerCase().includes(q) ||
           (s.customerPhone || '').toLowerCase().includes(q) ||
-          s.soldByName.toLowerCase().includes(q)
+          (s.soldByName || '').toLowerCase().includes(q)
         );
       })
       .slice(0, 60);
@@ -664,40 +675,71 @@ export function PharmacyPosView({
               </div>
             )}
 
-            {/* Customer Selection */}
+            {/* Optional Customer Selection — Defaults to Anonymous Walk-in Sale */}
             <div className="space-y-2 pt-2 border-t border-slate-200 dark:border-slate-800">
-              <label className="flex items-center gap-1.5 text-xs font-semibold text-slate-700 dark:text-slate-300">
-                <User className="w-3.5 h-3.5" />
-                Customer
-              </label>
-              <select
-                value={selectedCustomerId}
-                onChange={(e) => setSelectedCustomerId(e.target.value)}
-                className="w-full px-3 py-2 text-xs sm:text-sm bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl"
-              >
-                <option value="">Walk-in Customer</option>
-                {customers.map((c) => (
-                  <option key={c.id} value={c.id}>
-                    {c.fullName} {c.phone ? `(${c.phone})` : ''}
-                  </option>
-                ))}
-              </select>
-              {!selectedCustomerId && (
-                <div className="grid grid-cols-2 gap-2">
-                  <input
-                    type="text"
-                    value={walkInName}
-                    onChange={(e) => setWalkInName(e.target.value)}
-                    placeholder="Walk-in name (optional)"
-                    className="px-3 py-1.5 text-xs bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-lg"
-                  />
-                  <input
-                    type="text"
-                    value={walkInPhone}
-                    onChange={(e) => setWalkInPhone(e.target.value)}
-                    placeholder="Phone (optional)"
-                    className="px-3 py-1.5 text-xs font-mono-num bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-lg"
-                  />
+              <div className="flex items-center justify-between gap-2">
+                <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-slate-700 dark:text-slate-300">
+                  <User className="w-3.5 h-3.5" />
+                  Customer <span className="font-normal text-slate-400">(Optional)</span>
+                </span>
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (showCustomerPanel && !selectedCustomerId && !walkInName.trim() && !walkInPhone.trim()) {
+                      setShowCustomerPanel(false);
+                    } else if (showCustomerPanel) {
+                      setSelectedCustomerId('');
+                      setWalkInName('');
+                      setWalkInPhone('');
+                      setShowCustomerPanel(false);
+                    } else {
+                      setShowCustomerPanel(true);
+                    }
+                  }}
+                  className="text-[11px] font-semibold text-[#132B67] dark:text-sky-400 hover:underline"
+                >
+                  {showCustomerPanel ? 'Use Walk-in Sale (No Customer)' : '+ Attach Customer (Optional)'}
+                </button>
+              </div>
+
+              {!showCustomerPanel ? (
+                <div className="px-3 py-2 rounded-xl bg-emerald-50/80 dark:bg-emerald-950/30 border border-emerald-200/80 dark:border-emerald-800/70 flex items-center justify-between gap-2">
+                  <div className="text-[11px] text-emerald-900 dark:text-emerald-200">
+                    <span className="font-bold">Walk-in Sale</span> — Complete checkout immediately without entering customer name or phone.
+                  </div>
+                </div>
+              ) : (
+                <div className="space-y-2 p-2.5 rounded-xl bg-slate-50/80 dark:bg-slate-800/40 border border-slate-200 dark:border-slate-700">
+                  <select
+                    value={selectedCustomerId}
+                    onChange={(e) => setSelectedCustomerId(e.target.value)}
+                    className="w-full px-3 py-2 text-xs sm:text-sm bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl"
+                  >
+                    <option value="">Walk-in Customer (Anonymous)</option>
+                    {customers.map((c) => (
+                      <option key={c.id} value={c.id}>
+                        {c.fullName} {c.phone ? `(${c.phone})` : ''}
+                      </option>
+                    ))}
+                  </select>
+                  {!selectedCustomerId && (
+                    <div className="grid grid-cols-2 gap-2">
+                      <input
+                        type="text"
+                        value={walkInName}
+                        onChange={(e) => setWalkInName(e.target.value)}
+                        placeholder="Customer name (optional)"
+                        className="px-3 py-1.5 text-xs bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-lg"
+                      />
+                      <input
+                        type="text"
+                        value={walkInPhone}
+                        onChange={(e) => setWalkInPhone(e.target.value)}
+                        placeholder="Phone (optional)"
+                        className="px-3 py-1.5 text-xs font-mono-num bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-lg"
+                      />
+                    </div>
+                  )}
                 </div>
               )}
             </div>
@@ -868,7 +910,16 @@ export function PharmacyPosView({
                         {s.receiptNumber}
                       </td>
                       <td className="py-3 px-3">
-                        <div className="font-semibold text-slate-900 dark:text-white">{s.customerName}</div>
+                        <div className="flex items-center gap-1.5 flex-wrap">
+                          <span className="font-semibold text-slate-900 dark:text-white">
+                            {s.customerName || 'Walk-in Customer'}
+                          </span>
+                          {!s.orderId && !s.customerId && (
+                            <span className="px-1.5 py-0.5 text-[10px] font-bold uppercase rounded bg-teal-50 dark:bg-teal-950/60 text-teal-700 dark:text-teal-300 border border-teal-200/70 dark:border-teal-800">
+                              Walk-in
+                            </span>
+                          )}
+                        </div>
                         <div className="text-[11px] text-slate-500">{s.soldByName}</div>
                       </td>
                       <td className="py-3 px-3 text-xs text-slate-600 dark:text-slate-300">

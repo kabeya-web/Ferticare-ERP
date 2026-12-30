@@ -338,6 +338,13 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
         isPublicStorefront,
         ownerName: firebaseUser?.displayName || firebaseUser?.email || 'Shop Owner',
       });
+      if (firebaseUser?.uid) {
+        try {
+          localStorage.removeItem(`ferticare_pending_reg_intent_${firebaseUser.uid}`);
+        } catch {
+          // ignore
+        }
+      }
       await refreshAccount();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Could not create shop.');

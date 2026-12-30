@@ -54,8 +54,8 @@ interface CustomersViewProps {
   isOwner: boolean;
   readOnlyReason?: string;
   onRefresh: () => Promise<void>;
-  onOpenFollowUps: () => void;
-  onMessageCustomer: (customer: Customer) => void;
+  onOpenFollowUps?: () => void;
+  onMessageCustomer?: (customer: Customer) => void;
 }
 
 type FilterTab = 'everyone' | 'existing' | 'potential' | 'inactive';
@@ -461,10 +461,12 @@ export function CustomersView({
         icon={<Users className="w-4 h-4 text-white" />}
         actions={
           <>
-            <button type="button" onClick={onOpenFollowUps} className="erp-btn-hero-secondary">
-              <Bell className="w-4 h-4" />
-              Follow-ups
-            </button>
+            {onOpenFollowUps && (
+              <button type="button" onClick={onOpenFollowUps} className="erp-btn-hero-secondary">
+                <Bell className="w-4 h-4" />
+                Follow-ups
+              </button>
+            )}
             {canWrite && (
               <button type="button" onClick={openCreateModal} className="erp-btn-hero-primary">
                 <Plus className="w-4 h-4" />
@@ -695,14 +697,16 @@ export function CustomersView({
                           >
                             <Eye className="w-4 h-4" />
                           </button>
-                          <button
-                            type="button"
-                            onClick={() => onMessageCustomer(c)}
-                            title="Send SMS / WhatsApp"
-                            className="p-1.5 text-sky-600 dark:text-sky-400 hover:bg-sky-50 dark:hover:bg-sky-950/50 rounded-lg"
-                          >
-                            <MessageSquare className="w-4 h-4" />
-                          </button>
+                          {onMessageCustomer && (
+                            <button
+                              type="button"
+                              onClick={() => onMessageCustomer(c)}
+                              title="Send SMS / WhatsApp"
+                              className="p-1.5 text-sky-600 dark:text-sky-400 hover:bg-sky-50 dark:hover:bg-sky-950/50 rounded-lg"
+                            >
+                              <MessageSquare className="w-4 h-4" />
+                            </button>
+                          )}
                           {canWrite && (
                             <button
                               type="button"
@@ -977,17 +981,19 @@ export function CustomersView({
             {/* Quick Action Bar */}
             <div className="px-6 py-3 bg-slate-50 dark:bg-slate-800/60 border-b border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-2">
               <div className="flex flex-wrap items-center gap-2">
-                <button
-                  type="button"
-                  onClick={() => {
-                    onMessageCustomer(selectedCustomer);
-                    setSelectedCustomer(null);
-                  }}
-                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-white bg-[#132B67] hover:bg-[#0F2557] rounded-lg"
-                >
-                  <MessageSquare className="w-3.5 h-3.5" />
-                  Send SMS / WhatsApp
-                </button>
+                {onMessageCustomer && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onMessageCustomer(selectedCustomer);
+                      setSelectedCustomer(null);
+                    }}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-white bg-[#132B67] hover:bg-[#0F2557] rounded-lg"
+                  >
+                    <MessageSquare className="w-3.5 h-3.5" />
+                    Send SMS / WhatsApp
+                  </button>
+                )}
                 {canWrite && (
                   <button
                     type="button"

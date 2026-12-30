@@ -164,6 +164,8 @@ import {
   isHealthcareBusinessType,
   isHealthcareModuleEnabled,
   isRetailPharmacyTenant,
+  PHARMACY_ALLOWED_TABS_SET,
+  sanitizePharmacyTab,
 } from './lib/industryModules';
 import {
   BUSINESS_TYPE_LABELS,
@@ -794,10 +796,11 @@ export default function App() {
       setNotifications(notifs);
       setPlatformSettings(pSettings);
 
-      // Lazy-load Healthcare collections ONLY when tenant is a healthcare facility or has healthcare modules enabled
+      // Lazy-load Healthcare collections ONLY when tenant is a non-pharmacy healthcare facility
       const shouldLoadHealthcare =
-        isHealthcareBusinessType(tenant.businessType) ||
-        (Array.isArray(tenant.enabledModules) && tenant.enabledModules.length > 0);
+        !isRetailPharmacyTenant(tenant) &&
+        (isHealthcareBusinessType(tenant.businessType) ||
+          (Array.isArray(tenant.enabledModules) && tenant.enabledModules.length > 0));
       if (shouldLoadHealthcare) {
         const [
           hcPatients,
@@ -853,9 +856,29 @@ export default function App() {
         setInsurers(hcInsurers);
         setInsuranceClaims(hcClaims);
         setMedicalServices(hcServices);
-      } else if (isRetailPharmacyTenant(tenant)) {
-        const poList = await safe(listPharmacyPurchaseOrders(tenant.id), []);
-        setPharmacyPOs(poList);
+      } else {
+        setPatients([]);
+        setAppointments([]);
+        setTriageRecords([]);
+        setConsultations([]);
+        setPrescriptions([]);
+        setLabTests([]);
+        setLabOrders([]);
+        setDentalRecords([]);
+        setRadiologyOrders([]);
+        setWards([]);
+        setBeds([]);
+        setAdmissions([]);
+        setNursingNotes([]);
+        setInsurers([]);
+        setInsuranceClaims([]);
+        setMedicalServices([]);
+        if (isRetailPharmacyTenant(tenant)) {
+          const poList = await safe(listPharmacyPurchaseOrders(tenant.id), []);
+          setPharmacyPOs(poList);
+        } else {
+          setPharmacyPOs([]);
+        }
       }
     } finally {
       setLoadingTenantData(false);
@@ -949,9 +972,18 @@ export default function App() {
     [products]
   );
 
-  const totalAlertCount = pendingOrdersCount + overdueFollowUpsCount + (lowStockCount > 0 ? 1 : 0);
-
   const isRetailPharmacy = isRetailPharmacyTenant(tenant);
+
+  // Strict route guard: Retail Pharmacy workspaces can ONLY render the 13 dedicated Pharmacy modules.
+  useEffect(() => {
+    if (mode === 'shop' && tenant && isRetailPharmacy && !PHARMACY_ALLOWED_TABS_SET.has(activeTab)) {
+      setActiveTab(sanitizePharmacyTab(activeTab));
+    }
+  }, [mode, tenant, isRetailPharmacy, activeTab]);
+
+  const totalAlertCount = isRetailPharmacy
+    ? pendingOrdersCount + (lowStockCount > 0 ? 1 : 0)
+    : pendingOrdersCount + overdueFollowUpsCount + (lowStockCount > 0 ? 1 : 0);
 
   const productCostsMap = useMemo(() => {
     const m: Record<string, ProductCost> = {};
@@ -1337,8 +1369,8 @@ export default function App() {
     const matchedSales = sales
       .filter(
         (s) =>
-          s.receiptNumber.toLowerCase().includes(q) ||
-          s.customerName.toLowerCase().includes(q)
+          (s.receiptNumber || '').toLowerCase().includes(q) ||
+          (s.customerName || 'Walk-in Customer').toLowerCase().includes(q)
       )
       .slice(0, 4);
     const matchedExpenses = expenses
@@ -1803,6 +1835,12 @@ export default function App() {
   }
 
   const handleNavigate = (tab: string) => {
+    if (isRetailPharmacy) {
+      setMode('shop');
+      setActiveTab(sanitizePharmacyTab(tab));
+      setSidebarOpen(false);
+      return;
+    }
     if (tab === 'marketplace') {
       setMode('customer');
       setSidebarOpen(false);
@@ -2037,14 +2075,14 @@ export default function App() {
                               key={s.id}
                               type="button"
                               onClick={() => {
-                                setActiveTab('sales');
+                                handleNavigate(isRetailPharmacy ? 'pharmacy_pos' : 'sales');
                                 setSearchFocused(false);
                                 setGlobalSearch('');
                               }}
                               className="w-full text-left px-2 py-1.5 rounded-lg hover:bg-slate-50 dark:hover:bg-slate-800 flex items-center justify-between"
                             >
                               <span className="font-mono-num font-semibold text-[#132B67] dark:text-sky-400">
-                                {s.receiptNumber} · {s.customerName}
+                                {s.receiptNumber} · {s.customerName || 'Walk-in Customer'}
                               </span>
                               <span className="font-mono-num text-slate-700 dark:text-slate-300">
                                 {formatMoney(s.totalAmount, tenant.currency)}
@@ -2063,7 +2101,7 @@ export default function App() {
                               key={p.id}
                               type="button"
                               onClick={() => {
-                                setActiveTab('inventory');
+                                handleNavigate(isRetailPharmacy ? 'pharmacy_catalogue' : 'inventory');
                                 setSearchFocused(false);
                                 setGlobalSearch('');
                               }}
@@ -2193,7 +2231,7 @@ export default function App() {
                       </button>
                     </div>
                     <div className="space-y-1.5 text-xs">
-                      {dueApprovalItems.length > 0 && (
+                      {!isRetailPharmacy && dueApprovalItems.length > 0 && (
                         <button
                           type="button"
                           onClick={() => {
@@ -2218,7 +2256,7 @@ export default function App() {
                       <button
                         type="button"
                         onClick={() => {
-                          setActiveTab('orders');
+                          handleNavigate('orders');
                           setNotifOpen(false);
                         }}
                         className="w-full text-left p-2 rounded-lg hover:bg-slate-50 dark:hover:bg-slate-800 flex items-center justify-between"
@@ -2228,23 +2266,25 @@ export default function App() {
                           {pendingOrdersCount}
                         </span>
                       </button>
+                      {!isRetailPharmacy && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            handleNavigate('followups');
+                            setNotifOpen(false);
+                          }}
+                          className="w-full text-left p-2 rounded-lg hover:bg-slate-50 dark:hover:bg-slate-800 flex items-center justify-between"
+                        >
+                          <span>{pick('Ufuatiliaji unaotakiwa', 'Due / overdue follow-ups')}</span>
+                          <span className="font-mono-num font-bold text-amber-600">
+                            {overdueFollowUpsCount}
+                          </span>
+                        </button>
+                      )}
                       <button
                         type="button"
                         onClick={() => {
-                          setActiveTab('followups');
-                          setNotifOpen(false);
-                        }}
-                        className="w-full text-left p-2 rounded-lg hover:bg-slate-50 dark:hover:bg-slate-800 flex items-center justify-between"
-                      >
-                        <span>{pick('Ufuatiliaji unaotakiwa', 'Due / overdue follow-ups')}</span>
-                        <span className="font-mono-num font-bold text-amber-600">
-                          {overdueFollowUpsCount}
-                        </span>
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setActiveTab('inventory');
+                          handleNavigate(isRetailPharmacy ? 'pharmacy_inventory' : 'inventory');
                           setNotifOpen(false);
                         }}
                         className="w-full text-left p-2 rounded-lg hover:bg-slate-50 dark:hover:bg-slate-800 flex items-center justify-between"
@@ -2748,7 +2788,7 @@ export default function App() {
                   />
                 )}
 
-                {activeTab === 'sales' && (
+                {!isRetailPharmacy && activeTab === 'sales' && (
                   <SalesView
                     tenant={tenant}
                     settings={settings}
@@ -2798,7 +2838,7 @@ export default function App() {
                   />
                 )}
 
-                {activeTab === 'inventory' && (
+                {!isRetailPharmacy && activeTab === 'inventory' && (
                   <InventoryView
                     tenant={tenant}
                     settings={settings}
@@ -2812,7 +2852,7 @@ export default function App() {
                   />
                 )}
 
-                {activeTab === 'suppliers' && (
+                {!isRetailPharmacy && activeTab === 'suppliers' && (
                   <SuppliersView
                     tenant={tenant}
                     suppliers={suppliers}
@@ -2852,20 +2892,24 @@ export default function App() {
                     isOwner={canViewAdminFinancials}
                     readOnlyReason={readOnlyReason}
                     onRefresh={loadTenantData}
-                    onOpenFollowUps={() => setActiveTab('followups')}
-                    onMessageCustomer={(customer) => {
-                      setPrefillRecipient({
-                        id: customer.id,
-                        name: customer.fullName,
-                        phone: customer.phone,
-                        category: 'follow_up',
-                      });
-                      setActiveTab('communications');
-                    }}
+                    onOpenFollowUps={isRetailPharmacy ? undefined : () => setActiveTab('followups')}
+                    onMessageCustomer={
+                      isRetailPharmacy
+                        ? undefined
+                        : (customer) => {
+                            setPrefillRecipient({
+                              id: customer.id,
+                              name: customer.fullName,
+                              phone: customer.phone,
+                              category: 'follow_up',
+                            });
+                            setActiveTab('communications');
+                          }
+                    }
                   />
                 )}
 
-                {activeTab === 'debts' && (
+                {!isRetailPharmacy && activeTab === 'debts' && (
                   <DebtsView
                     tenant={tenant}
                     customers={customers}
@@ -2888,7 +2932,7 @@ export default function App() {
                   />
                 )}
 
-                {activeTab === 'savings' && (
+                {!isRetailPharmacy && activeTab === 'savings' && (
                   <SavingsView
                     tenant={tenant}
                     settings={settings}
@@ -2904,7 +2948,7 @@ export default function App() {
                   />
                 )}
 
-                {(activeTab === 'reports' || activeTab === 'expense_reports') && (
+                {!isRetailPharmacy && (activeTab === 'reports' || activeTab === 'expense_reports') && (
                   <FinanceView
                     tenant={tenant}
                     initialTab={activeTab === 'expense_reports' ? 'expense_reports' : 'sales_report'}
@@ -2928,7 +2972,7 @@ export default function App() {
                   />
                 )}
 
-                {activeTab === 'communications' && (
+                {!isRetailPharmacy && activeTab === 'communications' && (
                   <CommunicationsView
                     tenant={tenant}
                     settings={settings}
@@ -2955,7 +2999,7 @@ export default function App() {
                   />
                 )}
 
-                {activeTab === 'sms_settings' && (
+                {!isRetailPharmacy && activeTab === 'sms_settings' && (
                   <SmsSettingsView
                     tenant={tenant}
                     smsConfig={smsConfig}
@@ -2965,7 +3009,7 @@ export default function App() {
                   />
                 )}
 
-                {activeTab === 'followups' && (
+                {!isRetailPharmacy && activeTab === 'followups' && (
                   <FollowUpsView
                     tenant={tenant}
                     customers={customers}
@@ -2987,9 +3031,9 @@ export default function App() {
                   />
                 )}
 
-                {activeTab === 'ai' && <AiAssistantView tenant={tenant} />}
+                {!isRetailPharmacy && activeTab === 'ai' && <AiAssistantView tenant={tenant} />}
 
-                {activeTab === 'employees' && (
+                {!isRetailPharmacy && activeTab === 'employees' && (
                   <EmployeesView
                     tenant={tenant}
                     employees={employees}
@@ -3002,7 +3046,7 @@ export default function App() {
                   />
                 )}
 
-                {activeTab === 'audit' && (
+                {!isRetailPharmacy && activeTab === 'audit' && (
                   <AuditTrailView tenant={tenant} auditLogs={auditLogs} onRefresh={loadTenantData} />
                 )}
 
@@ -3014,13 +3058,13 @@ export default function App() {
                     userEmail={firebaseUser.email || ''}
                     roleLabel={roleLabel}
                     canWrite={!isSubscriptionExpired && canViewAdminFinancials}
-                    onOpenAuditTrail={() => setActiveTab('audit')}
+                    onOpenAuditTrail={isRetailPharmacy ? undefined : () => setActiveTab('audit')}
                     onSignOut={handleSignOutToHome}
                     onRefresh={handleRefreshAll}
                   />
                 )}
 
-                {activeTab === 'migration' && (
+                {!isRetailPharmacy && activeTab === 'migration' && (
                   <MigrationView
                     tenant={tenant}
                     products={products}
@@ -3044,7 +3088,7 @@ export default function App() {
                   />
                 )}
 
-                {activeTab === 'pharmacy_dispensing' && (
+                {!isRetailPharmacy && activeTab === 'pharmacy_dispensing' && (
                   <PharmacyDispensingView
                     tenant={tenant}
                     products={products}
@@ -3067,7 +3111,7 @@ export default function App() {
                   />
                 )}
 
-                {activeTab === 'patients_clinic' && (
+                {!isRetailPharmacy && activeTab === 'patients_clinic' && (
                   <PatientsClinicView
                     tenant={tenant}
                     patients={patients}
@@ -3096,7 +3140,7 @@ export default function App() {
                   />
                 )}
 
-                {(activeTab === 'laboratory' || activeTab === 'radiology') && (
+                {!isRetailPharmacy && (activeTab === 'laboratory' || activeTab === 'radiology') && (
                   <LabRadiologyView
                     key={activeTab}
                     tenant={tenant}
@@ -3113,7 +3157,7 @@ export default function App() {
                   />
                 )}
 
-                {activeTab === 'dental_clinic' && (
+                {!isRetailPharmacy && activeTab === 'dental_clinic' && (
                   <DentalClinicView
                     tenant={tenant}
                     patients={patients}
@@ -3129,7 +3173,7 @@ export default function App() {
                   />
                 )}
 
-                {activeTab === 'inpatient_hospital' && (
+                {!isRetailPharmacy && activeTab === 'inpatient_hospital' && (
                   <HospitalInpatientView
                     tenant={tenant}
                     patients={patients}
@@ -3157,7 +3201,7 @@ export default function App() {
                   />
                 )}
 
-                {(activeTab === 'insurance_claims' || activeTab === 'medical_catalogue') && (
+                {!isRetailPharmacy && (activeTab === 'insurance_claims' || activeTab === 'medical_catalogue') && (
                   <InsuranceCatalogueView
                     key={activeTab}
                     tenant={tenant}
@@ -3257,7 +3301,7 @@ export default function App() {
                   platformSettings={platformSettings}
                   canEdit={!isSubscriptionExpired && canViewAdminFinancials}
                   onRefresh={handleRefreshAll}
-                  onOpenSupportTickets={() => setActiveTab('subscription')}
+                  onOpenSupportTickets={() => setActiveTab(isRetailPharmacy ? 'support_center' : 'subscription')}
                 />
               </>
             )}
@@ -3269,7 +3313,7 @@ export default function App() {
       <CalculatorWidget open={calcOpen} onClose={() => setCalcOpen(false)} />
 
       {/* Human-Approval Follow-Up Reminder Popup (Never auto-sends without review) */}
-      {approvalPopupOpen && tenant && (
+      {!isRetailPharmacy && approvalPopupOpen && tenant && (
         <FollowUpApprovalPopup
           tenant={tenant}
           smsConfig={smsConfig}

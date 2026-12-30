@@ -279,7 +279,7 @@ export function PharmacyReportsView({
               : periodOnlineSales.map((s) => [
                   s.receiptNumber,
                   toIsoDateStr(s.saleDate || s.createdAt),
-                  s.customerName,
+                  s.customerName || 'Walk-in Customer',
                   s.customerPhone || '',
                   s.status,
                   s.totalAmount,
@@ -293,7 +293,7 @@ export function PharmacyReportsView({
           rows: periodSales.map((s) => [
             toIsoDateStr(s.saleDate || s.createdAt),
             s.receiptNumber,
-            s.customerName,
+            s.customerName || 'Walk-in Customer',
             s.orderId ? 'Online' : 'Walk-in',
             s.paymentMethod,
             s.subtotal,
@@ -306,13 +306,14 @@ export function PharmacyReportsView({
       case 'tracked_sales':
         return {
           title: 'Tracked_Sales_Report',
-          headers: ['Date', 'Receipt #', 'Cashier', 'Customer', 'Medicine', 'Qty', 'Unit Price', 'Line Total', 'Payment'],
+          headers: ['Date', 'Receipt #', 'Cashier', 'Customer', 'Channel', 'Medicine', 'Qty', 'Unit Price', 'Line Total', 'Payment'],
           rows: periodSales.flatMap((s) =>
             (s.items || []).map((it) => [
               toIsoDateStr(s.saleDate || s.createdAt),
               s.receiptNumber,
               s.soldByName,
-              s.customerName,
+              s.customerName || 'Walk-in Customer',
+              s.orderId ? 'Online' : 'Walk-in',
               it.name,
               it.qty,
               it.unitPrice,
@@ -602,7 +603,7 @@ export function PharmacyReportsView({
         {/* 2. SALES REPORT */}
         {activeReport === 'sales' && (
           <div className="space-y-4">
-            <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
               <ErpStatCard
                 featured
                 label="TOTAL SALES REVENUE"
@@ -612,6 +613,16 @@ export function PharmacyReportsView({
                 )}
                 sub={`${periodSales.length} transaction(s)`}
                 icon={<TrendingUp className="w-5 h-5" />}
+              />
+              <ErpStatCard
+                label="WALK-IN SALES"
+                value={formatMoney(
+                  periodSales.filter((x) => !x.orderId).reduce((s, x) => s + (x.totalAmount || 0), 0),
+                  tenant.currency
+                )}
+                sub={`${periodSales.filter((x) => !x.orderId).length} counter walk-in sale(s)`}
+                icon={<BarChart3 className="w-5 h-5" />}
+                tone="sky"
               />
               <ErpStatCard
                 label="COLLECTED"
@@ -662,8 +673,18 @@ export function PharmacyReportsView({
                         <td className="py-2.5 px-3 font-mono-num font-bold text-[#132B67] dark:text-sky-300">
                           {s.receiptNumber}
                         </td>
-                        <td className="py-2.5 px-3">{s.customerName}</td>
-                        <td className="py-2.5 px-3">{s.orderId ? 'Online' : 'Walk-in'}</td>
+                        <td className="py-2.5 px-3">{s.customerName || 'Walk-in Customer'}</td>
+                        <td className="py-2.5 px-3">
+                          <span
+                            className={`inline-flex px-2 py-0.5 rounded text-[10px] font-bold uppercase ${
+                              s.orderId
+                                ? 'bg-violet-50 text-violet-700 dark:bg-violet-950/60 dark:text-violet-300'
+                                : 'bg-teal-50 text-teal-700 dark:bg-teal-950/60 dark:text-teal-300'
+                            }`}
+                          >
+                            {s.orderId ? 'Online' : 'Walk-in'}
+                          </span>
+                        </td>
                         <td className="py-2.5 px-3 capitalize">{(s.paymentMethod || 'cash').replace('_', ' ')}</td>
                         <td className="py-2.5 px-3 text-right font-mono-num font-bold">
                           {formatMoney(s.totalAmount, tenant.currency)}

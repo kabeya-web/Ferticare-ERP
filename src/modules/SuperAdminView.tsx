@@ -381,7 +381,7 @@ export function SuperAdminView({ onEnteredSupportShop }: { onEnteredSupportShop?
         maxStaffAccounts: Number(editShopForm.maxStaffAccounts) || 5,
         isPublicStorefront: editShopForm.isPublicStorefront,
         businessType: editShopForm.businessType,
-        enabledModules: editShopForm.enabledModules,
+        enabledModules: editShopForm.businessType === 'pharmacy' ? [] : editShopForm.enabledModules,
         departments: INDUSTRY_CONFIGS[editShopForm.businessType]?.defaultDepartments || [],
       });
       setEditingTenant(null);
@@ -1110,7 +1110,10 @@ export function SuperAdminView({ onEnteredSupportShop }: { onEnteredSupportShop?
                               maxStaffAccounts: t.maxStaffAccounts || 5,
                               isPublicStorefront: Boolean(t.isPublicStorefront),
                               businessType: t.businessType || 'pharmacy',
-                              enabledModules: t.enabledModules || INDUSTRY_CONFIGS[t.businessType || 'pharmacy']?.defaultModules || [],
+                              enabledModules:
+                                (t.businessType || 'pharmacy') === 'pharmacy'
+                                  ? []
+                                  : t.enabledModules || INDUSTRY_CONFIGS[t.businessType || 'pharmacy']?.defaultModules || [],
                             });
                           }}
                           className="p-1.5 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 rounded-lg"
@@ -2293,7 +2296,7 @@ export function SuperAdminView({ onEnteredSupportShop }: { onEnteredSupportShop?
                     setEditShopForm({
                       ...editShopForm,
                       businessType: bt,
-                      enabledModules: INDUSTRY_CONFIGS[bt]?.defaultModules || [],
+                      enabledModules: bt === 'pharmacy' ? [] : (INDUSTRY_CONFIGS[bt]?.defaultModules || []),
                     });
                   }}
                   className="w-full px-3 py-2 text-xs bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl"
@@ -2305,29 +2308,35 @@ export function SuperAdminView({ onEnteredSupportShop }: { onEnteredSupportShop?
                   ))}
                 </select>
               </div>
-              <div>
-                <label className="block mb-1 font-semibold">Activated Healthcare Modules (Overrides)</label>
-                <div className="grid grid-cols-2 gap-1.5 p-2.5 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 max-h-36 overflow-y-auto">
-                  {(Object.keys(HEALTHCARE_MODULE_LABELS) as HealthcareModuleKey[]).map((mk) => {
-                    const checked = editShopForm.enabledModules.includes(mk);
-                    return (
-                      <label key={mk} className="flex items-center gap-1.5 text-[11px] cursor-pointer">
-                        <input
-                          type="checkbox"
-                          checked={checked}
-                          onChange={(e) => {
-                            const next = e.target.checked
-                              ? [...editShopForm.enabledModules, mk]
-                              : editShopForm.enabledModules.filter((m) => m !== mk);
-                            setEditShopForm({ ...editShopForm, enabledModules: next });
-                          }}
-                        />
-                        <span>{HEALTHCARE_MODULE_LABELS[mk]}</span>
-                      </label>
-                    );
-                  })}
+              {editShopForm.businessType === 'pharmacy' ? (
+                <div className="p-2.5 rounded-xl bg-teal-50 dark:bg-teal-950/30 border border-teal-200 dark:border-teal-800 text-[11px] text-teal-800 dark:text-teal-200">
+                  <strong>Dedicated Pharmacy Workspace:</strong> Clinical &amp; Healthcare modules (EMR, Laboratory, Dental, Radiology, NHIF, Medical Tariffs) are automatically excluded for Retail Pharmacy tenants.
                 </div>
-              </div>
+              ) : (
+                <div>
+                  <label className="block mb-1 font-semibold">Activated Healthcare Modules (Overrides)</label>
+                  <div className="grid grid-cols-2 gap-1.5 p-2.5 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 max-h-36 overflow-y-auto">
+                    {(Object.keys(HEALTHCARE_MODULE_LABELS) as HealthcareModuleKey[]).map((mk) => {
+                      const checked = editShopForm.enabledModules.includes(mk);
+                      return (
+                        <label key={mk} className="flex items-center gap-1.5 text-[11px] cursor-pointer">
+                          <input
+                            type="checkbox"
+                            checked={checked}
+                            onChange={(e) => {
+                              const next = e.target.checked
+                                ? [...editShopForm.enabledModules, mk]
+                                : editShopForm.enabledModules.filter((m) => m !== mk);
+                              setEditShopForm({ ...editShopForm, enabledModules: next });
+                            }}
+                          />
+                          <span>{HEALTHCARE_MODULE_LABELS[mk]}</span>
+                        </label>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
               <div>
                 <label className="block mb-1 font-semibold">Max Staff Accounts</label>
                 <input
