@@ -35,37 +35,30 @@ service cloud.firestore {
       return isSignedIn() && request.auth.uid == uid;
     }
 
-    function isBootstrappedAdmin() {
-      return isVerified()
-        && isValidId(request.auth.uid)
-        && request.auth.token.get('email', '').lower() == 'mzakiruramadhan95@gmail.com';
-    }
-
     function isAdmin() {
       return isVerified() && (
-        request.auth.token.get('email', '').lower() == 'mzakiruramadhan95@gmail.com'
-        || exists(/databases/$(database)/documents/admins/$(request.auth.uid))
+        exists(/databases/$(database)/documents/admins/$(request.auth.uid))
         || (exists(/databases/$(database)/documents/users/$(request.auth.uid))
-            && get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role == 'super_admin')
+            && get(/databases/$(database)/documents/users/$(request.auth.uid)).data.get('role', '') == 'super_admin')
       );
     }
 
     function isTenantOwner(tenantId) {
       return isVerified()
         && exists(/databases/$(database)/documents/tenants/$(tenantId))
-        && get(/databases/$(database)/documents/tenants/$(tenantId)).data.ownerId == request.auth.uid;
+        && get(/databases/$(database)/documents/tenants/$(tenantId)).data.get('ownerId', '') == request.auth.uid;
     }
 
     function isActiveEmployee(tenantId) {
       return isVerified()
         && exists(/databases/$(database)/documents/tenants/$(tenantId)/employees/$(request.auth.uid))
-        && get(/databases/$(database)/documents/tenants/$(tenantId)/employees/$(request.auth.uid)).data.isActive == true;
+        && get(/databases/$(database)/documents/tenants/$(tenantId)/employees/$(request.auth.uid)).data.get('isActive', false) == true;
     }
 
     function isActiveEmployeeAfter(tenantId) {
       return isVerified()
         && existsAfter(/databases/$(database)/documents/tenants/$(tenantId)/employees/$(request.auth.uid))
-        && getAfter(/databases/$(database)/documents/tenants/$(tenantId)/employees/$(request.auth.uid)).data.isActive == true;
+        && getAfter(/databases/$(database)/documents/tenants/$(tenantId)/employees/$(request.auth.uid)).data.get('isActive', false) == true;
     }
 
     function isTenantMember(tenantId) {
@@ -77,7 +70,7 @@ service cloud.firestore {
     }
 
     function empHasPerm(emp, permField) {
-      return emp.isActive == true && emp.get(permField, false) == true;
+      return emp.get('isActive', false) == true && emp.get(permField, false) == true;
     }
 
     function hasStaffPermission(tenantId, permField) {
@@ -88,7 +81,10 @@ service cloud.firestore {
     }
 
     function tenantSubActive(t) {
-      return t.subscriptionStatus in ['active', 'trial'] && t.subscriptionExpiresAt > request.time;
+      return t.get('subscriptionStatus', '') in ['active', 'trial']
+        && ('subscriptionExpiresAt' in t)
+        && t.subscriptionExpiresAt is timestamp
+        && t.subscriptionExpiresAt > request.time;
     }
 
     function hasActiveSubscription(tenantId) {
@@ -96,22 +92,37 @@ service cloud.firestore {
         && tenantSubActive(get(/databases/$(database)/documents/tenants/$(tenantId)).data);
     }
 
+    function tenantDocIsActiveOwner(t) {
+      return t.get('ownerId', '') == request.auth.uid && tenantSubActive(t);
+    }
+
+    function isActiveTenantOwner(tenantId) {
+      return isVerified()
+        && exists(/databases/$(database)/documents/tenants/$(tenantId))
+        && tenantDocIsActiveOwner(get(/databases/$(database)/documents/tenants/$(tenantId)).data);
+    }
+
     function empHasAny(emp, p1, p2, p3, p4) {
-      return emp.isActive == true
+      return emp.get('isActive', false) == true
         && (emp.get(p1, false) == true
           || (p2 != '' && emp.get(p2, false) == true)
           || (p3 != '' && emp.get(p3, false) == true)
           || (p4 != '' && emp.get(p4, false) == true));
     }
 
+    function tenantDocCanWrite(t, tenantId, p1, p2, p3, p4) {
+      return tenantSubActive(t)
+        && (t.get('ownerId', '') == request.auth.uid
+            || (exists(/databases/$(database)/documents/tenants/$(tenantId)/employees/$(request.auth.uid))
+                && empHasAny(get(/databases/$(database)/documents/tenants/$(tenantId)/employees/$(request.auth.uid)).data, p1, p2, p3, p4)));
+    }
+
     function canTenantWriteAny(tenantId, p1, p2, p3, p4) {
-      return isAdmin()
-        || (isVerified()
-            && exists(/databases/$(database)/documents/tenants/$(tenantId))
-            && tenantSubActive(get(/databases/$(database)/documents/tenants/$(tenantId)).data)
-            && (get(/databases/$(database)/documents/tenants/$(tenantId)).data.ownerId == request.auth.uid
-                || (exists(/databases/$(database)/documents/tenants/$(tenantId)/employees/$(request.auth.uid))
-                    && empHasAny(get(/databases/$(database)/documents/tenants/$(tenantId)/employees/$(request.auth.uid)).data, p1, p2, p3, p4))));
+      return isVerified() && (
+        (exists(/databases/$(database)/documents/tenants/$(tenantId))
+          && tenantDocCanWrite(get(/databases/$(database)/documents/tenants/$(tenantId)).data, tenantId, p1, p2, p3, p4))
+        || isAdmin()
+      );
     }
 
     function canTenantWrite1(tenantId, permField) {
@@ -128,7 +139,7 @@ service cloud.firestore {
 
     function canOwnerDelete(tenantId, docId) {
       return isValidId(tenantId) && isValidId(docId)
-        && (isAdmin() || (isTenantOwner(tenantId) && hasActiveSubscription(tenantId)));
+        && (isActiveTenantOwner(tenantId) || isAdmin());
     }
 
     function hasKeys(data, req, opt) {
@@ -2419,7 +2430,6 @@ service cloud.firestore {
         && (
           (isOwnerUid(userId) && incoming().role in ['customer', 'shop_owner', 'shop_staff'] && incoming().tenantId == '')
           || (isOwnerUid(userId) && incoming().role == 'shop_staff' && isValidId(incoming().tenantId) && isActiveEmployeeAfter(incoming().tenantId))
-          || (isOwnerUid(userId) && isBootstrappedAdmin() && incoming().role == 'super_admin')
           || isAdmin()
         );
       allow update: if isVerified()
@@ -2647,7 +2657,7 @@ service cloud.firestore {
         && (
           (
             resource != null
-            && isBootstrappedAdmin()
+            && isAdmin()
             && (!('createdAt' in existing()) || incoming().createdAt == existing().createdAt)
             && incoming().diff(existing()).affectedKeys().hasOnly(['ownerId', 'ownerName', 'ownerEmail', 'updatedAt'])
             && isValidId(incoming().ownerId)
@@ -2675,7 +2685,7 @@ service cloud.firestore {
                 resource != null
                 && incoming().createdAt == existing().createdAt
                 && (
-                  (isAdmin() && (incoming().ownerId == existing().ownerId || isBootstrappedAdmin()))
+                  isAdmin()
                   || (
                     existing().ownerId == request.auth.uid
                     && incoming().ownerId == existing().ownerId
@@ -2775,8 +2785,8 @@ service cloud.firestore {
               resource == null
               && incoming().createdBy == request.auth.uid
               && incoming().createdAt == request.time
+              && (incoming().purchasePrice == 0 || isTenantOwner(tenantId) || isAdmin())
               && canTenantWrite1(tenantId, 'canManageInventory')
-              && (isAdmin() || isTenantOwner(tenantId) || incoming().purchasePrice == 0)
             )
             || (
               resource != null
@@ -2784,10 +2794,9 @@ service cloud.firestore {
               && (!('createdBy' in existing()) || incoming().createdBy == existing().createdBy)
               && (!('createdAt' in existing()) || incoming().createdAt == existing().createdAt)
               && (
-                isAdmin()
-                || (
+                (
                   canTenantWrite1(tenantId, 'canManageInventory')
-                  && (isTenantOwner(tenantId) || !('purchasePrice' in existing()) || incoming().purchasePrice == existing().purchasePrice)
+                  && (!('purchasePrice' in existing()) || incoming().purchasePrice == existing().purchasePrice || isTenantOwner(tenantId) || isAdmin())
                   && incoming().diff(existing()).affectedKeys().hasOnly([
                     'sku', 'name', 'brandName', 'genericName', 'strength', 'dosageForm', 'packaging',
                     'batchNumber', 'manufacturer', 'barcode', 'storageRequirements', 'supplierName',
@@ -2802,6 +2811,7 @@ service cloud.firestore {
                   canTenantWriteAny(tenantId, 'canManageSales', 'canManageOrders', 'canManagePrescriptions', '')
                   && incoming().diff(existing()).affectedKeys().hasOnly(['stockQuantity', 'updatedAt'])
                 )
+                || isAdmin()
               )
             )
           );
@@ -3823,7 +3833,7 @@ service cloud.firestore {
           || (
             resource == null
             && incoming().createdAt == request.time
-            && isBootstrappedAdmin()
+            && isAdmin()
             && incoming().status == 'invited'
             && incoming().get('transferMethod', '') == 'invitation'
             && incoming().get('initiatedByUid', '') == request.auth.uid
@@ -3853,7 +3863,7 @@ service cloud.firestore {
             && incoming().createdAt == existing().createdAt
             && existing().status in ['pending', 'accepted_by_recipient', 'invited']
             && (
-              (isBootstrappedAdmin() && incoming().status in ['approved', 'rejected', 'cancelled'] && request.auth.uid != existing().requestedByUid)
+              (isAdmin() && incoming().status in ['approved', 'rejected', 'cancelled'] && request.auth.uid != existing().requestedByUid)
               || (existing().requestedByUid == request.auth.uid && existing().status in ['pending', 'accepted_by_recipient'] && incoming().status == 'cancelled' && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt']))
             )
           )
@@ -3875,12 +3885,12 @@ service cloud.firestore {
         && incoming().status in ['pending', 'closed']
         && incoming().updatedAt == request.time
         && (
-          (resource == null && incoming().status == 'pending' && (isBootstrappedAdmin() || (incoming().requestedByUid == request.auth.uid && isNotStaffAccount())))
+          (resource == null && incoming().status == 'pending' && (isAdmin() || (incoming().requestedByUid == request.auth.uid && isNotStaffAccount())))
           || (
             resource != null
             && (
-              (existing().status == 'closed' && incoming().status == 'pending' && (isBootstrappedAdmin() || (incoming().requestedByUid == request.auth.uid && isNotStaffAccount())))
-              || (existing().status == 'pending' && incoming().status == 'closed' && (isBootstrappedAdmin() || existing().requestedByUid == request.auth.uid))
+              (existing().status == 'closed' && incoming().status == 'pending' && (isAdmin() || (incoming().requestedByUid == request.auth.uid && isNotStaffAccount())))
+              || (existing().status == 'pending' && incoming().status == 'closed' && (isAdmin() || existing().requestedByUid == request.auth.uid))
             )
           )
         );

@@ -1,28 +1,26 @@
 /**
- * Single source of truth for authorized System Admin ownership-transfer identity checks on the frontend.
- * Synchronized with `isBootstrappedAdmin()` in `firestore.rules` and `isAuthorizedOwnershipAdminCaller()` in `server.ts`.
+ * Shared identity validation helper for System Admin verification on the frontend.
+ * Admin privileges are strictly database-backed (/admins/{uid} or /users/{uid}.role === 'super_admin')
+ * with zero hardcoded user emails or UIDs.
  */
-export const AUTHORIZED_SYSTEM_ADMIN_EMAIL = 'mzakiruramadhan95@gmail.com';
-
 const VALID_FIREBASE_UID_REGEX = /^[A-Za-z0-9_-]{1,128}$/;
 
 export interface FirebaseIdentityLike {
   uid?: string | null;
   email?: string | null;
   emailVerified?: boolean | null;
+  isSuperAdmin?: boolean | null;
+  role?: string | null;
 }
 
 /**
  * Strictly verifies that the authenticated Firebase user has a valid UID,
- * a verified email address, and matches the explicitly authorized System Admin email.
+ * a verified email address, and verified database-backed System Admin status.
  */
 export function isAuthorizedSystemAdminIdentity(user: FirebaseIdentityLike | null | undefined): boolean {
   if (!user) return false;
   const uid = (user.uid || '').trim();
-  const email = (user.email || '').trim().toLowerCase();
-  return (
-    VALID_FIREBASE_UID_REGEX.test(uid) &&
-    user.emailVerified === true &&
-    email === AUTHORIZED_SYSTEM_ADMIN_EMAIL
-  );
+  const hasAdminRole = user.isSuperAdmin === true || user.role === 'super_admin';
+  return VALID_FIREBASE_UID_REGEX.test(uid) && user.emailVerified === true && hasAdminRole;
 }
+

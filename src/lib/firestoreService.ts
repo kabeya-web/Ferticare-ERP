@@ -19,10 +19,6 @@ import {
 import { auth, db, handleFirestoreError, OperationType } from './firebase';
 import { safeFetchJson } from './apiClient';
 import {
-  AUTHORIZED_SYSTEM_ADMIN_EMAIL,
-  isAuthorizedSystemAdminIdentity,
-} from './systemAdmin';
-import {
   clampNonNeg,
   clampStr,
   detectLoginIdentifier,
@@ -708,6 +704,25 @@ export async function syncPublicProductDoc(
   });
 }
 
+const SAFE_DOC_ID_RE = /^[a-zA-Z0-9_-]{1,128}$/;
+
+async function ensureVerifiedAuthUser() {
+  const user = auth.currentUser;
+  if (!user) throw new Error('You must be signed in to manage products.');
+  if (!user.emailVerified) {
+    throw new Error('Please verify your email address before creating or editing products.');
+  }
+  try {
+    const tokenResult = await user.getIdTokenResult();
+    if (tokenResult?.claims?.email_verified !== true) {
+      await user.getIdToken(true);
+    }
+  } catch {
+    await user.getIdToken(true).catch(() => {});
+  }
+  return user;
+}
+
 export async function createProduct(
   tenantId: string,
   input: {
@@ -747,22 +762,29 @@ export async function createProduct(
   },
   options?: { isOwnerOrAdmin?: boolean; tenantMeta?: Pick<Tenant, 'id' | 'name' | 'currency'> }
 ): Promise<string> {
-  const user = auth.currentUser;
-  if (!user) throw new Error('Not signed in');
-  const productId = input.id ? sanitizeId(input.id, 'prod') : generateSafeId('prod');
-  const path = `tenants/${tenantId}/products/${productId}`;
-  const isOwnerOrAdmin = Boolean(options?.isOwnerOrAdmin);
-  const safeSku = clampStr((input.sku || '').trim() || productId.toUpperCase(), FIELD_LIMITS.SKU_MAX);
-  const safeName = clampStr((input.name || '').trim() || 'Product', FIELD_LIMITS.PRODUCT_NAME_MAX);
-  const safeCategory = clampStr((input.category || '').trim() || 'Other', FIELD_LIMITS.CATEGORY_MAX);
-  const safeUnit = clampStr((input.unit || '').trim() || 'pcs', 32);
-  const safeVisible = input.isVisible !== undefined ? Boolean(input.isVisible) : Boolean(input.isPublic);
+  const user = await ensureVerifiedAuthUser();
+  const cleanTenantId = String(tenantId || '').trim();
+  if (!SAFE_DOC_ID_RE.test(cleanTenantId)) {
+    throw new Error('Invalid shop workspace identifier. Please reload your shop dashboard and try again.');
+  }
 
+  const productId = input.id ? sanitizeId(input.id, 'prod') : generateSafeId('prod');
+  const productPath = `tenants/${cleanTenantId}/products/${productId}`;
+  const isOwnerOrAdmin = Boolean(options?.isOwnerOrAdmin);
+  const safeSku = clampStr((input.sku || '').trim() || productId.toUpperCase(), FIELD_LIMITS.SKU_MAX) || productId.toUpperCase().slice(0, FIELD_LIMITS.SKU_MAX);
+  const safeName = clampStr((input.name || '').trim() || 'Product', FIELD_LIMITS.PRODUCT_NAME_MAX) || 'Product';
+  const safeCategory = clampStr((input.category || '').trim() || 'Other', FIELD_LIMITS.CATEGORY_MAX) || 'Other';
+  const safeUnit = clampStr((input.unit || '').trim() || 'pcs', 32) || 'pcs';
+  const safeVisible = input.isVisible !== undefined ? Boolean(input.isVisible) : Boolean(input.isPublic);
+  const safeStockQty = clampNonNeg(input.stockQuantity);
+  const safeActorName =
+    clampStr((user.displayName || '').trim() || (user.email || '').trim() || 'Staff', FIELD_LIMITS.NAME_MAX) ||
+    'Staff';
+
+  // 1. Create internal product document (purchasePrice is always 0 on /products; owner buying cost goes to /productCosts)
   try {
-    // Store purchasePrice: 0 on staff-visible /products doc so staff cannot read buying price.
-    // Authoritative buyingPrice is persisted exclusively in admin-only /productCosts!
-    await setDoc(doc(db, 'tenants', tenantId, 'products', productId), {
-      tenantId,
+    await setDoc(doc(db, 'tenants', cleanTenantId, 'products', productId), {
+      tenantId: cleanTenantId,
       sku: safeSku,
       name: safeName,
       brandName: clampStr(input.brandName || '', FIELD_LIMITS.NAME_MAX),
@@ -778,7 +800,7 @@ export async function createProduct(
       imageUrl: clampStr(input.imageUrl || '', FIELD_LIMITS.MEDIA_DATA_MAX),
       purchasePrice: 0,
       sellingPrice: clampNonNeg(input.sellingPrice),
-      stockQuantity: clampNonNeg(input.stockQuantity),
+      stockQuantity: safeStockQty,
       lowStockThreshold: clampNonNeg(input.lowStockThreshold),
       expiryDate: clampStr(input.expiryDate || '', 32),
       unit: safeUnit,
@@ -798,77 +820,85 @@ export async function createProduct(
       createdAt: serverTimestamp(),
       updatedAt: serverTimestamp(),
     });
+  } catch (err) {
+    handleFirestoreError(err, OperationType.CREATE, productPath);
+  }
 
-    if (isOwnerOrAdmin) {
-      await saveProductCost(
-        tenantId,
-        productId,
-        clampNonNeg(input.purchasePrice),
-        clampNonNeg(input.suggestedBuyingPrice ?? input.purchasePrice)
-      );
+  // 2. Owner/Admin-only buying cost record (strictly isolated in /productCosts)
+  if (isOwnerOrAdmin) {
+    await saveProductCost(
+      cleanTenantId,
+      productId,
+      clampNonNeg(input.purchasePrice),
+      clampNonNeg(input.suggestedBuyingPrice ?? input.purchasePrice)
+    );
+  }
+
+  // 3. Customer-safe public marketplace projection (non-fatal)
+  if (options?.tenantMeta) {
+    try {
+      await syncPublicProductDoc(options.tenantMeta, {
+        id: productId,
+        sku: safeSku,
+        name: safeName,
+        brandName: input.brandName,
+        genericName: input.genericName,
+        strength: input.strength,
+        dosageForm: input.dosageForm,
+        packaging: input.packaging,
+        category: safeCategory,
+        description: input.description || '',
+        intendedUse: input.intendedUse,
+        dosageInfo: input.dosageInfo,
+        precautions: input.precautions,
+        imageUrl: input.imageUrl,
+        sellingPrice: input.sellingPrice,
+        stockQuantity: safeStockQty,
+        unit: safeUnit,
+        isPublic: input.isPublic,
+        isVisible: safeVisible,
+        requiresPrescription: input.requiresPrescription,
+        hideWhenOutOfStock: input.hideWhenOutOfStock,
+        showOutOfStock: input.showOutOfStock !== undefined ? Boolean(input.showOutOfStock) : false,
+      });
+    } catch (syncErr) {
+      console.warn('[syncPublicProductDoc] non-fatal sync warning on create:', syncErr);
     }
+  }
 
-    if (options?.tenantMeta) {
-      try {
-        await syncPublicProductDoc(options.tenantMeta, {
-          id: productId,
-          sku: safeSku,
-          name: safeName,
-          brandName: input.brandName,
-          genericName: input.genericName,
-          strength: input.strength,
-          dosageForm: input.dosageForm,
-          packaging: input.packaging,
-          category: safeCategory,
-          description: input.description || '',
-          intendedUse: input.intendedUse,
-          dosageInfo: input.dosageInfo,
-          precautions: input.precautions,
-          imageUrl: input.imageUrl,
-          sellingPrice: input.sellingPrice,
-          stockQuantity: input.stockQuantity,
-          unit: safeUnit,
-          isPublic: input.isPublic,
-          isVisible: safeVisible,
-          requiresPrescription: input.requiresPrescription,
-          hideWhenOutOfStock: input.hideWhenOutOfStock,
-          showOutOfStock: input.showOutOfStock !== undefined ? Boolean(input.showOutOfStock) : false,
-        });
-      } catch (syncErr) {
-        console.warn('[syncPublicProductDoc] non-fatal sync warning on create:', syncErr);
-      }
-    }
-
-    if (input.stockQuantity > 0) {
-      const movId = generateSafeId('mov');
-      await setDoc(doc(db, 'tenants', tenantId, 'stockMovements', movId), {
-        tenantId,
+  // 4. Initial opening stock ledger entry (exact path reporting if denied)
+  if (safeStockQty > 0) {
+    const movId = generateSafeId('mov');
+    const movPath = `tenants/${cleanTenantId}/stockMovements/${movId}`;
+    try {
+      await setDoc(doc(db, 'tenants', cleanTenantId, 'stockMovements', movId), {
+        tenantId: cleanTenantId,
         productId,
         productName: safeName,
         type: 'in',
-        quantityChange: clampNonNeg(input.stockQuantity),
+        quantityChange: safeStockQty,
         previousStock: 0,
-        newStock: clampNonNeg(input.stockQuantity),
+        newStock: safeStockQty,
         reason: 'Initial opening stock',
-        ...(input.batchNumber ? { batchNumber: clampStr(input.batchNumber, 80) } : {}),
-        ...(input.expiryDate ? { expiryDate: clampStr(input.expiryDate, 32) } : {}),
+        ...(input.batchNumber?.trim() ? { batchNumber: clampStr(input.batchNumber, 80) } : {}),
+        ...(input.expiryDate?.trim() ? { expiryDate: clampStr(input.expiryDate, 32) } : {}),
         performedBy: user.uid,
-        performedByName: clampStr(user.displayName || user.email || 'Staff', FIELD_LIMITS.NAME_MAX),
+        performedByName: safeActorName,
         createdAt: serverTimestamp(),
       });
+    } catch (movErr) {
+      handleFirestoreError(movErr, OperationType.CREATE, movPath);
     }
-
-    await logAuditEvent({
-      tenantId,
-      action: 'CREATE_PRODUCT',
-      entityType: 'product',
-      entityId: productId,
-      summary: `Added product "${safeName}" (Sell: ${input.sellingPrice}, Stock: ${input.stockQuantity})`,
-    });
-    return productId;
-  } catch (err) {
-    handleFirestoreError(err, OperationType.CREATE, path);
   }
+
+  await logAuditEvent({
+    tenantId: cleanTenantId,
+    action: 'CREATE_PRODUCT',
+    entityType: 'product',
+    entityId: productId,
+    summary: `Added product "${safeName}" (Sell: ${input.sellingPrice}, Stock: ${safeStockQty})`,
+  });
+  return productId;
 }
 
 export async function updateProduct(
@@ -914,107 +944,113 @@ export async function updateProduct(
     tenantMeta?: Pick<Tenant, 'id' | 'name' | 'currency'>;
   }
 ): Promise<void> {
-  const path = `tenants/${tenantId}/products/${productId}`;
+  await ensureVerifiedAuthUser();
+  const cleanTenantId = String(tenantId || '').trim();
+  const cleanProductId = String(productId || '').trim();
+  if (!SAFE_DOC_ID_RE.test(cleanTenantId) || !SAFE_DOC_ID_RE.test(cleanProductId)) {
+    throw new Error('Invalid product or shop workspace identifier.');
+  }
+
+  const productPath = `tenants/${cleanTenantId}/products/${cleanProductId}`;
   const isOwnerOrAdmin = Boolean(options?.isOwnerOrAdmin);
-  const safeSku = clampStr((updates.sku || '').trim() || productId.toUpperCase(), FIELD_LIMITS.SKU_MAX);
-  const safeName = clampStr((updates.name || '').trim() || 'Product', FIELD_LIMITS.PRODUCT_NAME_MAX);
-  const safeCategory = clampStr((updates.category || '').trim() || 'Other', FIELD_LIMITS.CATEGORY_MAX);
-  const safeUnit = clampStr((updates.unit || '').trim() || 'pcs', 32);
+  const safeSku = clampStr((updates.sku || '').trim() || cleanProductId.toUpperCase(), FIELD_LIMITS.SKU_MAX) || cleanProductId.toUpperCase().slice(0, FIELD_LIMITS.SKU_MAX);
+  const safeName = clampStr((updates.name || '').trim() || 'Product', FIELD_LIMITS.PRODUCT_NAME_MAX) || 'Product';
+  const safeCategory = clampStr((updates.category || '').trim() || 'Other', FIELD_LIMITS.CATEGORY_MAX) || 'Other';
+  const safeUnit = clampStr((updates.unit || '').trim() || 'pcs', 32) || 'pcs';
   const safeVisible = updates.isVisible !== undefined ? Boolean(updates.isVisible) : Boolean(updates.isPublic);
 
-  try {
-    const patch: Record<string, unknown> = {
-      sku: safeSku,
-      name: safeName,
-      brandName: clampStr(updates.brandName || '', FIELD_LIMITS.NAME_MAX),
-      genericName: clampStr(updates.genericName || '', FIELD_LIMITS.NAME_MAX),
-      strength: clampStr(updates.strength || '', 80),
-      dosageForm: clampStr(updates.dosageForm || '', 80),
-      packaging: clampStr(updates.packaging || '', 100),
-      category: safeCategory,
-      description: clampStr(updates.description || '', FIELD_LIMITS.LONG_NOTES_MAX),
-      intendedUse: clampStr(updates.intendedUse || '', 500),
-      dosageInfo: clampStr(updates.dosageInfo || '', 400),
-      precautions: clampStr(updates.precautions || '', 500),
-      imageUrl: clampStr(updates.imageUrl || '', FIELD_LIMITS.MEDIA_DATA_MAX),
-      sellingPrice: clampNonNeg(updates.sellingPrice),
-      stockQuantity: clampNonNeg(updates.stockQuantity),
-      lowStockThreshold: clampNonNeg(updates.lowStockThreshold),
-      expiryDate: clampStr(updates.expiryDate || '', 32),
-      unit: safeUnit,
-      isPublic: Boolean(updates.isPublic),
-      isVisible: safeVisible,
-      isMapped: Boolean(updates.isMapped || (updates.mappedCatalogCode && updates.mappedCatalogCode.trim().length > 0)),
-      mappedCatalogCode: clampStr(updates.mappedCatalogCode || '', 80),
-      requiresPrescription: Boolean(updates.requiresPrescription),
-      hideWhenOutOfStock: Boolean(updates.hideWhenOutOfStock),
-      showOutOfStock: updates.showOutOfStock !== undefined ? Boolean(updates.showOutOfStock) : false,
-      batchNumber: clampStr(updates.batchNumber || '', 80),
-      manufacturer: clampStr(updates.manufacturer || '', 140),
-      barcode: clampStr(updates.barcode || '', 80),
-      storageRequirements: clampStr(updates.storageRequirements || '', 160),
-      supplierName: clampStr(updates.supplierName || '', 140),
-      updatedAt: serverTimestamp(),
-    };
-    if (isOwnerOrAdmin) {
-      // Zero legacy purchasePrice on /products doc once migrated to /productCosts
-      patch.purchasePrice = 0;
-    } else if (typeof options?.existingPurchasePrice === 'number') {
-      patch.purchasePrice = clampNonNeg(options.existingPurchasePrice);
-    }
-
-    await updateDoc(doc(db, 'tenants', tenantId, 'products', productId), patch);
-
-    if (isOwnerOrAdmin) {
-      await saveProductCost(
-        tenantId,
-        productId,
-        clampNonNeg(updates.purchasePrice),
-        clampNonNeg(updates.suggestedBuyingPrice ?? updates.purchasePrice)
-      );
-    }
-
-    if (options?.tenantMeta) {
-      try {
-        await syncPublicProductDoc(options.tenantMeta, {
-          id: productId,
-          sku: safeSku,
-          name: safeName,
-          brandName: updates.brandName,
-          genericName: updates.genericName,
-          strength: updates.strength,
-          dosageForm: updates.dosageForm,
-          packaging: updates.packaging,
-          category: safeCategory,
-          description: updates.description || '',
-          intendedUse: updates.intendedUse,
-          dosageInfo: updates.dosageInfo,
-          precautions: updates.precautions,
-          imageUrl: updates.imageUrl,
-          sellingPrice: updates.sellingPrice,
-          stockQuantity: updates.stockQuantity,
-          unit: safeUnit,
-          isPublic: updates.isPublic,
-          isVisible: safeVisible,
-          requiresPrescription: updates.requiresPrescription,
-          hideWhenOutOfStock: updates.hideWhenOutOfStock,
-          showOutOfStock: updates.showOutOfStock !== undefined ? Boolean(updates.showOutOfStock) : false,
-        });
-      } catch (syncErr) {
-        console.warn('[syncPublicProductDoc] non-fatal sync warning on update:', syncErr);
-      }
-    }
-
-    await logAuditEvent({
-      tenantId,
-      action: 'UPDATE_PRODUCT',
-      entityType: 'product',
-      entityId: productId,
-      summary: `Updated product "${safeName}" (Sell: ${updates.sellingPrice}, Stock: ${updates.stockQuantity})`,
-    });
-  } catch (err) {
-    handleFirestoreError(err, OperationType.UPDATE, path);
+  const patch: Record<string, unknown> = {
+    sku: safeSku,
+    name: safeName,
+    brandName: clampStr(updates.brandName || '', FIELD_LIMITS.NAME_MAX),
+    genericName: clampStr(updates.genericName || '', FIELD_LIMITS.NAME_MAX),
+    strength: clampStr(updates.strength || '', 80),
+    dosageForm: clampStr(updates.dosageForm || '', 80),
+    packaging: clampStr(updates.packaging || '', 100),
+    category: safeCategory,
+    description: clampStr(updates.description || '', FIELD_LIMITS.LONG_NOTES_MAX),
+    intendedUse: clampStr(updates.intendedUse || '', 500),
+    dosageInfo: clampStr(updates.dosageInfo || '', 400),
+    precautions: clampStr(updates.precautions || '', 500),
+    imageUrl: clampStr(updates.imageUrl || '', FIELD_LIMITS.MEDIA_DATA_MAX),
+    sellingPrice: clampNonNeg(updates.sellingPrice),
+    stockQuantity: clampNonNeg(updates.stockQuantity),
+    lowStockThreshold: clampNonNeg(updates.lowStockThreshold),
+    expiryDate: clampStr(updates.expiryDate || '', 32),
+    unit: safeUnit,
+    isPublic: Boolean(updates.isPublic),
+    isVisible: safeVisible,
+    isMapped: Boolean(updates.isMapped || (updates.mappedCatalogCode && updates.mappedCatalogCode.trim().length > 0)),
+    mappedCatalogCode: clampStr(updates.mappedCatalogCode || '', 80),
+    requiresPrescription: Boolean(updates.requiresPrescription),
+    hideWhenOutOfStock: Boolean(updates.hideWhenOutOfStock),
+    showOutOfStock: updates.showOutOfStock !== undefined ? Boolean(updates.showOutOfStock) : false,
+    batchNumber: clampStr(updates.batchNumber || '', 80),
+    manufacturer: clampStr(updates.manufacturer || '', 140),
+    barcode: clampStr(updates.barcode || '', 80),
+    storageRequirements: clampStr(updates.storageRequirements || '', 160),
+    supplierName: clampStr(updates.supplierName || '', 140),
+    updatedAt: serverTimestamp(),
+  };
+  if (isOwnerOrAdmin) {
+    // Zero legacy purchasePrice on /products doc once migrated to /productCosts.
+    // Non-owner staff intentionally omit purchasePrice so Firestore leaves existing().purchasePrice untouched.
+    patch.purchasePrice = 0;
   }
+
+  try {
+    await updateDoc(doc(db, 'tenants', cleanTenantId, 'products', cleanProductId), patch);
+  } catch (err) {
+    handleFirestoreError(err, OperationType.UPDATE, productPath);
+  }
+
+  if (isOwnerOrAdmin) {
+    await saveProductCost(
+      cleanTenantId,
+      cleanProductId,
+      clampNonNeg(updates.purchasePrice),
+      clampNonNeg(updates.suggestedBuyingPrice ?? updates.purchasePrice)
+    );
+  }
+
+  if (options?.tenantMeta) {
+    try {
+      await syncPublicProductDoc(options.tenantMeta, {
+        id: cleanProductId,
+        sku: safeSku,
+        name: safeName,
+        brandName: updates.brandName,
+        genericName: updates.genericName,
+        strength: updates.strength,
+        dosageForm: updates.dosageForm,
+        packaging: updates.packaging,
+        category: safeCategory,
+        description: updates.description || '',
+        intendedUse: updates.intendedUse,
+        dosageInfo: updates.dosageInfo,
+        precautions: updates.precautions,
+        imageUrl: updates.imageUrl,
+        sellingPrice: updates.sellingPrice,
+        stockQuantity: updates.stockQuantity,
+        unit: safeUnit,
+        isPublic: updates.isPublic,
+        isVisible: safeVisible,
+        requiresPrescription: updates.requiresPrescription,
+        hideWhenOutOfStock: updates.hideWhenOutOfStock,
+        showOutOfStock: updates.showOutOfStock !== undefined ? Boolean(updates.showOutOfStock) : false,
+      });
+    } catch (syncErr) {
+      console.warn('[syncPublicProductDoc] non-fatal sync warning on update:', syncErr);
+    }
+  }
+
+  await logAuditEvent({
+    tenantId: cleanTenantId,
+    action: 'UPDATE_PRODUCT',
+    entityType: 'product',
+    entityId: cleanProductId,
+    summary: `Updated product "${safeName}" (Sell: ${updates.sellingPrice}, Stock: ${updates.stockQuantity})`,
+  });
 }
 
 export async function bulkUpdateProductsOutOfStockDisplay(
@@ -1045,6 +1081,7 @@ export async function bulkUpdateProductsOutOfStockDisplay(
 }
 
 export async function deleteProduct(tenantId: string, productId: string, isOwnerOrAdmin = false): Promise<void> {
+  await ensureVerifiedAuthUser();
   const path = `tenants/${tenantId}/products/${productId}`;
   try {
     await deleteDoc(doc(db, 'tenants', tenantId, 'products', productId));
@@ -7338,7 +7375,6 @@ export async function cancelOwnershipTransferRequest(requestId: string): Promise
   }
 }
 
-const OWNERSHIP_SUPER_ADMIN_EMAIL = AUTHORIZED_SYSTEM_ADMIN_EMAIL;
 const OWNERSHIP_VALID_ID_REGEX = /^[A-Za-z0-9_-]{1,128}$/;
 
 function createTimeoutAbortController(timeoutMs: number): {
@@ -7376,13 +7412,13 @@ interface VerifiedSystemAdminSession {
   callerUid: string;
   callerEmail: string;
   idToken: string;
-  matchedBy: 'bootstrapped_email';
+  matchedBy: 'admins_collection' | 'users_super_admin_role';
 }
 
 /**
- * Strictly verifies the authenticated Firebase user's UID, verified email state, and explicit
- * authorized System Admin email (`mzakiruramadhan95@gmail.com`) before any ownership transfer.
- * Synchronized with `isBootstrappedAdmin()` in `firestore.rules` and `requireAuthorizedOwnershipAdmin()` in `server.ts`.
+ * Strictly verifies the authenticated Firebase user's UID, verified email state, and
+ * database-backed System Admin status (/admins/{uid} or /users/{uid}.role === 'super_admin')
+ * before any ownership transfer. Synchronized with `isAdmin()` in `firestore.rules`.
  */
 async function verifySystemAdminSession(actionLabel: string): Promise<VerifiedSystemAdminSession> {
   const user = auth.currentUser;
@@ -7400,7 +7436,6 @@ async function verifySystemAdminSession(actionLabel: string): Promise<VerifiedSy
 
   let idToken = '';
   try {
-    // Force refresh so Firebase ID token claims (e.g., email_verified) are never stale
     idToken = await freshUser.getIdToken(true);
   } catch {
     idToken = await freshUser.getIdToken();
@@ -7418,15 +7453,20 @@ async function verifySystemAdminSession(actionLabel: string): Promise<VerifiedSy
     );
   }
 
-  if (
-    !isAuthorizedSystemAdminIdentity({
-      uid: callerUid,
-      email: callerEmail,
-      emailVerified: freshUser.emailVerified,
-    })
-  ) {
+  const [adminSnap, userSnap] = await Promise.all([
+    getDoc(doc(db, 'admins', callerUid)).catch(() => null),
+    getDoc(doc(db, 'users', callerUid)).catch(() => null),
+  ]);
+
+  const matchedBy: 'admins_collection' | 'users_super_admin_role' | null = adminSnap?.exists()
+    ? 'admins_collection'
+    : userSnap?.exists() && String(userSnap.data()?.role || '') === 'super_admin'
+      ? 'users_super_admin_role'
+      : null;
+
+  if (!matchedBy) {
     throw new Error(
-      `Only the explicitly authorized System Admin account (${OWNERSHIP_SUPER_ADMIN_EMAIL}) with a verified email and valid Firebase UID can perform ${actionLabel}. Current signed-in account: ${callerEmail || 'unknown'} (UID: ${callerUid}).`
+      `Only an authorized System Admin account with a verified email can perform ${actionLabel}. Current signed-in account: ${callerEmail || 'unknown'} (UID: ${callerUid}).`
     );
   }
 
@@ -7434,7 +7474,7 @@ async function verifySystemAdminSession(actionLabel: string): Promise<VerifiedSy
     callerUid,
     callerEmail,
     idToken,
-    matchedBy: 'bootstrapped_email',
+    matchedBy,
   };
 }
 
@@ -7610,8 +7650,7 @@ async function approveOwnershipTransferViaTransaction(
         : null;
     const prevOwnerEmail = String(prevOwnerData?.email || '').trim();
     const previousOwnerIsAdmin = Boolean(
-      prevOwnerEmail.toLowerCase() === OWNERSHIP_SUPER_ADMIN_EMAIL ||
-        String(prevOwnerData?.role || '') === 'super_admin' ||
+      String(prevOwnerData?.role || '') === 'super_admin' ||
         (prevOwnerAdminSnap && prevOwnerAdminSnap.exists())
     );
 
@@ -7632,9 +7671,7 @@ async function approveOwnershipTransferViaTransaction(
       : [];
     const newOwnerAuthSet = Array.from(new Set([...existingNewAuth, tenantId])).slice(0, 20);
     const newOwnerRole =
-      newOwnerEmail.toLowerCase() === OWNERSHIP_SUPER_ADMIN_EMAIL.toLowerCase()
-        ? 'super_admin'
-        : 'shop_owner';
+      String(newOwnerData?.role || '') === 'super_admin' ? 'super_admin' : 'shop_owner';
     const resolvedNewDisplayName =
       (typeof newOwnerData?.displayName === 'string' && newOwnerData.displayName.trim()) ||
       newOwnerFullName;
@@ -8106,17 +8143,14 @@ export async function changeShopOwnerAdmin(
           ? (prevOwnerSnap.data() as Record<string, unknown>)
           : null;
       const prevOwnerEmail = String(prevOwnerData?.email || tenantData.ownerEmail || '').trim();
-
       const previousOwnerIsAdmin = Boolean(
-        prevOwnerEmail.toLowerCase() === OWNERSHIP_SUPER_ADMIN_EMAIL.toLowerCase() ||
-          String(prevOwnerData?.role || '') === 'super_admin' ||
+        String(prevOwnerData?.role || '') === 'super_admin' ||
           (prevOwnerAdminSnap && prevOwnerAdminSnap.exists())
       );
 
       // Strictly NEVER grant System Admin privileges to ordinary shop owners or staff
-      const newOwnerIsAuthorizedSystemAdmin =
-        newOwnerEmail === OWNERSHIP_SUPER_ADMIN_EMAIL.toLowerCase();
-      const assignedNewOwnerRole = newOwnerIsAuthorizedSystemAdmin ? 'super_admin' : 'shop_owner';
+      const assignedNewOwnerRole =
+        String(newOwnerData.role || '') === 'super_admin' ? 'super_admin' : 'shop_owner';
 
       const existingNewAuth = Array.isArray(newOwnerData.authorizedTenantIds)
         ? (newOwnerData.authorizedTenantIds as unknown[]).filter(

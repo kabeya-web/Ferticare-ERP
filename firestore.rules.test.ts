@@ -204,3 +204,28 @@ export const DIRTY_DOZEN_PAYLOADS: DirtyDozenCase[] = [
     expected: 'PERMISSION_DENIED',
   },
 ];
+
+export interface ProductRbacCase {
+  id: number;
+  name: string;
+  actor: 'system_admin' | 'shopA_owner' | 'shopA_inventory_staff' | 'shopA_cashier' | 'shopA_inactive_staff' | 'unverified_owner';
+  operation: 'create' | 'update' | 'delete';
+  path: string;
+  expected: 'ALLOW' | 'PERMISSION_DENIED';
+}
+
+export const PRODUCT_CREATION_RBAC_MATRIX: ProductRbacCase[] = [
+  { id: 1, name: 'System Admin creates product in Shop A', actor: 'system_admin', operation: 'create', path: '/tenants/shopA/products/prod_sys_a', expected: 'ALLOW' },
+  { id: 2, name: 'System Admin creates product in Expired Shop B', actor: 'system_admin', operation: 'create', path: '/tenants/shopB_expired/products/prod_sys_b', expected: 'ALLOW' },
+  { id: 3, name: 'System Admin writes productCost in Shop A', actor: 'system_admin', operation: 'create', path: '/tenants/shopA/productCosts/prod_sys_a', expected: 'ALLOW' },
+  { id: 4, name: 'Shop Owner creates product in own Shop A', actor: 'shopA_owner', operation: 'create', path: '/tenants/shopA/products/prod_own_a', expected: 'ALLOW' },
+  { id: 5, name: 'Shop Owner writes productCost in own Shop A', actor: 'shopA_owner', operation: 'create', path: '/tenants/shopA/productCosts/prod_own_a', expected: 'ALLOW' },
+  { id: 6, name: 'Shop Owner A denied creating product in Shop B', actor: 'shopA_owner', operation: 'create', path: '/tenants/shopB/products/prod_cross', expected: 'PERMISSION_DENIED' },
+  { id: 7, name: 'Authorized Staff (canManageInventory=true) creates product (purchasePrice=0) in Shop A', actor: 'shopA_inventory_staff', operation: 'create', path: '/tenants/shopA/products/prod_staff_a', expected: 'ALLOW' },
+  { id: 8, name: 'Authorized Staff denied writing productCosts in Shop A', actor: 'shopA_inventory_staff', operation: 'create', path: '/tenants/shopA/productCosts/prod_staff_a', expected: 'PERMISSION_DENIED' },
+  { id: 9, name: 'Authorized Staff denied creating product in Shop B', actor: 'shopA_inventory_staff', operation: 'create', path: '/tenants/shopB/products/prod_staff_cross', expected: 'PERMISSION_DENIED' },
+  { id: 10, name: 'Unauthorized Staff (canManageInventory=false) denied creating product', actor: 'shopA_cashier', operation: 'create', path: '/tenants/shopA/products/prod_cashier', expected: 'PERMISSION_DENIED' },
+  { id: 11, name: 'Inactive Staff (isActive=false) denied creating product', actor: 'shopA_inactive_staff', operation: 'create', path: '/tenants/shopA/products/prod_inactive', expected: 'PERMISSION_DENIED' },
+  { id: 12, name: 'Unverified Owner denied creating product', actor: 'unverified_owner', operation: 'create', path: '/tenants/shopA/products/prod_unverified', expected: 'PERMISSION_DENIED' },
+];
+

@@ -1124,7 +1124,8 @@ export const MigrationView: React.FC<MigrationViewProps> = ({
                   hideWhenOutOfStock: prev.hideWhenOutOfStock,
                 },
                 {
-                  isOwnerOrAdmin: true,
+                  isOwnerOrAdmin: isOwner,
+                  existingPurchasePrice: prev.purchasePrice,
                   tenantMeta: { id: tenant.id, name: tenant.name, currency: tenant.currency },
                 }
               );
@@ -1148,7 +1149,7 @@ export const MigrationView: React.FC<MigrationViewProps> = ({
                   isPublic: true,
                 },
                 {
-                  isOwnerOrAdmin: true,
+                  isOwnerOrAdmin: isOwner,
                   tenantMeta: { id: tenant.id, name: tenant.name, currency: tenant.currency },
                 }
               );

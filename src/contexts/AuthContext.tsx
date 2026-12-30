@@ -57,12 +57,7 @@ export interface ActiveSupportSession {
 }
 
 import { EMPTY_STAFF_PERMISSIONS, FULL_OWNER_PERMISSIONS } from '../lib/industryModules';
-import {
-  AUTHORIZED_SYSTEM_ADMIN_EMAIL,
-  isAuthorizedSystemAdminIdentity,
-} from '../lib/systemAdmin';
 
-const BOOTSTRAPPED_ADMIN_EMAIL = AUTHORIZED_SYSTEM_ADMIN_EMAIL;
 const OWNER_FULL_PERMISSIONS: StaffPermissions = FULL_OWNER_PERMISSIONS;
 const EMPTY_PERMISSIONS: StaffPermissions = EMPTY_STAFF_PERMISSIONS;
 
@@ -253,31 +248,14 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     }
 
     try {
-      const normalizedEmail = (user.email || '').trim().toLowerCase();
-      const isBootstrappedEmail = normalizedEmail === BOOTSTRAPPED_ADMIN_EMAIL.toLowerCase();
-      let adminFlag = isBootstrappedEmail;
+      let adminFlag = false;
 
-      // 1. Verify System Admin registry (/admins/{uid}) — propagate transient DB errors
+      // 1. Verify System Admin registry (/admins/{uid}) — database-backed RBAC (no hardcoded emails/UIDs)
       const adminRef = doc(db, 'admins', user.uid);
       try {
         const adminSnap = await getDoc(adminRef);
         if (adminSnap.exists()) {
           adminFlag = true;
-        } else if (isBootstrappedEmail) {
-          // Ensure the bootstrapped System Admin's authenticated UID is permanently registered in /admins/{uid}
-          try {
-            await setDoc(adminRef, {
-              uid: user.uid,
-              email: clampStr(normalizedEmail, FIELD_LIMITS.EMAIL_MAX),
-              displayName: clampStr(
-                user.displayName || normalizedEmail.split('@')[0] || 'System Admin',
-                FIELD_LIMITS.NAME_MAX
-              ),
-              createdAt: serverTimestamp(),
-            });
-          } catch {
-            // Non-blocking: bootstrapped email rule still authorizes access
-          }
         }
       } catch (adminErr) {
         if (isTransientFirestoreError(adminErr)) {
@@ -812,11 +790,11 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
   // Automatic real-time expiry enforcement timer: checks every 15s and schedules an exact tick
   // at subscriptionExpiresAt (when within 24h) so expired shops are immediately restricted.
-  const tenantExpiryMs = tenant?.subscriptionExpiresAt?.toDate
-    ? tenant.subscriptionExpiresAt.toDate().getTime()
+  const tenantExpiryMs = effectiveTenant?.subscriptionExpiresAt?.toDate
+    ? effectiveTenant.subscriptionExpiresAt.toDate().getTime()
     : 0;
   useEffect(() => {
-    if (!tenant || !tenantExpiryMs) return;
+    if (!effectiveTenant || !tenantExpiryMs) return;
     const intervalId = window.setInterval(() => {
       setSubscriptionClockMs(Date.now());
     }, 15_000);
@@ -833,24 +811,24 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         window.clearTimeout(exactTimeoutId);
       }
     };
-  }, [tenant, tenantExpiryMs]);
+  }, [effectiveTenant, tenantExpiryMs]);
 
   const isTenantOwner = Boolean(
-    effectiveTenant && firebaseUser && (effectiveTenant.ownerId === firebaseUser.uid || Boolean(supportSession))
+    effectiveTenant &&
+      firebaseUser &&
+      (effectiveTenant.ownerId === firebaseUser.uid || (isSuperAdmin && Boolean(supportSession)))
   );
-  const canApproveOwnershipTransfers = isAuthorizedSystemAdminIdentity({
-    uid: firebaseUser?.uid,
-    email: firebaseUser?.email,
-    emailVerified: firebaseUser?.emailVerified,
-  });
+  const canApproveOwnershipTransfers = Boolean(isSuperAdmin && firebaseUser?.emailVerified);
   // Strict separation: ONLY Shop Owner & Super Admin can view buying prices, stock valuation at cost, and profit
   const canViewAdminFinancials = isSuperAdmin || isTenantOwner;
 
+  // System Admin retains full cross-shop management access regardless of individual shop subscription state.
   const isSubscriptionExpired = Boolean(
-    tenant &&
-      (tenant.subscriptionStatus === 'expired' ||
-        tenant.subscriptionStatus === 'suspended' ||
-        isTimestampExpired(tenant.subscriptionExpiresAt) ||
+    !isSuperAdmin &&
+      effectiveTenant &&
+      (effectiveTenant.subscriptionStatus === 'expired' ||
+        effectiveTenant.subscriptionStatus === 'suspended' ||
+        isTimestampExpired(effectiveTenant.subscriptionExpiresAt) ||
         (tenantExpiryMs > 0 && tenantExpiryMs <= subscriptionClockMs))
   );
 

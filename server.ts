@@ -962,22 +962,30 @@ async function resolveShopSmsCredentials(
   return { token, senderId, mode: 'shop', config };
 }
 
-const PLATFORM_BOOTSTRAPPED_ADMIN = 'mzakiruramadhan95@gmail.com';
+async function isCallerDatabaseAdmin(caller: VerifiedCaller): Promise<boolean> {
+  if (!caller.emailVerified || !VALID_ID_REGEX.test(caller.uid)) return false;
+  const [adminDoc, userDoc] = await Promise.all([
+    fetchFirestoreDocAsUser(`admins/${caller.uid}`, caller.token).catch(() => null),
+    fetchFirestoreDocAsUser(`users/${caller.uid}`, caller.token).catch(() => null),
+  ]);
+  if (adminDoc) return true;
+  return String(userDoc?.role || '').trim() === 'super_admin';
+}
 
-function isTenantSubscriptionActive(
+async function isTenantSubscriptionActive(
   tenant: Record<string, unknown> | null,
-  callerEmail: string
-): boolean {
-  if (callerEmail.toLowerCase() === PLATFORM_BOOTSTRAPPED_ADMIN) return true;
-  if (!tenant) return false;
-  const status = String(tenant.subscriptionStatus || '');
-  if (status !== 'active' && status !== 'trial') return false;
-  const expiresRaw = tenant.subscriptionExpiresAt;
-  if (typeof expiresRaw === 'string' && expiresRaw) {
-    const ms = Date.parse(expiresRaw);
-    if (Number.isFinite(ms) && ms <= Date.now()) return false;
+  caller: VerifiedCaller
+): Promise<boolean> {
+  if (tenant) {
+    const status = String(tenant.subscriptionStatus || '');
+    if (status === 'active' || status === 'trial') {
+      const expiresRaw = tenant.subscriptionExpiresAt;
+      if (typeof expiresRaw !== 'string' || !expiresRaw) return true;
+      const ms = Date.parse(expiresRaw);
+      if (!Number.isFinite(ms) || ms > Date.now()) return true;
+    }
   }
-  return true;
+  return isCallerDatabaseAdmin(caller);
 }
 
 export function createApiApp(): express.Express {
@@ -1246,7 +1254,7 @@ export function createApiApp(): express.Express {
           : 'Test SMS from FertiCare ERP via NextSMS.';
 
       const tenant = await fetchFirestoreDocAsUser(`tenants/${tenantId}`, caller.token);
-      if (!isTenantSubscriptionActive(tenant, caller.email)) {
+      if (!(await isTenantSubscriptionActive(tenant, caller))) {
         res.status(402).json({
           success: false,
           sent: false,
@@ -1388,7 +1396,7 @@ export function createApiApp(): express.Express {
       }
 
       const tenant = await fetchFirestoreDocAsUser(`tenants/${tenantId}`, caller.token);
-      if (!isTenantSubscriptionActive(tenant, caller.email)) {
+      if (!(await isTenantSubscriptionActive(tenant, caller))) {
         res.status(402).json({
           success: false,
           sent: false,
@@ -1548,7 +1556,7 @@ export function createApiApp(): express.Express {
       }
 
       const tenant = await fetchFirestoreDocAsUser(`tenants/${tenantId}`, caller.token);
-      if (!isTenantSubscriptionActive(tenant, caller.email)) {
+      if (!(await isTenantSubscriptionActive(tenant, caller))) {
         res.status(402).json({
           success: false,
           errorCode: 'SUBSCRIPTION_EXPIRED',
@@ -1983,7 +1991,7 @@ export function createApiApp(): express.Express {
         res.status(404).json({ error: 'Tenant shop not found.' });
         return;
       }
-      if (!isTenantSubscriptionActive(tenant, caller.email)) {
+      if (!(await isTenantSubscriptionActive(tenant, caller))) {
         res.status(402).json({
           error: 'Shop subscription is expired or suspended. Renew your plan to use the AI Business Assistant.',
         });
@@ -2217,7 +2225,7 @@ ${JSON.stringify(businessSnapshot)}`;
         res.status(404).json({ error: 'Shop not found.' });
         return;
       }
-      if (!isTenantSubscriptionActive(tenant, caller.email)) {
+      if (!(await isTenantSubscriptionActive(tenant, caller))) {
         res.status(402).json({
           error: 'Shop subscription is expired or suspended. Renew your plan to generate Msaidizi follow-up recommendations.',
         });
@@ -2381,7 +2389,7 @@ ${JSON.stringify(compactCustomers)}`;
         res.status(404).json({ error: 'Tenant not found.' });
         return;
       }
-      if (!isTenantSubscriptionActive(tenant, caller.email)) {
+      if (!(await isTenantSubscriptionActive(tenant, caller))) {
         res.status(402).json({
           error: 'Shop subscription is expired or suspended. Renew your subscription to send WhatsApp messages.',
         });
@@ -2641,7 +2649,6 @@ ${JSON.stringify(compactCustomers)}`;
   // 7. CENTRAL ENCRYPTED BACKUP & DATA RECOVERY CENTER (SUPER ADMIN)
   // =========================================================
 
-  const SUPER_ADMIN_EMAIL = 'mzakiruramadhan95@gmail.com';
   const BACKUP_ROOT = path.resolve(
     process.env.BACKUP_STORAGE_DIR?.trim() || path.resolve(__dirname, '.backups')
   );
@@ -2773,9 +2780,20 @@ ${JSON.stringify(compactCustomers)}`;
   }
 
   async function evaluateSuperAdminCaller(caller: VerifiedCaller): Promise<AdminAuthDiagnostics> {
-    const emailLower = caller.email.trim().toLowerCase();
     const hasValidUid = VALID_ID_REGEX.test(caller.uid);
-    const isBootstrappedEmail = hasValidUid && emailLower === SUPER_ADMIN_EMAIL.toLowerCase();
+    if (!hasValidUid) {
+      return {
+        uid: caller.uid,
+        email: caller.email,
+        emailVerified: caller.emailVerified,
+        isSystemAdmin: false,
+        canApproveOwnershipTransfers: false,
+        matchedBy: 'none',
+        hasAdminRecord: false,
+        userProfileRole: null,
+        reason: 'Authenticated Firebase UID is invalid.',
+      };
+    }
 
     if (!caller.emailVerified) {
       return {
@@ -2825,31 +2843,17 @@ ${JSON.stringify(compactCustomers)}`;
       firestoreLookupErrors.push(detail);
     }
 
-    if (isBootstrappedEmail) {
-      return {
-        uid: caller.uid,
-        email: caller.email,
-        emailVerified: true,
-        isSystemAdmin: true,
-        canApproveOwnershipTransfers: true,
-        matchedBy: 'bootstrapped_email',
-        hasAdminRecord,
-        userProfileRole,
-        reason: `Authorized as System Admin via verified email (${SUPER_ADMIN_EMAIL}) and authenticated UID (${caller.uid}).`,
-      };
-    }
-
     if (hasAdminRecord) {
       return {
         uid: caller.uid,
         email: caller.email,
         emailVerified: true,
         isSystemAdmin: true,
-        canApproveOwnershipTransfers: false,
+        canApproveOwnershipTransfers: true,
         matchedBy: 'admins_collection',
         hasAdminRecord: true,
         userProfileRole,
-        reason: `Authorized for general admin via /admins/${caller.uid} record (ownership transfers require ${SUPER_ADMIN_EMAIL}).`,
+        reason: `Authorized as System Admin via /admins/${caller.uid} record.`,
       };
     }
 
@@ -2859,11 +2863,11 @@ ${JSON.stringify(compactCustomers)}`;
         email: caller.email,
         emailVerified: true,
         isSystemAdmin: true,
-        canApproveOwnershipTransfers: false,
+        canApproveOwnershipTransfers: true,
         matchedBy: 'users_super_admin_role',
         hasAdminRecord: false,
         userProfileRole: 'super_admin',
-        reason: `Authorized for general admin via /users/${caller.uid} role='super_admin' (ownership transfers require ${SUPER_ADMIN_EMAIL}).`,
+        reason: `Authorized as System Admin via /users/${caller.uid} role='super_admin'.`,
       };
     }
 
@@ -2905,13 +2909,13 @@ ${JSON.stringify(compactCustomers)}`;
     if (!diag.canApproveOwnershipTransfers) {
       throw new AdminAuthError(
         'ADMIN_ROLE_REQUIRED',
-        `Only the explicitly authorized System Admin account (${SUPER_ADMIN_EMAIL}) with a verified email and valid Firebase UID can approve or change shop ownership. Signed-in account: ${caller.email || 'unknown'} (UID: ${caller.uid}).`,
+        `Only an authorized System Admin account with a verified email can approve or change shop ownership. Signed-in account: ${caller.email || 'unknown'} (UID: ${caller.uid}).`,
         diag
       );
     }
     return {
       ...caller,
-      adminVerificationSource: 'bootstrapped_email',
+      adminVerificationSource: diag.matchedBy as Exclude<AdminVerificationSource, 'none'>,
       hasAdminRecord: diag.hasAdminRecord,
       userProfileRole: diag.userProfileRole,
     };
@@ -4219,8 +4223,7 @@ ${JSON.stringify(compactCustomers)}`;
       let previousOwnerIsAdmin = false;
       if (previousOwnerUid && VALID_ID_REGEX.test(previousOwnerUid)) {
         previousOwnerDoc = await fetchFirestoreDocAsUser(`users/${previousOwnerUid}`, caller.token).catch(() => null);
-        const prevEmailLower = String(previousOwnerDoc?.email || '').toLowerCase();
-        if (prevEmailLower === SUPER_ADMIN_EMAIL || String(previousOwnerDoc?.role || '') === 'super_admin') {
+        if (String(previousOwnerDoc?.role || '') === 'super_admin') {
           previousOwnerIsAdmin = true;
         } else {
           const prevAdminDoc = await fetchFirestoreDocAsUser(`admins/${previousOwnerUid}`, caller.token).catch(() => null);
@@ -4238,7 +4241,7 @@ ${JSON.stringify(compactCustomers)}`;
         : [];
       const newOwnerAuthSet = Array.from(new Set([...existingNewOwnerAuth, tenantId])).slice(0, 20);
       const newOwnerRole =
-        newOwnerEmail.toLowerCase() === SUPER_ADMIN_EMAIL.toLowerCase() ? 'super_admin' : 'shop_owner';
+        String(newOwnerUserDoc?.role || '') === 'super_admin' ? 'super_admin' : 'shop_owner';
       const resolvedNewDisplayName =
         (typeof newOwnerUserDoc?.displayName === 'string' && newOwnerUserDoc.displayName.trim()) || newOwnerFullName;
       const resolvedNewPhone =
@@ -4755,17 +4758,14 @@ ${JSON.stringify(compactCustomers)}`;
         ]);
         previousOwnerDoc = pDoc;
         prevEmpDoc = pEmp;
-        const prevEmailLower = String(previousOwnerDoc?.email || tenantDoc.ownerEmail || '').trim().toLowerCase();
         previousOwnerIsAdmin = Boolean(
-          prevEmailLower === SUPER_ADMIN_EMAIL.toLowerCase() ||
-            String(previousOwnerDoc?.role || '') === 'super_admin' ||
-            Boolean(pAdminDoc)
+          String(previousOwnerDoc?.role || '') === 'super_admin' || Boolean(pAdminDoc)
         );
       }
 
       // Strictly NEVER grant System Admin privileges to ordinary shop owners or staff
-      const newOwnerIsAuthorizedSystemAdmin = newOwnerEmail === SUPER_ADMIN_EMAIL.toLowerCase();
-      const assignedNewOwnerRole = newOwnerIsAuthorizedSystemAdmin ? 'super_admin' : 'shop_owner';
+      const assignedNewOwnerRole =
+        String(newOwnerDoc.role || '') === 'super_admin' ? 'super_admin' : 'shop_owner';
 
       const existingNewAuth = Array.isArray(newOwnerDoc.authorizedTenantIds)
         ? (newOwnerDoc.authorizedTenantIds as unknown[]).filter(
