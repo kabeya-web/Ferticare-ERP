@@ -432,13 +432,17 @@ export const PHARMACY_WORKSPACE_TABS = [
   'pharmacy_home',
   'dashboard',
   'pharmacy_pos',
+  'pharmacy_approvals',
   'invoices',
   'pharmacy_catalogue',
   'customers',
+  'debts',
   'pharmacy_inventory',
   'orders',
   'pharmacy_reports',
   'expenses',
+  'pharmacy_staff',
+  'pharmacy_sms',
   'support_center',
   'subscription',
   'settings',
@@ -452,6 +456,8 @@ export function sanitizePharmacyTab(tab: string): PharmacyWorkspaceTab {
   if (tab === 'sales') return 'pharmacy_pos';
   if (tab === 'inventory') return 'pharmacy_inventory';
   if (tab === 'reports' || tab === 'expense_reports') return 'pharmacy_reports';
+  if (tab === 'employees') return 'pharmacy_staff';
+  if (tab === 'communications' || tab === 'sms_settings') return 'pharmacy_sms';
   if (PHARMACY_ALLOWED_TABS_SET.has(tab)) {
     return tab as PharmacyWorkspaceTab;
   }

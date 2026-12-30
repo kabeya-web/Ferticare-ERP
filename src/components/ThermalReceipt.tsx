@@ -38,6 +38,11 @@ export interface ThermalReceiptData {
   balanceDue: number;
   notes?: string;
   footerMessage?: string;
+  transactionId?: string;
+  approvalStatus?: 'pending_approval' | 'approved' | 'rejected' | 'cancelled';
+  approvedByName?: string;
+  rejectionReason?: string;
+  refundAmount?: number;
 }
 
 interface ThermalReceiptProps {
@@ -219,8 +224,37 @@ export const ThermalReceipt: React.FC<ThermalReceiptProps> = ({
       <div className="t-sep-double border-t-2 border-double border-slate-900 my-2" />
 
       <div className="t-center t-bold t-upper text-center font-bold tracking-wider uppercase text-[11px]">
-        *** {data.documentTitle || 'SALES RECEIPT'} ***
+        ***{' '}
+        {data.documentTitle ||
+          (data.approvalStatus === 'pending_approval'
+            ? 'PROVISIONAL RECEIPT (PENDING APPROVAL)'
+            : data.approvalStatus === 'rejected'
+              ? 'REJECTED SALE RECORD'
+              : data.approvalStatus === 'cancelled'
+                ? 'CANCELLED SALE RECORD'
+                : 'SALES RECEIPT')}{' '}
+        ***
       </div>
+
+      {data.approvalStatus && (
+        <div
+          className={`t-center t-bold t-upper text-center font-extrabold uppercase text-[10px] py-1 px-1.5 mt-1.5 border ${
+            data.approvalStatus === 'approved'
+              ? 'border-emerald-700 bg-emerald-50 text-emerald-900'
+              : data.approvalStatus === 'pending_approval'
+                ? 'border-amber-700 bg-amber-50 text-amber-900'
+                : 'border-rose-700 bg-rose-50 text-rose-900'
+          }`}
+        >
+          {data.approvalStatus === 'pending_approval'
+            ? 'STATUS: PENDING APPROVAL (NOT CONFIRMED)'
+            : data.approvalStatus === 'approved'
+              ? 'STATUS: APPROVED / CONFIRMED'
+              : data.approvalStatus === 'rejected'
+                ? 'STATUS: REJECTED — NOT VALID'
+                : 'STATUS: CANCELLED — VOID'}
+        </div>
+      )}
 
       <div className="t-sep border-t border-dashed border-slate-500 my-2" />
 
@@ -230,6 +264,12 @@ export const ThermalReceipt: React.FC<ThermalReceiptProps> = ({
           <span>RECEIPT NO:</span>
           <span className="t-bold font-bold text-right">{data.receiptNumber}</span>
         </div>
+        {data.transactionId && (
+          <div className="t-row flex justify-between gap-2">
+            <span>TXN ID:</span>
+            <span className="text-right truncate max-w-[65%]">{data.transactionId}</span>
+          </div>
+        )}
         <div className="t-row flex justify-between gap-2">
           <span>DATE/TIME:</span>
           <span className="text-right">{data.dateTime}</span>
@@ -248,8 +288,14 @@ export const ThermalReceipt: React.FC<ThermalReceiptProps> = ({
         )}
         {data.cashierName && (
           <div className="t-row flex justify-between gap-2">
-            <span>CASHIER:</span>
+            <span>SERVED BY:</span>
             <span className="text-right truncate max-w-[60%]">{data.cashierName}</span>
+          </div>
+        )}
+        {data.approvedByName && data.approvalStatus === 'approved' && (
+          <div className="t-row flex justify-between gap-2">
+            <span>APPROVED BY:</span>
+            <span className="text-right truncate max-w-[60%]">{data.approvedByName}</span>
           </div>
         )}
       </div>
@@ -332,7 +378,22 @@ export const ThermalReceipt: React.FC<ThermalReceiptProps> = ({
           <span>BALANCE</span>
           <span>{data.balanceDue > 0 ? formatMoney(data.balanceDue, cur) : 'PAID IN FULL'}</span>
         </div>
+        {(data.refundAmount || 0) > 0 && (
+          <div className="t-row t-bold flex justify-between font-bold text-rose-700">
+            <span>REFUNDED</span>
+            <span>-{formatMoney(data.refundAmount || 0, cur)}</span>
+          </div>
+        )}
       </div>
+
+      {data.rejectionReason && (
+        <>
+          <div className="t-sep border-t border-dashed border-slate-500 my-2" />
+          <div className="t-small text-[9.5px] text-rose-800 break-words">
+            <span className="t-bold font-bold">REJECTION REASON:</span> {data.rejectionReason}
+          </div>
+        </>
+      )}
 
       {data.notes && (
         <>

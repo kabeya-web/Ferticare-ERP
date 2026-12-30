@@ -222,15 +222,43 @@ export function buildSaleReceiptPdfBlob(
     lines.push({ text: centerLine(`TEL: ${tenant.phone}`, W), size: 7 });
   }
   lines.push({ text: dsep, size: 7.5 });
-  lines.push({ text: centerLine('*** SALES RECEIPT ***', W), bold: true, size: 8 });
+  const headerTitle =
+    sale.approvalStatus === 'pending_approval'
+      ? '*** PROVISIONAL RECEIPT ***'
+      : sale.approvalStatus === 'rejected'
+        ? '*** REJECTED SALE RECORD ***'
+        : sale.approvalStatus === 'cancelled'
+          ? '*** CANCELLED SALE RECORD ***'
+          : '*** SALES RECEIPT ***';
+  lines.push({ text: centerLine(headerTitle, W), bold: true, size: 8 });
+  if (sale.approvalStatus) {
+    const statusBanner =
+      sale.approvalStatus === 'pending_approval'
+        ? '[PENDING APPROVAL - NOT CONFIRMED]'
+        : sale.approvalStatus === 'approved'
+          ? '[STATUS: APPROVED / CONFIRMED]'
+          : sale.approvalStatus === 'rejected'
+            ? '[STATUS: REJECTED - NOT VALID]'
+            : '[STATUS: CANCELLED - VOID]';
+    lines.push({ text: centerLine(statusBanner, W), bold: true, size: 7.2 });
+  }
   lines.push({ text: sep, size: 7.5 });
   lines.push({ text: padPair('RECEIPT NO:', sale.receiptNumber, W), bold: true, size: 7.5 });
+  if (sale.id) {
+    lines.push({ text: padPair('TXN ID:', sale.id.slice(0, 22), W), size: 7.2 });
+  }
   lines.push({ text: padPair('DATE:', sale.saleDate, W), size: 7.5 });
   lines.push({ text: padPair('CUSTOMER:', sale.customerName || 'Walk-in', W), size: 7.5 });
   if (customerPhone || sale.customerPhone) {
     lines.push({ text: padPair('PHONE:', customerPhone || sale.customerPhone || '', W), size: 7.5 });
   }
-  lines.push({ text: padPair('CASHIER:', sale.soldByName || 'Staff', W), size: 7.5 });
+  lines.push({
+    text: padPair('SERVED BY:', sale.posOperatorName || sale.soldByName || 'Staff', W),
+    size: 7.5,
+  });
+  if (sale.approvedByName && sale.approvalStatus === 'approved') {
+    lines.push({ text: padPair('APPROVED BY:', sale.approvedByName, W), size: 7.2 });
+  }
   lines.push({ text: sep, size: 7.5 });
   lines.push({ text: padPair('ITEM / QTY x PRICE', 'AMOUNT', W), bold: true, size: 7.5 });
   lines.push({ text: sep, size: 7.5 });
@@ -276,6 +304,20 @@ export function buildSaleReceiptPdfBlob(
     bold: true,
     size: 7.5,
   });
+  if ((sale.refundAmount || 0) > 0) {
+    lines.push({
+      text: padPair('REFUNDED', `-${formatMoney(sale.refundAmount || 0, cur)}`, W),
+      bold: true,
+      size: 7.5,
+    });
+  }
+
+  if (sale.rejectionReason) {
+    lines.push({ text: sep, size: 7.5 });
+    for (const wrapped of wrapLine(`REJECTION REASON: ${sale.rejectionReason}`, W)) {
+      lines.push({ text: wrapped, bold: true, size: 7 });
+    }
+  }
 
   if (sale.notes) {
     lines.push({ text: sep, size: 7.5 });

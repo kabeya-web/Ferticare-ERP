@@ -485,6 +485,13 @@ export interface StaffInvite extends StaffPermissions {
   claimedByEmail?: string;
   claimedAtIso?: string;
   replacedByInviteId?: string;
+  // Pharmacy-only granular role & approval fields (optional)
+  pharmacyPermissions?: Record<string, boolean>;
+  customRoleId?: string;
+  customRoleName?: string;
+  autoApproveSales?: boolean;
+  phone?: string;
+  username?: string;
   createdBy: string;
   createdAt: Timestamp | null;
   updatedAt: Timestamp | null;
@@ -514,6 +521,15 @@ export interface Employee extends StaffPermissions {
   role: StaffRole;
   branchName?: string;
   isActive: boolean;
+  // Pharmacy-only staff management & granular permissions fields (optional)
+  pharmacyPermissions?: Record<string, boolean>;
+  customRoleId?: string;
+  customRoleName?: string;
+  autoApproveSales?: boolean;
+  phone?: string;
+  username?: string;
+  status?: 'active' | 'inactive' | 'suspended';
+  suspendedReason?: string;
   createdAt: Timestamp | null;
   updatedAt: Timestamp | null;
 }
@@ -809,6 +825,26 @@ export interface Sale {
   lastEditedReason?: string;
   sourceRecordId?: string;
   reviewFlags?: string[];
+  // Pharmacy-only Sales Approval Workflow, Returns & Office POS fields (optional)
+  approvalStatus?: 'pending_approval' | 'approved' | 'rejected' | 'cancelled';
+  approvalRequired?: boolean;
+  stockDeducted?: boolean;
+  approvedByUid?: string;
+  approvedByName?: string;
+  approvedAtIso?: string;
+  rejectedByUid?: string;
+  rejectedByName?: string;
+  rejectedAtIso?: string;
+  rejectionReason?: string;
+  correctionNote?: string;
+  reviewNotes?: string;
+  refundAmount?: number;
+  refundReason?: string;
+  refundedAtIso?: string;
+  refundedByUid?: string;
+  posOperatorId?: string;
+  posOperatorName?: string;
+  officePosMode?: boolean;
   createdAt: Timestamp | null;
   updatedAt: Timestamp | null;
 }
@@ -1175,6 +1211,25 @@ export interface TenantSettings {
   showOutOfStock?: boolean;
   hiddenExpenseCategories?: string[];
   savingsAccounts?: SavingsAccountConfig[];
+  // Pharmacy-only workflow, roles & Office POS settings (optional)
+  pharmacyApprovalSettings?: {
+    mode: 'all_employees' | 'selected_roles' | 'selected_employees';
+    approvalRequiredRoles: string[];
+    autoApprovedEmployeeIds: string[];
+    allowSelfApproval?: boolean;
+  };
+  pharmacyCustomRoles?: Array<{
+    id: string;
+    name: string;
+    description: string;
+    baseRole: StaffRole;
+    requiresSaleApproval: boolean;
+    permissions: Record<string, boolean>;
+    isSystemPreset?: boolean;
+    updatedAtIso?: string;
+  }>;
+  pharmacyOfficePosEnabled?: boolean;
+  pharmacyOfficePosUpdatedAt?: string;
   updatedAt: Timestamp | null;
 }
 

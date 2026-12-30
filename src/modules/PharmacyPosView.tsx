@@ -6,15 +6,18 @@ import {
   CreditCard,
   Download,
   History,
+  KeyRound,
   Lock,
   Minus,
   Package,
   Plus,
   Printer,
   Search,
+  ShieldCheck,
   ShoppingCart,
   Smartphone,
   Trash2,
+  Unlock,
   User,
   X,
 } from 'lucide-react';
@@ -24,11 +27,21 @@ import {
   printThermalReceiptElement,
   type ThermalReceiptData,
 } from '../components/ThermalReceipt';
-import { recordSale } from '../lib/firestoreService';
+import { auth } from '../lib/firebase';
+import { safeFetchJson } from '../lib/apiClient';
 import { formatDate, formatDateTime, formatMoney, todayIsoDate } from '../lib/format';
 import { downloadSaleReceiptPdf } from '../lib/pdfReceipt';
+import {
+  shouldPharmacySaleRequireApproval,
+  type PharmacyGranularPermissions,
+} from '../lib/pharmacyPermissions';
+import {
+  cancelPendingPharmacySale,
+  createPharmacySale,
+} from '../lib/pharmacyService';
 import type {
   Customer,
+  Employee,
   LineItem,
   PaymentMethod,
   Product,
@@ -49,6 +62,9 @@ interface PharmacyPosViewProps {
   isOwner: boolean;
   canDiscount?: boolean;
   readOnlyReason?: string;
+  employeeRecord?: Employee | null;
+  employees?: Employee[];
+  pharmacyPermissions?: PharmacyGranularPermissions;
   onRefresh: () => Promise<void>;
 }
 
@@ -88,12 +104,23 @@ export function PharmacyPosView({
   isOwner,
   canDiscount = false,
   readOnlyReason,
+  employeeRecord = null,
+  employees = [],
+  pharmacyPermissions,
   onRefresh,
 }: PharmacyPosViewProps) {
   const [activeTab, setActiveTab] = useState<'pos' | 'recent'>('pos');
   const [search, setSearch] = useState('');
   const [categoryFilter, setCategoryFilter] = useState('all');
   const [recentSearch, setRecentSearch] = useState('');
+
+  // Office POS Shared Counter Mode state (optional restricted POS mode)
+  const [officePosUnlocked, setOfficePosUnlocked] = useState(false);
+  const [showOfficePosModal, setShowOfficePosModal] = useState(false);
+  const [officePasswordInput, setOfficePasswordInput] = useState('');
+  const [officeVerifying, setOfficeVerifying] = useState(false);
+  const [posOperatorId, setPosOperatorId] = useState('');
+  const [posOperatorName, setPosOperatorName] = useState('');
 
   // Cart state
   const [cart, setCart] = useState<PosCartItem[]>([]);
@@ -113,7 +140,58 @@ export function PharmacyPosView({
   const [paperWidth, setPaperWidth] = useState<'80mm' | '58mm'>('80mm');
   const receiptRef = useRef<HTMLDivElement | null>(null);
 
-  const allowDiscount = isOwner || canDiscount;
+  const allowDiscount =
+    !officePosUnlocked &&
+    (isOwner || canDiscount || Boolean(pharmacyPermissions?.manageFinancialRecords));
+  const willRequireApproval = useMemo(
+    () =>
+      shouldPharmacySaleRequireApproval({
+        isOwnerOrAdmin: isOwner && !officePosUnlocked,
+        officePosMode: officePosUnlocked,
+        employee: employeeRecord,
+        approvalSettings: settings?.pharmacyApprovalSettings,
+        customRoles: settings?.pharmacyCustomRoles,
+      }),
+    [isOwner, officePosUnlocked, employeeRecord, settings?.pharmacyApprovalSettings, settings?.pharmacyCustomRoles]
+  );
+
+  const handleVerifyOfficePos = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const user = auth.currentUser;
+    if (!user || !officePasswordInput.trim()) return;
+    setOfficeVerifying(true);
+    setBanner(null);
+    try {
+      const idToken = await user.getIdToken();
+      const res = await safeFetchJson<{ verified?: boolean; error?: string }>(
+        '/api/pharmacy/office-pos/verify',
+        {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${idToken}`,
+          },
+          body: JSON.stringify({
+            tenantId: tenant.id,
+            password: officePasswordInput,
+          }),
+        }
+      );
+      if (!res.ok || !res.data?.verified) {
+        setBanner({ type: 'error', text: res.error || res.data?.error || 'Invalid Office POS password.' });
+        return;
+      }
+      setOfficePosUnlocked(true);
+      setShowOfficePosModal(false);
+      setOfficePasswordInput('');
+      setBanner({
+        type: 'success',
+        text: 'Restricted Office POS mode active. Identify the serving employee before recording each sale.',
+      });
+    } finally {
+      setOfficeVerifying(false);
+    }
+  };
 
   const categories = useMemo(() => {
     const set = new Set<string>();
@@ -291,44 +369,102 @@ export function PharmacyPosView({
       return;
     }
 
+    if (officePosUnlocked && !posOperatorName.trim()) {
+      setBanner({
+        type: 'error',
+        text: 'Select or enter the serving employee name/ID before recording a sale in Office POS mode.',
+      });
+      return;
+    }
+
     setSubmitting(true);
     setBanner(null);
     try {
-      const productsMap: Record<string, Product> = {};
-      for (const p of products) productsMap[p.id] = p;
-
       const lineItems: LineItem[] = cart.map((item) => ({
         productId: item.product.id,
         sku: item.product.sku || '',
         name: item.product.name,
         qty: item.quantity,
         unitPrice: item.unitPrice,
-        costPrice: isOwner && productCosts[item.product.id] ? productCosts[item.product.id].buyingPrice : 0,
+        costPrice: 0,
         total: item.quantity * item.unitPrice,
       }));
 
-      const res = await recordSale(tenant.id, {
-        customer: selectedCustomer,
-        customerNameFallback: selectedCustomer?.fullName || walkInName.trim() || 'Walk-in Customer',
-        customerPhone: selectedCustomer?.phone || walkInPhone.trim() || undefined,
+      const customerNameResolved =
+        selectedCustomer?.fullName || walkInName.trim() || 'Walk-in Customer';
+      const customerPhoneResolved = selectedCustomer?.phone || walkInPhone.trim() || undefined;
+      const saleDateVal = todayIsoDate();
+
+      const res = await createPharmacySale({
+        tenant,
+        customerId: selectedCustomer?.id || '',
+        customerName: customerNameResolved,
+        customerPhone: customerPhoneResolved,
         items: lineItems,
-        productsMap,
-        productCostsMap: isOwner ? productCosts : undefined,
-        isOwnerOrAdmin: isOwner,
-        tenantMeta: { id: tenant.id, name: tenant.name, currency: tenant.currency },
+        subtotal: cartSubtotal,
         discount: appliedDiscount,
+        totalAmount: netTotal,
         amountPaid: amountPaidForSale,
         paymentMethod,
         notes: notes.trim(),
-        saleDate: todayIsoDate(),
-        deductStock: true,
+        saleDate: saleDateVal,
+        isOwnerOrAdmin: isOwner && !officePosUnlocked,
+        employee: employeeRecord,
+        approvalSettings: settings?.pharmacyApprovalSettings,
+        customRoles: settings?.pharmacyCustomRoles,
+        productCosts: isOwner && !officePosUnlocked ? productCosts : undefined,
+        officePosMode: officePosUnlocked,
+        posOperatorId: officePosUnlocked ? posOperatorId || undefined : undefined,
+        posOperatorName: officePosUnlocked ? posOperatorName.trim() : undefined,
       });
 
+      const currentUser = auth.currentUser;
+      const syntheticReceiptSale: Sale = {
+        id: res.saleId,
+        tenantId: tenant.id,
+        receiptNumber: res.receiptNumber,
+        customerId: selectedCustomer?.id || '',
+        customerName: customerNameResolved,
+        customerPhone: customerPhoneResolved,
+        items: lineItems,
+        subtotal: cartSubtotal,
+        discount: appliedDiscount,
+        totalAmount: netTotal,
+        amountPaid: amountPaidForSale,
+        balanceDue,
+        costOfGoods: 0,
+        paymentMethod,
+        paymentStatus: balanceDue <= 0 ? 'paid' : amountPaidForSale > 0 ? 'partial' : 'unpaid',
+        status: res.approvalStatus === 'pending_approval' ? 'pending' : 'completed',
+        approvalStatus: res.approvalStatus,
+        approvalRequired: res.approvalStatus === 'pending_approval',
+        stockDeducted: res.approvalStatus === 'approved',
+        soldByUid: currentUser?.uid || '',
+        soldByName:
+          (officePosUnlocked ? posOperatorName.trim() : '') ||
+          currentUser?.displayName ||
+          currentUser?.email ||
+          'Staff',
+        approvedByName:
+          res.approvalStatus === 'approved'
+            ? currentUser?.displayName || currentUser?.email || 'Owner'
+            : undefined,
+        posOperatorName: officePosUnlocked ? posOperatorName.trim() : undefined,
+        officePosMode: officePosUnlocked || undefined,
+        notes: notes.trim(),
+        saleDate: saleDateVal,
+        createdAt: { toDate: () => new Date() } as Sale['createdAt'],
+        updatedAt: { toDate: () => new Date() } as Sale['updatedAt'],
+      };
+
       clearCart();
-      setReceiptSale(res.sale);
+      setReceiptSale(syntheticReceiptSale);
       setBanner({
         type: 'success',
-        text: `Sale ${res.receiptNumber} completed. Stock updated automatically.`,
+        text:
+          res.approvalStatus === 'pending_approval'
+            ? `Sale ${res.receiptNumber} submitted as PENDING APPROVAL. Inventory will be deducted once approved.`
+            : `Sale ${res.receiptNumber} approved & completed. Stock and profit updated.`,
       });
       await onRefresh();
     } catch (err) {
@@ -350,7 +486,8 @@ export function PharmacyPosView({
           (s.receiptNumber || '').toLowerCase().includes(q) ||
           (s.customerName || 'Walk-in Customer').toLowerCase().includes(q) ||
           (s.customerPhone || '').toLowerCase().includes(q) ||
-          (s.soldByName || '').toLowerCase().includes(q)
+          (s.soldByName || '').toLowerCase().includes(q) ||
+          (s.posOperatorName || '').toLowerCase().includes(q)
         );
       })
       .slice(0, 60);
@@ -358,7 +495,12 @@ export function PharmacyPosView({
 
   const buildThermalData = (sale: Sale): ThermalReceiptData => ({
     receiptNumber: sale.receiptNumber,
-    documentTitle: 'PHARMACY SALES RECEIPT',
+    transactionId: sale.id,
+    approvalStatus:
+      sale.approvalStatus || (sale.status === 'cancelled' ? 'cancelled' : 'approved'),
+    approvedByName: sale.approvedByName,
+    rejectionReason: sale.rejectionReason,
+    refundAmount: sale.refundAmount,
     dateTime: formatDateTime(sale.createdAt || sale.saleDate),
     businessName: settings?.senderDisplayName || tenant.name,
     businessTagline: tenant.tagline || 'Licensed Retail Pharmacy',
@@ -370,7 +512,7 @@ export function PharmacyPosView({
     customerName: sale.customerName || 'Walk-in Customer',
     customerPhone: sale.customerPhone,
     customerAddress: sale.customerLocation,
-    cashierName: sale.soldByName,
+    cashierName: sale.posOperatorName || sale.soldByName,
     paymentMethod: sale.paymentMethod,
     items: (sale.items || []).map((i) => ({
       name: i.name,
@@ -400,7 +542,32 @@ export function PharmacyPosView({
         subtitle="Fast retail counter checkout with automatic stock deduction, expiry protection, and standardized thermal receipts."
         icon={<ShoppingCart className="w-4 h-4 text-white" />}
         actions={
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
+            {settings?.pharmacyOfficePosEnabled && (
+              officePosUnlocked ? (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setOfficePosUnlocked(false);
+                    setPosOperatorId('');
+                    setPosOperatorName('');
+                  }}
+                  className="erp-btn-hero-secondary"
+                >
+                  <Lock className="w-4 h-4" />
+                  Exit Office POS
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => setShowOfficePosModal(true)}
+                  className="erp-btn-hero-secondary"
+                >
+                  <KeyRound className="w-4 h-4" />
+                  Office POS Mode
+                </button>
+              )
+            )}
             <button
               type="button"
               onClick={() => setActiveTab('pos')}
@@ -415,11 +582,68 @@ export function PharmacyPosView({
               className={activeTab === 'recent' ? 'erp-btn-hero-primary' : 'erp-btn-hero-secondary'}
             >
               <History className="w-4 h-4" />
-              Recent Sales ({sales.length})
+              Recent & Pending ({sales.length})
             </button>
           </div>
         }
       />
+
+      {/* Approval Workflow / Office POS Status Banner */}
+      <div
+        className={`px-4 py-2.5 rounded-xl border text-xs flex flex-wrap items-center justify-between gap-2 ${
+          officePosUnlocked
+            ? 'bg-indigo-50 dark:bg-indigo-950/40 border-indigo-300 text-indigo-900 dark:text-indigo-200'
+            : willRequireApproval
+              ? 'bg-amber-50 dark:bg-amber-950/30 border-amber-300 text-amber-900 dark:text-amber-200'
+              : 'bg-emerald-50 dark:bg-emerald-950/30 border-emerald-300 text-emerald-900 dark:text-emerald-200'
+        }`}
+      >
+        <div className="flex items-center gap-2">
+          {officePosUnlocked ? (
+            <Unlock className="w-4 h-4 shrink-0" />
+          ) : (
+            <ShieldCheck className="w-4 h-4 shrink-0" />
+          )}
+          <span>
+            {officePosUnlocked
+              ? 'RESTRICTED OFFICE POS MODE — Sales always route to Pending Approval; admin/profit controls are disabled.'
+              : willRequireApproval
+                ? 'Approval Workflow Active: Sales submitted here enter PENDING APPROVAL. Stock is deducted only upon authorized approval.'
+                : 'Auto-Approved Checkout Active: Your sales are confirmed immediately and deduct inventory atomically.'}
+          </span>
+        </div>
+        {officePosUnlocked && (
+          <div className="flex items-center gap-2">
+            <span className="font-bold">Serving Staff *:</span>
+            {employees.length > 0 && (
+              <select
+                value={posOperatorId}
+                onChange={(e) => {
+                  const id = e.target.value;
+                  setPosOperatorId(id);
+                  const found = employees.find((x) => x.userId === id || x.id === id);
+                  if (found) setPosOperatorName(found.fullName);
+                }}
+                className="px-2 py-1 rounded-lg border border-indigo-300 bg-white dark:bg-slate-900 text-xs"
+              >
+                <option value="">Select staff...</option>
+                {employees.map((emp) => (
+                  <option key={emp.id} value={emp.userId}>
+                    {emp.fullName}
+                  </option>
+                ))}
+              </select>
+            )}
+            <input
+              type="text"
+              value={posOperatorName}
+              onChange={(e) => setPosOperatorName(e.target.value)}
+              placeholder="Employee name / ID *"
+              className="px-2.5 py-1 rounded-lg border border-indigo-300 bg-white dark:bg-slate-900 text-xs w-44"
+            />
+          </div>
+        )}
+      </div>
 
       {!canWrite && readOnlyReason && (
         <div className="px-4 py-2.5 rounded-xl bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800 text-xs text-amber-800 dark:text-amber-200">
@@ -853,7 +1077,13 @@ export function PharmacyPosView({
               ) : (
                 <CreditCard className="w-4 h-4" />
               )}
-              {submitting ? 'Completing Sale...' : `Complete Sale · ${formatMoney(netTotal, tenant.currency)}`}
+              {submitting
+                ? willRequireApproval
+                  ? 'Submitting for Approval...'
+                  : 'Completing Sale...'
+                : willRequireApproval
+                  ? `Submit Sale (Pending Approval) · ${formatMoney(netTotal, tenant.currency)}`
+                  : `Complete & Approve Sale · ${formatMoney(netTotal, tenant.currency)}`}
             </button>
           </form>
         </div>
@@ -882,8 +1112,8 @@ export function PharmacyPosView({
                 <tr className="border-b border-slate-200 dark:border-slate-800 text-[11px] font-bold uppercase tracking-wider text-slate-500">
                   <th className="py-3 px-3">Date</th>
                   <th className="py-3 px-3">Receipt #</th>
-                  <th className="py-3 px-3">Customer</th>
-                  <th className="py-3 px-3">Items</th>
+                  <th className="py-3 px-3">Customer / Staff</th>
+                  <th className="py-3 px-3">Approval Status</th>
                   <th className="py-3 px-3">Payment</th>
                   <th className="py-3 px-3 text-right">Total</th>
                   <th className="py-3 px-3 text-right">Receipt</th>
@@ -896,67 +1126,153 @@ export function PharmacyPosView({
                       <ErpEmptyState
                         icon={<History className="w-6 h-6" />}
                         title="No sales recorded yet"
-                        description="Completed POS checkouts will appear here with instant thermal receipt reprinting."
+                        description="Submitted and approved POS checkouts will appear here with instant thermal receipt printing."
                       />
                     </td>
                   </tr>
                 ) : (
-                  recentSalesFiltered.map((s) => (
-                    <tr key={s.id} className="hover:bg-slate-50/70 dark:hover:bg-slate-800/40">
-                      <td className="py-3 px-3 whitespace-nowrap font-mono-num text-xs text-slate-600 dark:text-slate-300">
-                        {formatDate(s.saleDate || s.createdAt)}
-                      </td>
-                      <td className="py-3 px-3 font-mono-num font-bold text-[#132B67] dark:text-sky-300">
-                        {s.receiptNumber}
-                      </td>
-                      <td className="py-3 px-3">
-                        <div className="flex items-center gap-1.5 flex-wrap">
-                          <span className="font-semibold text-slate-900 dark:text-white">
-                            {s.customerName || 'Walk-in Customer'}
-                          </span>
-                          {!s.orderId && !s.customerId && (
-                            <span className="px-1.5 py-0.5 text-[10px] font-bold uppercase rounded bg-teal-50 dark:bg-teal-950/60 text-teal-700 dark:text-teal-300 border border-teal-200/70 dark:border-teal-800">
-                              Walk-in
+                  recentSalesFiltered.map((s) => {
+                    const appStatus =
+                      s.approvalStatus || (s.status === 'cancelled' ? 'cancelled' : 'approved');
+                    return (
+                      <tr key={s.id} className="hover:bg-slate-50/70 dark:hover:bg-slate-800/40">
+                        <td className="py-3 px-3 whitespace-nowrap font-mono-num text-xs text-slate-600 dark:text-slate-300">
+                          {formatDate(s.saleDate || s.createdAt)}
+                        </td>
+                        <td className="py-3 px-3 font-mono-num font-bold text-[#132B67] dark:text-sky-300">
+                          {s.receiptNumber}
+                        </td>
+                        <td className="py-3 px-3">
+                          <div className="flex items-center gap-1.5 flex-wrap">
+                            <span className="font-semibold text-slate-900 dark:text-white">
+                              {s.customerName || 'Walk-in Customer'}
                             </span>
+                            <span className="text-[11px] text-slate-500">
+                              ({(s.items || []).length} item)
+                            </span>
+                          </div>
+                          <div className="text-[11px] text-slate-500">
+                            {s.posOperatorName || s.soldByName}
+                          </div>
+                        </td>
+                        <td className="py-3 px-3">
+                          <span
+                            className={`inline-block px-2 py-0.5 text-[10px] font-bold uppercase rounded border ${
+                              appStatus === 'pending_approval'
+                                ? 'bg-amber-100 text-amber-800 border-amber-300'
+                                : appStatus === 'rejected'
+                                  ? 'bg-rose-100 text-rose-800 border-rose-300'
+                                  : appStatus === 'cancelled'
+                                    ? 'bg-slate-200 text-slate-700 border-slate-300'
+                                    : 'bg-emerald-100 text-emerald-800 border-emerald-300'
+                            }`}
+                          >
+                            {appStatus.replace('_', ' ')}
+                          </span>
+                          {s.rejectionReason && (
+                            <div className="text-[10px] text-rose-600 font-medium mt-0.5 max-w-[200px]">
+                              Reason: {s.rejectionReason}
+                            </div>
                           )}
-                        </div>
-                        <div className="text-[11px] text-slate-500">{s.soldByName}</div>
-                      </td>
-                      <td className="py-3 px-3 text-xs text-slate-600 dark:text-slate-300">
-                        {(s.items || []).length} item(s)
-                      </td>
-                      <td className="py-3 px-3 capitalize text-xs">
-                        {(s.paymentMethod || 'cash').replace('_', ' ')}
-                      </td>
-                      <td className="py-3 px-3 text-right font-mono-num font-bold text-slate-900 dark:text-white">
-                        {formatMoney(s.totalAmount, tenant.currency)}
-                      </td>
-                      <td className="py-3 px-3 text-right whitespace-nowrap">
-                        <div className="inline-flex items-center gap-1.5">
-                          <button
-                            type="button"
-                            onClick={() => setReceiptSale(s)}
-                            className="inline-flex items-center gap-1 px-2.5 py-1.5 text-[11px] font-semibold text-[#132B67] dark:text-sky-300 bg-sky-50 dark:bg-sky-950/60 hover:bg-sky-100 rounded-lg"
-                          >
-                            <Printer className="w-3.5 h-3.5" />
-                            Receipt
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => downloadSaleReceiptPdf(s, tenant, settings, s.customerPhone)}
-                            className="p-1.5 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 rounded-lg"
-                            title="Download Thermal PDF"
-                          >
-                            <Download className="w-3.5 h-3.5" />
-                          </button>
-                        </div>
-                      </td>
-                    </tr>
-                  ))
+                          {s.correctionNote && appStatus === 'pending_approval' && (
+                            <div className="text-[10px] text-amber-700 font-medium mt-0.5 max-w-[200px]">
+                              Correction: {s.correctionNote}
+                            </div>
+                          )}
+                        </td>
+                        <td className="py-3 px-3 capitalize text-xs">
+                          {(s.paymentMethod || 'cash').replace('_', ' ')}
+                        </td>
+                        <td className="py-3 px-3 text-right font-mono-num font-bold text-slate-900 dark:text-white">
+                          {formatMoney(s.totalAmount, tenant.currency)}
+                        </td>
+                        <td className="py-3 px-3 text-right whitespace-nowrap">
+                          <div className="inline-flex items-center gap-1.5">
+                            <button
+                              type="button"
+                              onClick={() => setReceiptSale(s)}
+                              className="inline-flex items-center gap-1 px-2.5 py-1.5 text-[11px] font-semibold text-[#132B67] dark:text-sky-300 bg-sky-50 dark:bg-sky-950/60 hover:bg-sky-100 rounded-lg"
+                            >
+                              <Printer className="w-3.5 h-3.5" />
+                              Receipt
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => downloadSaleReceiptPdf(s, tenant, settings, s.customerPhone)}
+                              className="p-1.5 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 rounded-lg"
+                              title="Download Thermal PDF"
+                            >
+                              <Download className="w-3.5 h-3.5" />
+                            </button>
+                            {appStatus === 'pending_approval' &&
+                              (isOwner || pharmacyPermissions?.cancelPendingSales) && (
+                                <button
+                                  type="button"
+                                  onClick={async () => {
+                                    await cancelPendingPharmacySale(tenant.id, s.id, 'Cancelled from POS');
+                                    await onRefresh();
+                                  }}
+                                  className="px-2 py-1 text-[10px] font-bold text-rose-600 border border-rose-200 rounded-lg hover:bg-rose-50"
+                                >
+                                  Cancel
+                                </button>
+                              )}
+                          </div>
+                        </td>
+                      </tr>
+                    );
+                  })
                 )}
               </tbody>
             </table>
           </div>
+        </div>
+      )}
+
+      {/* Office POS Shared Password Unlock Modal */}
+      {showOfficePosModal && (
+        <div className="fixed inset-0 z-50 bg-slate-900/70 backdrop-blur-xs flex items-center justify-center p-4">
+          <form
+            onSubmit={handleVerifyOfficePos}
+            className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-2xl w-full max-w-sm p-5 space-y-4"
+          >
+            <div className="flex items-center justify-between">
+              <h3 className="text-sm font-bold text-slate-900 dark:text-white flex items-center gap-1.5">
+                <KeyRound className="w-4 h-4 text-[#132B67]" />
+                Unlock Restricted Office POS
+              </h3>
+              <button type="button" onClick={() => setShowOfficePosModal(false)}>
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <p className="text-xs text-slate-500">
+              Enter the shared Office POS password configured by the Pharmacy Owner. This unlocks restricted counter POS only (no profit, costs, or admin access).
+            </p>
+            <input
+              type="password"
+              required
+              value={officePasswordInput}
+              onChange={(e) => setOfficePasswordInput(e.target.value)}
+              placeholder="Office POS Password"
+              className="w-full px-3 py-2 text-xs rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900"
+            />
+            <div className="flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setShowOfficePosModal(false)}
+                className="px-3.5 py-2 rounded-xl border border-slate-300 text-xs font-semibold"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                disabled={officeVerifying}
+                className="px-4 py-2 rounded-xl bg-[#132B67] text-white text-xs font-bold"
+              >
+                {officeVerifying ? 'Verifying...' : 'Unlock POS'}
+              </button>
+            </div>
+          </form>
         </div>
       )}
 

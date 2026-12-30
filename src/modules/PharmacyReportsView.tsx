@@ -10,12 +10,18 @@ import {
 } from 'lucide-react';
 import { ErpEmptyState, ErpPageHero, ErpStatCard } from '../components/ErpUi';
 import { downloadCsv, formatDate, formatMoney, todayIsoDate } from '../lib/format';
+import {
+  computePharmacyProfitReport,
+  isConfirmedPharmacySale,
+} from '../lib/pharmacyProfitEngine';
+import type { PharmacyGranularPermissions } from '../lib/pharmacyPermissions';
 import type {
   CustomerOrder,
   Expense,
   Product,
   ProductCost,
   Sale,
+  SaleFinancial,
   StockMovement,
   Tenant,
 } from '../types/erp';
@@ -29,6 +35,8 @@ interface PharmacyReportsViewProps {
   expenses: Expense[];
   movements: StockMovement[];
   isOwner: boolean;
+  saleFinancials?: SaleFinancial[];
+  pharmacyPermissions?: PharmacyGranularPermissions;
 }
 
 type ReportKey =
@@ -40,7 +48,8 @@ type ReportKey =
   | 'top_selling'
   | 'profit_loss'
   | 'annual_profit_loss'
-  | 'stock_balance';
+  | 'stock_balance'
+  | 'employee_performance';
 
 type PeriodPreset = 'today' | 'week' | 'month' | 'year' | 'custom';
 
@@ -80,9 +89,10 @@ const REPORT_LIST: Array<{ id: ReportKey; label: string; description: string }> 
   { id: 'product_performance', label: 'Product Performance Report', description: 'Units sold, revenue, and margin breakdown by medicine' },
   { id: 'dormant_stock', label: 'Dormant Stock Report', description: 'In-stock medicines with zero units sold in the selected period' },
   { id: 'top_selling', label: 'Top Selling Report', description: 'Best-performing medicines ranked by revenue and volume' },
-  { id: 'profit_loss', label: 'Profit and Loss Report', description: 'Revenue, Cost of Goods Sold, Operating Expenses, and Net Profit' },
-  { id: 'annual_profit_loss', label: 'Annual Profit and Loss Report', description: '12-month Jan–Dec profit & loss summary for the selected year' },
+  { id: 'profit_loss', label: 'Profit and Loss Report', description: 'Confirmed Revenue, COGS (WAC), Operating Expenses, and Net Profit' },
+  { id: 'annual_profit_loss', label: 'Annual Profit and Loss Report', description: '12-month Jan–Dec confirmed profit & loss summary for the selected year' },
   { id: 'stock_balance', label: 'Stock Balance Report', description: 'Live stock quantities, movement totals, and inventory valuation' },
+  { id: 'employee_performance', label: 'Employee Performance Report', description: 'Confirmed sales, pending/rejected counts, and revenue per Pharmacy employee' },
 ];
 
 const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
@@ -96,7 +106,19 @@ export function PharmacyReportsView({
   expenses,
   movements,
   isOwner,
+  saleFinancials = [],
+  pharmacyPermissions,
 }: PharmacyReportsViewProps) {
+  const canSeeProfit = Boolean(
+    isOwner || pharmacyPermissions?.viewProfit || pharmacyPermissions?.viewProfitReports
+  );
+  const canSeeCosts = Boolean(
+    isOwner ||
+      pharmacyPermissions?.viewPurchaseCosts ||
+      pharmacyPermissions?.viewFinancialPurchaseCosts ||
+      canSeeProfit
+  );
+
   const [activeReport, setActiveReport] = useState<ReportKey>('sales');
   const [preset, setPreset] = useState<PeriodPreset>('month');
   const [customStart, setCustomStart] = useState(`${todayIsoDate().slice(0, 7)}-01`);
@@ -110,14 +132,30 @@ export function PharmacyReportsView({
 
   const inRange = (iso: string) => Boolean(iso && iso >= start && iso <= end);
 
+  // STRICT CONFIRMATION GATE: exclude pending_approval, rejected, and cancelled Pharmacy sales
   const activeSales = useMemo(
-    () => sales.filter((s) => s.status !== 'cancelled'),
+    () => sales.filter((s) => isConfirmedPharmacySale(s)),
     [sales]
   );
 
   const periodSales = useMemo(
     () => activeSales.filter((s) => inRange(toIsoDateStr(s.saleDate || s.createdAt))),
     [activeSales, start, end]
+  );
+
+  const authoritativeProfitReport = useMemo(
+    () =>
+      computePharmacyProfitReport({
+        sales,
+        saleFinancials,
+        expenses,
+        products,
+        productCosts,
+        movements,
+        fromDate: start,
+        toDate: end,
+      }),
+    [sales, saleFinancials, expenses, products, productCosts, movements, start, end]
   );
 
   const periodOnlineSales = useMemo(
@@ -178,31 +216,21 @@ export function PharmacyReportsView({
       .sort((a, b) => b.stockQuantity * b.sellingPrice - a.stockQuantity * a.sellingPrice);
   }, [products, productPerf]);
 
-  // Period P&L
+  // Period P&L (sourced directly from authoritative deduplicated Pharmacy Profit Engine)
   const pnl = useMemo(() => {
-    const revenue = periodSales.reduce((sum, s) => sum + (s.totalAmount || 0), 0);
-    let cogs = 0;
-    for (const s of periodSales) {
-      for (const it of s.items || []) {
-        cogs += getItemCost(it.productId, it.costPrice) * it.qty;
-      }
-    }
-    const grossProfit = revenue - cogs;
-    const operatingExpenses = periodExpenses.reduce((sum, e) => sum + (e.amount || 0), 0);
-    const netProfit = grossProfit - operatingExpenses;
-    const expenseByCat = new Map<string, number>();
-    for (const e of periodExpenses) {
-      expenseByCat.set(e.category, (expenseByCat.get(e.category) || 0) + e.amount);
-    }
+    const s = authoritativeProfitReport.summary;
     return {
-      revenue,
-      cogs,
-      grossProfit,
-      operatingExpenses,
-      netProfit,
-      expenseBreakdown: Array.from(expenseByCat.entries()).sort((a, b) => b[1] - a[1]),
+      revenue: s.confirmedSalesRevenue,
+      cogs: s.totalCogs,
+      grossProfit: s.grossProfit,
+      operatingExpenses: s.totalExpenses,
+      netProfit: s.netProfit,
+      profitMarginPct: s.profitMarginPct,
+      expenseBreakdown: authoritativeProfitReport.expenseByCategory.map(
+        (e) => [e.category, e.amount] as [string, number]
+      ),
     };
-  }, [periodSales, periodExpenses, productCosts]);
+  }, [authoritativeProfitReport]);
 
   // Annual P&L (12 months for selectedYear)
   const annualRows = useMemo(() => {
@@ -377,13 +405,25 @@ export function PharmacyReportsView({
       case 'stock_balance':
         return {
           title: 'Stock_Balance_Report',
-          headers: isOwner
+          headers: canSeeCosts
             ? ['Medicine', 'SKU', 'Stock In', 'Stock Out', 'Current Qty', 'Buying Value', 'Retail Value']
             : ['Medicine', 'SKU', 'Stock In', 'Stock Out', 'Current Qty', 'Retail Value'],
           rows: stockBalanceRows.map((r) =>
-            isOwner
+            canSeeCosts
               ? [r.product.name, r.product.sku, r.qtyIn, r.qtyOut, r.product.stockQuantity, r.costValue, r.retailValue]
               : [r.product.name, r.product.sku, r.qtyIn, r.qtyOut, r.product.stockQuantity, r.retailValue]
+          ),
+        };
+      case 'employee_performance':
+        return {
+          title: 'Employee_Performance_Report',
+          headers: canSeeProfit
+            ? ['Employee', 'Confirmed Sales', 'Pending', 'Rejected', 'Confirmed Revenue', 'Confirmed Profit', 'Avg Sale']
+            : ['Employee', 'Confirmed Sales', 'Pending', 'Rejected', 'Confirmed Revenue', 'Avg Sale'],
+          rows: authoritativeProfitReport.employeePerformance.map((e) =>
+            canSeeProfit
+              ? [e.employeeName, e.confirmedCount, e.pendingCount, e.rejectedCount, e.confirmedRevenue, e.confirmedProfit, e.averageSaleValue]
+              : [e.employeeName, e.confirmedCount, e.pendingCount, e.rejectedCount, e.confirmedRevenue, e.averageSaleValue]
           ),
         };
     }
@@ -498,9 +538,11 @@ export function PharmacyReportsView({
         </div>
       </div>
 
-      {/* 9-Report Selector */}
+      {/* Report Selector (Profit reports strictly restricted to authorized roles) */}
       <div className="flex flex-wrap gap-2 no-print">
-        {REPORT_LIST.map((r) => (
+        {REPORT_LIST.filter(
+          (r) => canSeeProfit || (r.id !== 'profit_loss' && r.id !== 'annual_profit_loss')
+        ).map((r) => (
           <button
             key={r.id}
             type="button"
@@ -1073,6 +1115,53 @@ export function PharmacyReportsView({
                 </tbody>
               </table>
             </div>
+          </div>
+        )}
+        {/* 10. EMPLOYEE PERFORMANCE REPORT */}
+        {activeReport === 'employee_performance' && (
+          <div className="overflow-x-auto">
+            {authoritativeProfitReport.employeePerformance.length === 0 ? (
+              <ErpEmptyState
+                icon={<BarChart3 className="w-6 h-6" />}
+                title="No employee sales data in this period"
+                description="Confirmed, pending, and rejected Pharmacy employee sales will appear here."
+              />
+            ) : (
+              <table className="w-full text-left border-collapse text-xs">
+                <thead>
+                  <tr className="border-b border-slate-200 dark:border-slate-800 text-[10px] font-bold uppercase text-slate-500">
+                    <th className="py-2.5 px-3">Employee</th>
+                    <th className="py-2.5 px-3 text-right">Confirmed</th>
+                    <th className="py-2.5 px-3 text-right">Pending</th>
+                    <th className="py-2.5 px-3 text-right">Rejected</th>
+                    <th className="py-2.5 px-3 text-right">Confirmed Revenue</th>
+                    {canSeeProfit && <th className="py-2.5 px-3 text-right">Confirmed Profit</th>}
+                    <th className="py-2.5 px-3 text-right">Average Sale</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                  {authoritativeProfitReport.employeePerformance.map((emp) => (
+                    <tr key={emp.employeeUid}>
+                      <td className="py-2.5 px-3 font-semibold text-slate-900 dark:text-white">{emp.employeeName}</td>
+                      <td className="py-2.5 px-3 text-right font-mono-num text-emerald-700 font-bold">{emp.confirmedCount}</td>
+                      <td className="py-2.5 px-3 text-right font-mono-num text-amber-600">{emp.pendingCount}</td>
+                      <td className="py-2.5 px-3 text-right font-mono-num text-rose-600">{emp.rejectedCount}</td>
+                      <td className="py-2.5 px-3 text-right font-mono-num font-bold">
+                        {formatMoney(emp.confirmedRevenue, tenant.currency)}
+                      </td>
+                      {canSeeProfit && (
+                        <td className="py-2.5 px-3 text-right font-mono-num font-bold text-emerald-700 dark:text-emerald-400">
+                          {formatMoney(emp.confirmedProfit, tenant.currency)}
+                        </td>
+                      )}
+                      <td className="py-2.5 px-3 text-right font-mono-num text-slate-500">
+                        {formatMoney(emp.averageSaleValue, tenant.currency)}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            )}
           </div>
         )}
       </div>

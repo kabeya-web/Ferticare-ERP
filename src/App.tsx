@@ -10,6 +10,7 @@ import {
   ChevronDown,
   ChevronLeft,
   ChevronRight,
+  ClipboardCheck,
   ClipboardList,
   Clock,
   CreditCard,
@@ -50,6 +51,7 @@ import {
   Truck,
   User,
   UserCheck,
+  Users,
   Wallet,
   X,
 } from 'lucide-react';
@@ -135,6 +137,11 @@ import { PharmacyCatalogueView } from './modules/PharmacyCatalogueView';
 import { PharmacyPosView } from './modules/PharmacyPosView';
 import { PharmacyInventoryView } from './modules/PharmacyInventoryView';
 import { PharmacyReportsView } from './modules/PharmacyReportsView';
+import { PharmacyApprovalsView } from './modules/PharmacyApprovalsView';
+import { PharmacyStaffRolesView } from './modules/PharmacyStaffRolesView';
+import { PharmacySmsView } from './modules/PharmacySmsView';
+import { resolvePharmacyPermissions } from './lib/pharmacyPermissions';
+import { isPendingPharmacySale } from './lib/pharmacyProfitEngine';
 import { SupportHelpCenterView } from './modules/SupportHelpCenterView';
 import { PatientsClinicView } from './modules/PatientsClinicView';
 import { LabRadiologyView } from './modules/LabRadiologyView';
@@ -250,9 +257,12 @@ export type ShopModuleId =
   | 'pharmacy_dispensing'
   | 'pharmacy_home'
   | 'pharmacy_pos'
+  | 'pharmacy_approvals'
   | 'pharmacy_catalogue'
   | 'pharmacy_inventory'
   | 'pharmacy_reports'
+  | 'pharmacy_staff'
+  | 'pharmacy_sms'
   | 'support_center'
   | 'patients_clinic'
   | 'laboratory'
@@ -654,9 +664,40 @@ export default function App() {
       const safe = <T,>(promise: Promise<T>, fallback: T): Promise<T> =>
         promise.catch(() => fallback);
 
+      const isPharmacyTenant = isRetailPharmacyTenant(tenant);
+      const pharmacyPermsForFetch = isPharmacyTenant
+        ? resolvePharmacyPermissions({
+            isOwnerOrAdmin: canViewAdminFinancials,
+            employee: employeeRecord,
+            customRoles: settings?.pharmacyCustomRoles,
+          })
+        : null;
+
       const canReadSavings = canViewAdminFinancials || Boolean(permissions.canManageSavings);
       const canReadSuppliers = canViewAdminFinancials || Boolean(permissions.canManageSuppliers);
-      const canReadAudit = canViewAdminFinancials || Boolean(permissions.canViewAuditTrail);
+      const canReadAudit =
+        canViewAdminFinancials ||
+        Boolean(permissions.canViewAuditTrail) ||
+        Boolean(pharmacyPermsForFetch?.viewEmployees) ||
+        Boolean(pharmacyPermsForFetch?.approveSales) ||
+        Boolean(pharmacyPermsForFetch?.viewFinancialReports);
+      const canReadProductCosts =
+        canViewAdminFinancials ||
+        Boolean(pharmacyPermsForFetch?.viewPurchaseCosts) ||
+        Boolean(pharmacyPermsForFetch?.viewFinancialPurchaseCosts) ||
+        Boolean(pharmacyPermsForFetch?.viewProfit) ||
+        Boolean(pharmacyPermsForFetch?.viewProfitReports);
+      const canReadSaleFinancials =
+        canViewAdminFinancials ||
+        Boolean(pharmacyPermsForFetch?.viewProfit) ||
+        Boolean(pharmacyPermsForFetch?.viewProfitReports) ||
+        Boolean(pharmacyPermsForFetch?.viewFinancialReports);
+      const canReadEmployees =
+        canViewAdminFinancials ||
+        Boolean(pharmacyPermsForFetch?.viewEmployees) ||
+        Boolean(pharmacyPermsForFetch?.managePermissions) ||
+        Boolean(pharmacyPermsForFetch?.approveSales) ||
+        Boolean(pharmacyPermsForFetch?.accessPos);
 
       const [
         st,
@@ -695,12 +736,12 @@ export default function App() {
         safe(fetchTenantSettings(tenant.id), null),
         safe(fetchSmsConfig(tenant.id), null),
         safe(listProducts(tenant.id), []),
-        // Admin-only split collections: NEVER queried by staff!
-        canViewAdminFinancials ? safe(listProductCosts(tenant.id), []) : Promise.resolve([]),
+        // Admin-only split collections (or Pharmacy staff explicitly granted cost/profit visibility)
+        canReadProductCosts ? safe(listProductCosts(tenant.id), []) : Promise.resolve([]),
         safe(listStockMovements(tenant.id), []),
         safe(listCustomers(tenant.id), []),
         safe(listSales(tenant.id), []),
-        canViewAdminFinancials ? safe(listSaleFinancials(tenant.id), []) : Promise.resolve([]),
+        canReadSaleFinancials ? safe(listSaleFinancials(tenant.id), []) : Promise.resolve([]),
         safe(listExpenses(tenant.id), []),
         safe(listDebts(tenant.id), []),
         safe(listDebtPayments(tenant.id), []),
@@ -715,7 +756,7 @@ export default function App() {
         safe(listNoPurchaseFollowUps(tenant.id), []),
         safe(listBillingDocuments(tenant.id), []),
         safe(listSmsCampaigns(tenant.id), []),
-        canViewAdminFinancials ? safe(listEmployees(tenant.id), []) : Promise.resolve([]),
+        canReadEmployees ? safe(listEmployees(tenant.id), []) : Promise.resolve([]),
         isTenantOwner ? safe(listStaffInvitesForOwner(firebaseUser.uid, tenant.id), []) : Promise.resolve([]),
         safe(listCommunications(tenant.id), []),
         safe(listMessageTemplates(tenant.id), []),
@@ -883,7 +924,7 @@ export default function App() {
     } finally {
       setLoadingTenantData(false);
     }
-  }, [tenant, firebaseUser, canViewAdminFinancials, isTenantOwner, permissions.canManageSavings, permissions.canManageSuppliers, permissions.canViewAuditTrail]);
+  }, [tenant, firebaseUser, canViewAdminFinancials, isTenantOwner, employeeRecord, settings?.pharmacyCustomRoles, permissions.canManageSavings, permissions.canManageSuppliers, permissions.canViewAuditTrail]);
 
   useEffect(() => {
     if (tenant && mode === 'shop') {
@@ -974,7 +1015,37 @@ export default function App() {
 
   const isRetailPharmacy = isRetailPharmacyTenant(tenant);
 
-  // Strict route guard: Retail Pharmacy workspaces can ONLY render the 13 dedicated Pharmacy modules.
+  const pharmacyPermissions = useMemo(
+    () =>
+      resolvePharmacyPermissions({
+        isOwnerOrAdmin: canViewAdminFinancials,
+        employee: employeeRecord,
+        customRoles: settings?.pharmacyCustomRoles,
+      }),
+    [canViewAdminFinancials, employeeRecord, settings?.pharmacyCustomRoles]
+  );
+
+  const pharmacyPendingApprovalsCount = useMemo(
+    () => (isRetailPharmacy ? sales.filter((s) => isPendingPharmacySale(s)).length : 0),
+    [isRetailPharmacy, sales]
+  );
+
+  const pharmacyOpenDebtsCount = useMemo(
+    () => (isRetailPharmacy ? debts.filter((d) => d.status !== 'settled' && (d.balance || 0) > 0).length : 0),
+    [isRetailPharmacy, debts]
+  );
+
+  const pharmacyFailedSmsCount = useMemo(
+    () =>
+      isRetailPharmacy
+        ? communications.filter(
+            (c) => c.channel === 'sms' && (c.status === 'failed' || c.status === 'rejected')
+          ).length
+        : 0,
+    [isRetailPharmacy, communications]
+  );
+
+  // Strict route guard: Retail Pharmacy workspaces can ONLY render the dedicated Pharmacy modules.
   useEffect(() => {
     if (mode === 'shop' && tenant && isRetailPharmacy && !PHARMACY_ALLOWED_TABS_SET.has(activeTab)) {
       setActiveTab(sanitizePharmacyTab(activeTab));
@@ -982,7 +1053,10 @@ export default function App() {
   }, [mode, tenant, isRetailPharmacy, activeTab]);
 
   const totalAlertCount = isRetailPharmacy
-    ? pendingOrdersCount + (lowStockCount > 0 ? 1 : 0)
+    ? pendingOrdersCount +
+      pharmacyPendingApprovalsCount +
+      pharmacyFailedSmsCount +
+      (lowStockCount > 0 ? 1 : 0)
     : pendingOrdersCount + overdueFollowUpsCount + (lowStockCount > 0 ? 1 : 0);
 
   const productCostsMap = useMemo(() => {
@@ -993,9 +1067,10 @@ export default function App() {
     return m;
   }, [productCosts]);
 
-  // Grouped Sidebar Menu — Dedicated 13-Item Retail Pharmacy Workspace vs Full Supplements/Multi-Industry Menu
+  // Grouped Sidebar Menu — Dedicated Retail Pharmacy Workspace vs Full Supplements/Multi-Industry Menu
   const navGroups = useMemo<NavGroupConfig[]>(() => {
     if (isRetailPharmacy) {
+      const p = pharmacyPermissions;
       const pharmacyGroups: NavGroupConfig[] = [
         {
           id: 'pharmacy_workspace',
@@ -1009,58 +1084,147 @@ export default function App() {
             },
             {
               id: 'dashboard',
-              label: pick('Dashibodi', 'Dashboard'),
+              label: pick('Dashibodi & Faida', 'Dashboard & Profit'),
               icon: <LayoutGrid className="w-[18px] h-[18px] shrink-0" />,
-              visible: canViewAdminFinancials || Boolean(permissions.canViewDashboard ?? true),
+              visible: canViewAdminFinancials || p.accessPharmacyDashboard || p.viewProfit,
             },
             {
               id: 'pharmacy_pos',
               label: 'POS',
               icon: <ShoppingCart className="w-[18px] h-[18px] shrink-0" />,
-              visible: canViewAdminFinancials || permissions.canManageSales,
+              visible: canViewAdminFinancials || p.accessPos || p.createSales || permissions.canManageSales,
+            },
+            {
+              id: 'pharmacy_approvals',
+              label: pick('Uthibitisho & Risiti', 'Approvals & Receipts'),
+              icon: <ClipboardCheck className="w-[18px] h-[18px] shrink-0" />,
+              visible:
+                canViewAdminFinancials ||
+                p.approveSales ||
+                p.viewAllSales ||
+                p.viewOwnSales ||
+                p.printReceipts ||
+                p.reprintReceipts,
+              badge: pharmacyPendingApprovalsCount || undefined,
             },
             {
               id: 'invoices',
               label: pick('Proforma', 'Proforma'),
               icon: <FileText className="w-[18px] h-[18px] shrink-0" />,
-              visible: canViewAdminFinancials || permissions.canManageSales,
+              visible:
+                canViewAdminFinancials ||
+                p.accessProformaInvoices ||
+                p.createSales ||
+                permissions.canManageSales,
             },
             {
               id: 'pharmacy_catalogue',
               label: pick('Katalogi ya Dawa', 'Catalogue Management'),
               icon: <Layers className="w-[18px] h-[18px] shrink-0" />,
-              visible: canViewAdminFinancials || permissions.canManageInventory || permissions.canManageSales,
+              visible:
+                canViewAdminFinancials ||
+                p.viewCatalogue ||
+                p.addProducts ||
+                p.editProducts ||
+                permissions.canManageInventory,
             },
             {
               id: 'customers',
               label: pick('Wateja', 'Customers'),
               icon: <User className="w-[18px] h-[18px] shrink-0" />,
-              visible: canViewAdminFinancials || permissions.canManageCustomers || permissions.canManageSales,
+              visible:
+                canViewAdminFinancials ||
+                p.viewCustomers ||
+                p.registerCustomers ||
+                p.editCustomers ||
+                permissions.canManageCustomers,
+            },
+            {
+              id: 'debts',
+              label: pick('Madeni ya Wateja', 'Customer Debts'),
+              icon: <Wallet className="w-[18px] h-[18px] shrink-0" />,
+              visible:
+                canViewAdminFinancials ||
+                p.viewDebts ||
+                p.manageDebtPayments ||
+                permissions.canManageDebts,
+              badge: pharmacyOpenDebtsCount || undefined,
             },
             {
               id: 'pharmacy_inventory',
               label: pick('Usimamizi wa Stoo', 'Inventory Management'),
               icon: <Package className="w-[18px] h-[18px] shrink-0" />,
-              visible: canViewAdminFinancials || permissions.canManageInventory,
+              visible:
+                canViewAdminFinancials ||
+                p.manageStock ||
+                p.adjustStock ||
+                p.viewStockMovements ||
+                p.viewLowStockAlerts ||
+                permissions.canManageInventory,
+              badge: lowStockCount || undefined,
             },
             {
               id: 'orders',
               label: pick('Oda za Mtandaoni', 'Online Orders'),
               icon: <ClipboardList className="w-[18px] h-[18px] shrink-0" />,
-              visible: canViewAdminFinancials || Boolean(permissions.canManageOrders) || permissions.canManageSales,
+              visible:
+                canViewAdminFinancials ||
+                p.accessOnlineOrders ||
+                Boolean(permissions.canManageOrders) ||
+                permissions.canManageSales,
               badge: pendingOrdersCount || undefined,
             },
             {
               id: 'pharmacy_reports',
               label: pick('Ripoti', 'Reports'),
               icon: <BarChart3 className="w-[18px] h-[18px] shrink-0" />,
-              visible: canViewAdminFinancials || permissions.canViewReports,
+              visible:
+                canViewAdminFinancials ||
+                p.viewDailySalesReports ||
+                p.viewMonthlySalesReports ||
+                p.viewProfitReports ||
+                p.viewInventoryReports ||
+                p.viewEmployeePerformanceReports ||
+                permissions.canViewReports,
             },
             {
               id: 'expenses',
               label: pick('Matumizi', 'Track Expenses'),
               icon: <Receipt className="w-[18px] h-[18px] shrink-0" />,
-              visible: canViewAdminFinancials || permissions.canManageExpenses,
+              visible:
+                canViewAdminFinancials ||
+                p.viewExpenses ||
+                p.recordExpenses ||
+                p.editExpenses ||
+                permissions.canManageExpenses,
+            },
+            {
+              id: 'pharmacy_staff',
+              label: pick('Wafanyakazi & Ruhusa', 'Staff & Roles'),
+              icon: <Users className="w-[18px] h-[18px] shrink-0" />,
+              visible:
+                canViewAdminFinancials ||
+                p.viewEmployees ||
+                p.registerEmployees ||
+                p.editEmployees ||
+                p.assignRoles ||
+                p.managePermissions ||
+                p.activateDeactivateEmployees ||
+                p.viewEmployeePerformanceReports,
+            },
+            {
+              id: 'pharmacy_sms',
+              label: pick('Ujumbe (NextSMS)', 'NextSMS Center'),
+              icon: <MessageSquare className="w-[18px] h-[18px] shrink-0" />,
+              visible:
+                canViewAdminFinancials ||
+                p.accessSms ||
+                p.sendIndividualSms ||
+                p.sendBulkSms ||
+                p.manageSmsTemplates ||
+                p.viewSmsHistory ||
+                p.viewSmsReports,
+              badge: pharmacyFailedSmsCount || undefined,
             },
             {
               id: 'support_center',
@@ -1072,13 +1236,13 @@ export default function App() {
               id: 'subscription',
               label: pick('Malipo na Usajili', 'Billing and Subscription'),
               icon: <CreditCard className="w-[18px] h-[18px] shrink-0" />,
-              visible: true,
+              visible: canViewAdminFinancials || p.managePharmacySettings,
             },
             {
               id: 'settings',
               label: pick('Mipangilio', 'Settings'),
               icon: <Settings className="w-[18px] h-[18px] shrink-0" />,
-              visible: canViewAdminFinancials,
+              visible: canViewAdminFinancials || p.managePharmacySettings,
             },
           ],
         },
@@ -1350,6 +1514,11 @@ export default function App() {
     tenant,
     canViewAdminFinancials,
     permissions,
+    pharmacyPermissions,
+    pharmacyPendingApprovalsCount,
+    pharmacyOpenDebtsCount,
+    pharmacyFailedSmsCount,
+    lowStockCount,
     pendingOrdersCount,
     overdueFollowUpsCount,
     prescriptions,
@@ -2736,10 +2905,18 @@ export default function App() {
                     mode="home"
                     tenant={tenant}
                     sales={sales}
+                    saleFinancials={saleFinancials}
+                    productCosts={productCostsMap}
+                    movements={movements}
                     orders={orders}
                     products={products}
                     customers={customers}
                     expenses={expenses}
+                    debts={debts}
+                    communications={communications}
+                    employees={employees}
+                    pharmacyPermissions={pharmacyPermissions}
+                    isOwnerOrAdmin={canViewAdminFinancials}
                     onNavigate={(tab) => handleNavigate(tab as ShopModuleId)}
                   />
                 )}
@@ -2749,10 +2926,18 @@ export default function App() {
                     mode="dashboard"
                     tenant={tenant}
                     sales={sales}
+                    saleFinancials={saleFinancials}
+                    productCosts={productCostsMap}
+                    movements={movements}
                     orders={orders}
                     products={products}
                     customers={customers}
                     expenses={expenses}
+                    debts={debts}
+                    communications={communications}
+                    employees={employees}
+                    pharmacyPermissions={pharmacyPermissions}
+                    isOwnerOrAdmin={canViewAdminFinancials}
                     onNavigate={(tab) => handleNavigate(tab as ShopModuleId)}
                   />
                 )}
@@ -2909,14 +3094,19 @@ export default function App() {
                   />
                 )}
 
-                {!isRetailPharmacy && activeTab === 'debts' && (
+                {activeTab === 'debts' && (
                   <DebtsView
                     tenant={tenant}
                     customers={customers}
                     sales={sales}
                     debts={debts}
                     debtPayments={debtPayments}
-                    canWrite={!isSubscriptionExpired && (canViewAdminFinancials || permissions.canManageDebts)}
+                    canWrite={
+                      !isSubscriptionExpired &&
+                      (canViewAdminFinancials ||
+                        permissions.canManageDebts ||
+                        (isRetailPharmacy && pharmacyPermissions.manageDebtPayments))
+                    }
                     readOnlyReason={readOnlyReason}
                     onRefresh={loadTenantData}
                     onSendReminder={(debt) => {
@@ -2927,7 +3117,7 @@ export default function App() {
                         category: 'debt_reminder',
                         message: `Hello ${debt.customerName}, friendly reminder from ${tenant.name}: your outstanding balance is ${tenant.currency} ${debt.balance.toLocaleString()}. Thank you for your continued trust.`,
                       });
-                      setActiveTab('communications');
+                      setActiveTab(isRetailPharmacy ? 'pharmacy_sms' : 'communications');
                     }}
                   />
                 )}
@@ -3226,10 +3416,33 @@ export default function App() {
                     productCosts={productCostsMap}
                     customers={customers}
                     sales={sales}
-                    canWrite={!isSubscriptionExpired && (canViewAdminFinancials || permissions.canManageSales)}
+                    canWrite={
+                      !isSubscriptionExpired &&
+                      (canViewAdminFinancials ||
+                        pharmacyPermissions.accessPos ||
+                        pharmacyPermissions.createSales ||
+                        permissions.canManageSales)
+                    }
                     isOwner={canViewAdminFinancials}
-                    canDiscount={canViewAdminFinancials}
+                    canDiscount={canViewAdminFinancials || pharmacyPermissions.manageFinancialRecords}
                     readOnlyReason={readOnlyReason}
+                    employeeRecord={employeeRecord}
+                    employees={employees}
+                    pharmacyPermissions={pharmacyPermissions}
+                    onRefresh={loadTenantData}
+                  />
+                )}
+
+                {activeTab === 'pharmacy_approvals' && isRetailPharmacy && (
+                  <PharmacyApprovalsView
+                    tenant={tenant}
+                    settings={settings}
+                    sales={sales}
+                    employees={employees}
+                    productCosts={productCostsMap}
+                    currentUid={firebaseUser?.uid || ''}
+                    isOwnerOrAdmin={canViewAdminFinancials}
+                    permissions={pharmacyPermissions}
                     onRefresh={loadTenantData}
                   />
                 )}
@@ -3239,8 +3452,14 @@ export default function App() {
                     tenant={tenant}
                     products={products}
                     productCosts={productCosts}
-                    canWrite={!isSubscriptionExpired && (canViewAdminFinancials || permissions.canManageInventory)}
-                    isOwner={canViewAdminFinancials}
+                    canWrite={
+                      !isSubscriptionExpired &&
+                      (canViewAdminFinancials ||
+                        pharmacyPermissions.addProducts ||
+                        pharmacyPermissions.editProducts ||
+                        permissions.canManageInventory)
+                    }
+                    isOwner={canViewAdminFinancials || pharmacyPermissions.viewPurchaseCosts}
                     readOnlyReason={readOnlyReason}
                     onRefresh={loadTenantData}
                   />
@@ -3254,8 +3473,14 @@ export default function App() {
                     movements={movements}
                     suppliers={suppliers}
                     purchaseOrders={pharmacyPOs}
-                    canWrite={!isSubscriptionExpired && (canViewAdminFinancials || permissions.canManageInventory)}
-                    isOwner={canViewAdminFinancials}
+                    canWrite={
+                      !isSubscriptionExpired &&
+                      (canViewAdminFinancials ||
+                        pharmacyPermissions.manageStock ||
+                        pharmacyPermissions.adjustStock ||
+                        permissions.canManageInventory)
+                    }
+                    isOwner={canViewAdminFinancials || pharmacyPermissions.viewPurchaseCosts}
                     readOnlyReason={readOnlyReason}
                     onRefresh={loadTenantData}
                   />
@@ -3267,10 +3492,47 @@ export default function App() {
                     products={products}
                     productCosts={productCostsMap}
                     sales={sales}
+                    saleFinancials={saleFinancials}
                     orders={orders}
                     expenses={expenses}
                     movements={movements}
                     isOwner={canViewAdminFinancials}
+                    pharmacyPermissions={pharmacyPermissions}
+                  />
+                )}
+
+                {activeTab === 'pharmacy_staff' && isRetailPharmacy && (
+                  <PharmacyStaffRolesView
+                    tenant={tenant}
+                    settings={settings}
+                    employees={employees}
+                    invites={invites}
+                    sales={sales}
+                    saleFinancials={saleFinancials}
+                    expenses={expenses}
+                    products={products}
+                    productCosts={productCostsMap}
+                    auditLogs={auditLogs}
+                    isOwnerOrAdmin={canViewAdminFinancials}
+                    permissions={pharmacyPermissions}
+                    onRefresh={loadTenantData}
+                  />
+                )}
+
+                {activeTab === 'pharmacy_sms' && isRetailPharmacy && (
+                  <PharmacySmsView
+                    tenant={tenant}
+                    smsConfig={smsConfig}
+                    platformSettings={platformSettings}
+                    customers={customers}
+                    sales={sales}
+                    debts={debts}
+                    communications={communications}
+                    smsCampaigns={smsCampaigns}
+                    templates={templates}
+                    isOwnerOrAdmin={canViewAdminFinancials}
+                    permissions={pharmacyPermissions}
+                    onRefresh={loadTenantData}
                   />
                 )}
 

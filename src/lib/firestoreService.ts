@@ -3407,6 +3407,12 @@ export async function createStaffInvite(
     branchName?: string;
     expiresAtDate?: string;
     permissions: StaffPermissions;
+    pharmacyPermissions?: Record<string, boolean>;
+    customRoleId?: string;
+    customRoleName?: string;
+    autoApproveSales?: boolean;
+    phone?: string;
+    username?: string;
   }
 ): Promise<string> {
   const user = auth.currentUser;
@@ -3464,6 +3470,12 @@ export async function createStaffInvite(
       canManageInpatient: Boolean(input.permissions.canManageInpatient),
       canManageInsurance: Boolean(input.permissions.canManageInsurance),
       canManageMedicalCatalogue: Boolean(input.permissions.canManageMedicalCatalogue),
+      ...(input.pharmacyPermissions ? { pharmacyPermissions: input.pharmacyPermissions } : {}),
+      ...(input.customRoleId?.trim() ? { customRoleId: clampStr(input.customRoleId.trim(), FIELD_LIMITS.ID_MAX) } : {}),
+      ...(input.customRoleName?.trim() ? { customRoleName: clampStr(input.customRoleName.trim(), FIELD_LIMITS.NAME_MAX) } : {}),
+      ...(typeof input.autoApproveSales === 'boolean' ? { autoApproveSales: input.autoApproveSales } : {}),
+      ...(input.phone?.trim() ? { phone: clampStr(input.phone.trim(), FIELD_LIMITS.PHONE_MAX) } : {}),
+      ...(input.username?.trim() ? { username: clampStr(input.username.trim(), 64) } : {}),
       status: 'pending',
       expiresAt: expiresAtTs,
       expiresAtIso,
@@ -3814,6 +3826,13 @@ export async function claimStaffInvite(inviteId: string): Promise<{
         canManageDebts: Boolean(invite.canManageDebts),
         canViewReports: Boolean(invite.canViewReports),
         isActive: true,
+        ...(invite.pharmacyPermissions ? { pharmacyPermissions: invite.pharmacyPermissions } : {}),
+        ...(invite.customRoleId ? { customRoleId: invite.customRoleId } : {}),
+        ...(invite.customRoleName ? { customRoleName: invite.customRoleName } : {}),
+        ...(typeof invite.autoApproveSales === 'boolean' ? { autoApproveSales: invite.autoApproveSales } : {}),
+        ...(invite.phone ? { phone: invite.phone } : {}),
+        ...(invite.username ? { username: invite.username } : {}),
+        status: 'active',
         createdAt: empSnap.exists() ? empSnap.data().createdAt : serverTimestamp(),
         updatedAt: serverTimestamp(),
       };

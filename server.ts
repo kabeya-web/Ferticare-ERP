@@ -1407,6 +1407,28 @@ export function createApiApp(): express.Express {
         return;
       }
 
+      // Pharmacy-only granular SMS permission enforcement (non-Pharmacy tenants keep existing behavior untouched)
+      if (tenant && tenant.businessType === 'pharmacy' && tenant.ownerId !== caller.uid && !(await isCallerDatabaseAdmin(caller))) {
+        const empDoc = await fetchFirestoreDocAsUser(`tenants/${tenantId}/employees/${caller.uid}`, caller.token).catch(() => null);
+        const gp = empDoc && typeof empDoc.pharmacyPermissions === 'object' && empDoc.pharmacyPermissions !== null
+          ? (empDoc.pharmacyPermissions as Record<string, unknown>)
+          : null;
+        const canSendSingle = Boolean(
+          empDoc?.isActive === true &&
+          (gp ? gp.sendIndividualSms === true : empDoc?.canManageSms === true)
+        );
+        if (!canSendSingle) {
+          res.status(403).json({
+            success: false,
+            sent: false,
+            status: 'rejected',
+            errorCode: 'PHARMACY_SMS_FORBIDDEN',
+            error: 'Your Pharmacy role does not include permission to send individual SMS messages.',
+          });
+          return;
+        }
+      }
+
       const creds = await resolveShopSmsCredentials(tenantId, caller.token);
       if (!creds.config.sendingEnabled) {
         res.status(400).json({
@@ -1563,6 +1585,26 @@ export function createApiApp(): express.Express {
           error: 'Shop subscription is expired or suspended. Renew your plan to dispatch SMS campaigns.',
         });
         return;
+      }
+
+      // Pharmacy-only granular bulk SMS permission enforcement
+      if (tenant && tenant.businessType === 'pharmacy' && tenant.ownerId !== caller.uid && !(await isCallerDatabaseAdmin(caller))) {
+        const empDoc = await fetchFirestoreDocAsUser(`tenants/${tenantId}/employees/${caller.uid}`, caller.token).catch(() => null);
+        const gp = empDoc && typeof empDoc.pharmacyPermissions === 'object' && empDoc.pharmacyPermissions !== null
+          ? (empDoc.pharmacyPermissions as Record<string, unknown>)
+          : null;
+        const canSendBulk = Boolean(
+          empDoc?.isActive === true &&
+          (gp ? gp.sendBulkSms === true : empDoc?.canManageSms === true)
+        );
+        if (!canSendBulk) {
+          res.status(403).json({
+            success: false,
+            errorCode: 'PHARMACY_BULK_SMS_FORBIDDEN',
+            error: 'Your Pharmacy role does not include permission to send bulk SMS campaigns.',
+          });
+          return;
+        }
       }
 
       const creds = await resolveShopSmsCredentials(tenantId, caller.token);
@@ -5569,6 +5611,399 @@ ${JSON.stringify(compactCustomers)}`;
           errorCode: 'FIRESTORE_PERMISSION_DENIED',
           error: `Database security rules rejected the payment review (${msg.replace('FIRESTORE_PERMISSION_DENIED: ', '')}).`,
         });
+        return;
+      }
+      res.status(500).json({ success: false, error: msg });
+    }
+  });
+
+  // =========================================================
+  // PHARMACY-ONLY BACKEND ROUTES: OFFICE POS PASSWORD & ADMIN OVERSIGHT
+  // =========================================================
+
+  function hashOfficePosPassword(password: string): string {
+    const salt = crypto.randomBytes(16).toString('hex');
+    const derived = crypto.scryptSync(password, salt, 64).toString('hex');
+    return `scrypt:${salt}:${derived}`;
+  }
+
+  function verifyOfficePosPasswordHash(password: string, stored: string): boolean {
+    const parts = stored.split(':');
+    if (parts.length !== 3 || parts[0] !== 'scrypt') return false;
+    const [, salt, hexHash] = parts;
+    if (!salt || !hexHash) return false;
+    const expected = Buffer.from(hexHash, 'hex');
+    const actual = crypto.scryptSync(password, salt, expected.length);
+    return expected.length === actual.length && crypto.timingSafeEqual(expected, actual);
+  }
+
+  // Configure, rotate, or revoke Pharmacy Office Access Password (Owner / System Admin ONLY)
+  app.post('/api/pharmacy/office-pos/configure', async (req: Request, res: Response) => {
+    try {
+      const caller = await verifyFirebaseBearer(req);
+      if (!caller.emailVerified) {
+        res.status(403).json({ success: false, error: 'Verified account required.' });
+        return;
+      }
+
+      const { tenantId, enabled, password } = req.body as {
+        tenantId?: unknown;
+        enabled?: unknown;
+        password?: unknown;
+      };
+
+      if (typeof tenantId !== 'string' || !VALID_ID_REGEX.test(tenantId)) {
+        res.status(400).json({ success: false, error: 'Invalid tenant identifier.' });
+        return;
+      }
+
+      const tenant = await fetchFirestoreDocAsUser(`tenants/${tenantId}`, caller.token);
+      if (!tenant) {
+        res.status(404).json({ success: false, error: 'Pharmacy tenant not found.' });
+        return;
+      }
+      if (tenant.businessType !== 'pharmacy') {
+        res.status(400).json({ success: false, error: 'Office POS access password is available exclusively for Pharmacy workspaces.' });
+        return;
+      }
+      const isAdminCaller = await isCallerDatabaseAdmin(caller);
+      if (tenant.ownerId !== caller.uid && !isAdminCaller) {
+        res.status(403).json({ success: false, error: 'Only the Pharmacy Shop Owner or System Admin can configure the Office Access Password.' });
+        return;
+      }
+
+      const enableFlag = Boolean(enabled);
+      const nowIso = new Date().toISOString();
+
+      if (enableFlag) {
+        const cleanPass = typeof password === 'string' ? password.trim() : '';
+        if (cleanPass.length < 6 || cleanPass.length > 64) {
+          res.status(400).json({ success: false, error: 'Office Access Password must be between 6 and 64 characters.' });
+          return;
+        }
+        const hashed = hashOfficePosPassword(cleanPass);
+        const encrypted = encryptSecret(hashed);
+        await commitFirestoreDocAsUser(
+          `tenants/${tenantId}/smsSecrets/office_pos`,
+          {
+            provider: 'pharmacy_office_pos',
+            ciphertext: encrypted.ciphertext,
+            iv: encrypted.iv,
+            tag: encrypted.tag,
+            updatedBy: caller.uid,
+          },
+          ['updatedAt'],
+          caller.token
+        );
+      } else {
+        // Revoke by overwriting secret with a random unmatchable value so any prior password immediately fails
+        const revoked = encryptSecret(`revoked:${crypto.randomBytes(24).toString('hex')}`);
+        await commitFirestoreDocAsUser(
+          `tenants/${tenantId}/smsSecrets/office_pos`,
+          {
+            provider: 'pharmacy_office_pos',
+            ciphertext: revoked.ciphertext,
+            iv: revoked.iv,
+            tag: revoked.tag,
+            updatedBy: caller.uid,
+          },
+          ['updatedAt'],
+          caller.token
+        );
+      }
+
+      const existingSettings = (await fetchFirestoreDocAsUser(`tenants/${tenantId}/settings/default`, caller.token)) || {};
+      const mergedSettings: Record<string, unknown> = {
+        tenantId,
+        whatsappProvider: String(existingSettings.whatsappProvider || 'wa_me_direct'),
+        whatsappPhoneNumberId: String(existingSettings.whatsappPhoneNumberId || ''),
+        whatsappBusinessAccountId: String(existingSettings.whatsappBusinessAccountId || ''),
+        senderDisplayName: String(existingSettings.senderDisplayName || ''),
+        receiptFooter: String(existingSettings.receiptFooter || 'Thank you for choosing our pharmacy!'),
+        defaultTaxRate: Number(existingSettings.defaultTaxRate) || 0,
+        followUpDays: Number.isInteger(existingSettings.followUpDays) ? existingSettings.followUpDays : 14,
+        ...(typeof existingSettings.showOutOfStock === 'boolean' ? { showOutOfStock: existingSettings.showOutOfStock } : {}),
+        ...(Array.isArray(existingSettings.hiddenExpenseCategories) ? { hiddenExpenseCategories: existingSettings.hiddenExpenseCategories } : {}),
+        ...(Array.isArray(existingSettings.savingsAccounts) && existingSettings.savingsAccounts.length === 3 ? { savingsAccounts: existingSettings.savingsAccounts } : {}),
+        ...(existingSettings.pharmacyApprovalSettings ? { pharmacyApprovalSettings: existingSettings.pharmacyApprovalSettings } : {}),
+        ...(Array.isArray(existingSettings.pharmacyCustomRoles) ? { pharmacyCustomRoles: existingSettings.pharmacyCustomRoles } : {}),
+        pharmacyOfficePosEnabled: enableFlag,
+        pharmacyOfficePosUpdatedAt: nowIso,
+      };
+      await commitFirestoreDocAsUser(`tenants/${tenantId}/settings/default`, mergedSettings, ['updatedAt'], caller.token);
+
+      const auditId = `aud_opos_${Date.now()}_${crypto.randomBytes(2).toString('hex')}`;
+      await commitFirestoreDocAsUser(
+        `tenants/${tenantId}/auditLogs/${auditId}`,
+        {
+          tenantId,
+          actorUid: caller.uid,
+          actorEmail: (caller.email || '').slice(0, 200),
+          actorName: (caller.email || 'Owner').slice(0, 120),
+          action: enableFlag ? 'PHARMACY_OFFICE_POS_ENABLED' : 'PHARMACY_OFFICE_POS_REVOKED',
+          entityType: 'settings',
+          entityId: 'office_pos',
+          summary: enableFlag
+            ? 'Configured/rotated Pharmacy Office POS shared access password'
+            : 'Revoked Pharmacy Office POS shared access password',
+        },
+        ['createdAt'],
+        caller.token
+      ).catch(() => {});
+
+      res.json({
+        success: true,
+        enabled: enableFlag,
+        updatedAt: nowIso,
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Unable to update Office POS settings.';
+      if (msg === 'UNAUTHENTICATED') {
+        res.status(401).json({ success: false, error: 'Authentication required.' });
+        return;
+      }
+      if (msg === 'FORBIDDEN') {
+        res.status(403).json({ success: false, error: 'Insufficient permissions.' });
+        return;
+      }
+      res.status(500).json({ success: false, error: msg });
+    }
+  });
+
+  // Verify Pharmacy Office Access Password (Restricted POS UI unlock ONLY — never grants admin/financial privileges!)
+  app.post('/api/pharmacy/office-pos/verify', async (req: Request, res: Response) => {
+    try {
+      const caller = await verifyFirebaseBearer(req);
+      if (!caller.emailVerified) {
+        res.status(403).json({ success: false, error: 'Verified account required.' });
+        return;
+      }
+
+      const { tenantId, password } = req.body as { tenantId?: unknown; password?: unknown };
+      if (typeof tenantId !== 'string' || !VALID_ID_REGEX.test(tenantId)) {
+        res.status(400).json({ success: false, error: 'Invalid tenant identifier.' });
+        return;
+      }
+      const cleanPass = typeof password === 'string' ? password.trim() : '';
+      if (!cleanPass || cleanPass.length > 64) {
+        res.status(400).json({ success: false, error: 'Enter the Office Access Password.' });
+        return;
+      }
+
+      const tenant = await fetchFirestoreDocAsUser(`tenants/${tenantId}`, caller.token);
+      if (!tenant || tenant.businessType !== 'pharmacy') {
+        res.status(403).json({ success: false, error: 'Restricted to authorized Pharmacy workspaces.' });
+        return;
+      }
+
+      const settingsDoc = await fetchFirestoreDocAsUser(`tenants/${tenantId}/settings/default`, caller.token);
+      if (!settingsDoc || settingsDoc.pharmacyOfficePosEnabled !== true) {
+        res.status(403).json({ success: false, error: 'Office POS shared access is currently disabled by the Pharmacy Owner.' });
+        return;
+      }
+
+      const secretDoc = await fetchFirestoreDocAsUser(`tenants/${tenantId}/smsSecrets/office_pos`, caller.token);
+      if (!secretDoc) {
+        res.status(403).json({ success: false, error: 'Office POS password has not been configured.' });
+        return;
+      }
+
+      const storedHash = decryptSecret(secretDoc);
+      const valid = verifyOfficePosPasswordHash(cleanPass, storedHash);
+      if (!valid) {
+        res.status(401).json({ success: false, verified: false, error: 'Incorrect Office Access Password.' });
+        return;
+      }
+
+      res.json({
+        success: true,
+        verified: true,
+        mode: 'restricted_pharmacy_pos',
+        privileges: {
+          canViewProfit: false,
+          canViewPurchaseCosts: false,
+          canApproveSales: false,
+          requiresEmployeeIdentification: true,
+        },
+        unlockedAt: new Date().toISOString(),
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Unable to verify Office POS password.';
+      if (msg === 'UNAUTHENTICATED') {
+        res.status(401).json({ success: false, error: 'Authentication required.' });
+        return;
+      }
+      if (msg === 'FORBIDDEN') {
+        res.status(403).json({ success: false, error: 'Not authorized for this Pharmacy.' });
+        return;
+      }
+      res.status(500).json({ success: false, error: msg });
+    }
+  });
+
+  // System Admin ONLY: Consolidated Pharmacy Oversight API (read-only across Pharmacy tenants)
+  app.get('/api/admin/pharmacy-overview', async (req: Request, res: Response) => {
+    try {
+      const caller = await verifyFirebaseBearer(req);
+      const isAdminCaller = await isCallerDatabaseAdmin(caller);
+      if (!isAdminCaller) {
+        res.status(403).json({ success: false, error: 'System Admin privileges required.' });
+        return;
+      }
+      const listCol = async (colPath: string, pageSize = 200): Promise<Array<Record<string, unknown>>> =>
+        fetchFirestoreCollectionAsUser(colPath, caller.token, pageSize).catch(() => []);
+
+      const allTenants = await listCol('tenants', 200);
+      const pharmacies = allTenants.filter((t) => t.businessType === 'pharmacy');
+      const filterTenantId = typeof req.query.tenantId === 'string' && VALID_ID_REGEX.test(req.query.tenantId)
+        ? req.query.tenantId
+        : '';
+
+      const targetPharmacies = filterTenantId
+        ? pharmacies.filter((p) => p.id === filterTenantId)
+        : pharmacies;
+
+      const perPharmacy = await Promise.all(
+        targetPharmacies.map(async (p) => {
+          const tid = String(p.id);
+          const [emps, sls, fins, exps, comms, smsCfg] = await Promise.all([
+            listCol(`tenants/${tid}/employees`, 100),
+            listCol(`tenants/${tid}/sales`, 300),
+            listCol(`tenants/${tid}/saleFinancials`, 300),
+            listCol(`tenants/${tid}/expenses`, 300),
+            listCol(`tenants/${tid}/communications`, 200),
+            fetchFirestoreDocAsUser(`tenants/${tid}/smsConfig/default`, caller.token).catch(() => null),
+          ]);
+
+          const finBySale: Record<string, Record<string, unknown>> = {};
+          for (const f of fins) finBySale[String(f.saleId || f.id)] = f;
+
+          let confirmedRevenue = 0;
+          let totalCogs = 0;
+          let confirmedCount = 0;
+          let pendingCount = 0;
+          let rejectedCount = 0;
+          let pendingValue = 0;
+
+          for (const s of sls) {
+            const st = String(s.status || '');
+            const ap = String(s.approvalStatus || '');
+            if (ap === 'rejected') {
+              rejectedCount += 1;
+              continue;
+            }
+            if (st === 'cancelled' || ap === 'cancelled') continue;
+            if (ap === 'pending_approval') {
+              pendingCount += 1;
+              pendingValue += Math.max(0, Number(s.totalAmount) || 0);
+              continue;
+            }
+            confirmedCount += 1;
+            const gross = Math.max(0, Number(s.totalAmount) || 0);
+            const refund = Math.min(gross, Math.max(0, Number(s.refundAmount) || 0));
+            const net = Math.max(0, gross - refund);
+            const ratio = gross > 0 ? net / gross : 0;
+            const f = finBySale[String(s.id)];
+            const cogs = f ? Math.max(0, (Number(f.totalCost) || 0) * ratio) : Math.max(0, (Number(s.costOfGoods) || 0) * ratio);
+            confirmedRevenue += net;
+            totalCogs += cogs;
+          }
+
+          let totalExpenses = 0;
+          for (const e of exps) {
+            if (String(e.status || '') !== 'voided') {
+              totalExpenses += Math.max(0, Number(e.amount) || 0);
+            }
+          }
+
+          const grossProfit = confirmedRevenue - totalCogs;
+          const netProfit = grossProfit - totalExpenses;
+          const profitMarginPct = confirmedRevenue > 0 ? (netProfit / confirmedRevenue) * 100 : 0;
+
+          const smsLogs = comms.filter((c) => c.channel === 'sms');
+          const smsFailed = smsLogs.filter((c) => c.status === 'failed' || c.status === 'rejected').length;
+
+          return {
+            tenantId: tid,
+            name: String(p.name || ''),
+            ownerName: String(p.ownerName || ''),
+            ownerEmail: String(p.ownerEmail || p.email || ''),
+            currency: String(p.currency || 'TZS'),
+            subscriptionStatus: String(p.subscriptionStatus || 'trial'),
+            employeeCount: emps.length,
+            activeEmployees: emps.filter((e) => e.isActive === true).length,
+            employees: emps.map((e) => ({
+              id: String(e.id),
+              fullName: String(e.fullName || ''),
+              email: String(e.email || ''),
+              role: String(e.customRoleName || e.role || ''),
+              isActive: Boolean(e.isActive),
+              autoApproveSales: Boolean(e.autoApproveSales),
+            })),
+            confirmedSalesCount: confirmedCount,
+            pendingApprovalsCount: pendingCount,
+            pendingApprovalsValue: pendingValue,
+            rejectedSalesCount: rejectedCount,
+            confirmedRevenue,
+            totalCogs,
+            grossProfit,
+            totalExpenses,
+            netProfit,
+            profitMarginPct,
+            smsSentCount: smsLogs.length,
+            smsFailedCount: smsFailed,
+            smsConfigured: Boolean(smsCfg?.hasToken || smsCfg?.usePlatformService),
+            smsBalance: String(smsCfg?.lastBalance || ''),
+          };
+        })
+      );
+
+      const consolidated = perPharmacy.reduce(
+        (acc, row) => ({
+          pharmacyCount: acc.pharmacyCount + 1,
+          totalEmployees: acc.totalEmployees + row.employeeCount,
+          confirmedSalesCount: acc.confirmedSalesCount + row.confirmedSalesCount,
+          pendingApprovalsCount: acc.pendingApprovalsCount + row.pendingApprovalsCount,
+          rejectedSalesCount: acc.rejectedSalesCount + row.rejectedSalesCount,
+          confirmedRevenue: acc.confirmedRevenue + row.confirmedRevenue,
+          totalCogs: acc.totalCogs + row.totalCogs,
+          grossProfit: acc.grossProfit + row.grossProfit,
+          totalExpenses: acc.totalExpenses + row.totalExpenses,
+          netProfit: acc.netProfit + row.netProfit,
+          smsSentCount: acc.smsSentCount + row.smsSentCount,
+          smsFailedCount: acc.smsFailedCount + row.smsFailedCount,
+        }),
+        {
+          pharmacyCount: 0,
+          totalEmployees: 0,
+          confirmedSalesCount: 0,
+          pendingApprovalsCount: 0,
+          rejectedSalesCount: 0,
+          confirmedRevenue: 0,
+          totalCogs: 0,
+          grossProfit: 0,
+          totalExpenses: 0,
+          netProfit: 0,
+          smsSentCount: 0,
+          smsFailedCount: 0,
+        }
+      );
+
+      res.json({
+        success: true,
+        consolidated: {
+          ...consolidated,
+          profitMarginPct:
+            consolidated.confirmedRevenue > 0
+              ? (consolidated.netProfit / consolidated.confirmedRevenue) * 100
+              : 0,
+        },
+        pharmacies: perPharmacy,
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Unable to load Pharmacy oversight report.';
+      if (msg === 'UNAUTHENTICATED') {
+        res.status(401).json({ success: false, error: 'Authentication required.' });
         return;
       }
       res.status(500).json({ success: false, error: msg });
