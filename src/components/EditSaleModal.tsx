@@ -93,7 +93,7 @@ export const EditSaleModal: React.FC<EditSaleModalProps> = ({
     return map;
   }, [customers]);
 
-  // Seed initial line items with known owner buying costs from saleFinancial or productCosts
+  // Seed initial line items cleanly with explicit concrete fields (never blind-spreading legacy undefined keys)
   const [items, setItems] = useState<LineItem[]>(() =>
     (sale.items || []).map((item) => {
       const finCost = saleFinancial?.itemCosts?.find((ic) => ic.productId === item.productId)?.unitCost;
@@ -102,13 +102,22 @@ export const EditSaleModal: React.FC<EditSaleModalProps> = ({
         (item.productId ? productCosts[item.productId] : undefined) ??
         (item.productId ? productsMap[item.productId]?.purchasePrice : undefined) ??
         0;
-      return {
-        ...item,
-        qty: Math.max(1, Number(item.qty) || 1),
-        unitPrice: Math.max(0, Number(item.unitPrice) || 0),
-        total: Math.max(0, (Number(item.qty) || 1) * (Number(item.unitPrice) || 0)),
-        costPrice: Math.max(0, Number(fallbackCost) || 0),
+      const qty = Math.max(1, Number.isFinite(Number(item.qty)) && Number(item.qty) > 0 ? Number(item.qty) : 1);
+      const unitPrice = Math.max(0, Number.isFinite(Number(item.unitPrice)) ? Number(item.unitPrice) : 0);
+      const costPrice = Math.max(0, Number.isFinite(Number(fallbackCost)) ? Number(fallbackCost) : 0);
+      const cleanItem: LineItem = {
+        productId: item.productId || 'custom_item',
+        sku: item.sku || 'CUSTOM',
+        name: item.name || 'Item',
+        qty,
+        unitPrice,
+        total: qty * unitPrice,
+        costPrice,
       };
+      if (typeof item.requiresPrescription === 'boolean') {
+        cleanItem.requiresPrescription = item.requiresPrescription;
+      }
+      return cleanItem;
     })
   );
 
@@ -126,6 +135,7 @@ export const EditSaleModal: React.FC<EditSaleModalProps> = ({
   const [fulfilmentType, setFulfilmentType] = useState<'collection' | 'delivery'>(
     sale.fulfilmentType || 'collection'
   );
+  const [fulfilmentTouched, setFulfilmentTouched] = useState(false);
   const [deliveryInfo, setDeliveryInfo] = useState(sale.deliveryInfo || '');
   const [notes, setNotes] = useState(sale.notes || '');
   const [editReason, setEditReason] = useState('');
@@ -283,10 +293,37 @@ export const EditSaleModal: React.FC<EditSaleModalProps> = ({
       setErrorMsg('Please keep at least one item in the sale.');
       return;
     }
+    if (items.some((item) => !item.name.trim() || !Number.isFinite(item.qty) || item.qty < 1 || !Number.isFinite(item.unitPrice) || item.unitPrice < 0)) {
+      setErrorMsg('Every line item must have a valid name, quantity (>= 1), and non-negative unit price.');
+      return;
+    }
     if (editReason.trim().length < 3) {
       setErrorMsg('Please enter a clear edit reason (at least 3 characters) for the audit trail.');
       return;
     }
+
+    const parsedDirectCost = Number(directCost);
+    const parsedAddPay = Number(additionalPayAmount);
+    const parsedOverridePaid = Number(overridePaidInput);
+    if (!Number.isFinite(parsedDirectCost) || parsedDirectCost < 0) {
+      setErrorMsg('Direct cost must be a valid non-negative number.');
+      return;
+    }
+    if (paymentMode === 'add_payment' && additionalPayAmount.trim() !== '' && (!Number.isFinite(parsedAddPay) || parsedAddPay < 0)) {
+      setErrorMsg('Additional payment must be a valid non-negative number.');
+      return;
+    }
+    if (paymentMode === 'override_paid' && (!Number.isFinite(parsedOverridePaid) || parsedOverridePaid < 0)) {
+      setErrorMsg('Corrected confirmed payment must be a valid non-negative number.');
+      return;
+    }
+
+    // Preserve unchanged optional fields rather than overwriting legacy sales with default empty values
+    const shouldSendFulfilment = fulfilmentTouched || Boolean(sale.fulfilmentType);
+    const trimmedDeliveryInfo = deliveryInfo.trim();
+    const shouldSendDeliveryInfo =
+      trimmedDeliveryInfo !== (sale.deliveryInfo || '').trim() ||
+      (sale.deliveryInfo !== undefined && sale.deliveryInfo !== '');
 
     setSaving(true);
     try {
@@ -303,13 +340,19 @@ export const EditSaleModal: React.FC<EditSaleModalProps> = ({
           discount: discountNum,
           vatMode,
           vatRate: vatRateNum,
-          directCost: Math.max(0, Number(directCost) || 0),
-          amountPaid: paymentMode === 'override_paid' ? Math.max(0, Number(overridePaidInput) || 0) : undefined,
-          overrideConfirmedPaid: paymentMode === 'override_paid',
+          directCost: Math.max(0, parsedDirectCost || 0),
+          ...(paymentMode === 'override_paid'
+            ? {
+                amountPaid: Math.max(0, parsedOverridePaid || 0),
+                overrideConfirmedPaid: true,
+              }
+            : {
+                overrideConfirmedPaid: false,
+              }),
           additionalPayment:
-            paymentMode === 'add_payment' && Number(additionalPayAmount) > 0
+            paymentMode === 'add_payment' && parsedAddPay > 0
               ? {
-                  amount: Math.max(0, Number(additionalPayAmount) || 0),
+                  amount: Math.max(0, parsedAddPay),
                   method: additionalPayMethod,
                   reference: additionalPayRef.trim() || `Add-on ${nextReceiptPreview}`,
                   date: todayIsoDate(),
@@ -317,8 +360,8 @@ export const EditSaleModal: React.FC<EditSaleModalProps> = ({
               : null,
           paymentMethod,
           status,
-          fulfilmentType,
-          deliveryInfo: deliveryInfo.trim(),
+          ...(shouldSendFulfilment ? { fulfilmentType } : {}),
+          ...(shouldSendDeliveryInfo ? { deliveryInfo: trimmedDeliveryInfo } : {}),
           notes: notes.trim(),
           editReason: editReason.trim(),
         },
@@ -490,7 +533,10 @@ export const EditSaleModal: React.FC<EditSaleModalProps> = ({
                   <label className="block text-xs font-semibold text-slate-700 mb-1">Fulfilment</label>
                   <select
                     value={fulfilmentType}
-                    onChange={(e) => setFulfilmentType(e.target.value as 'collection' | 'delivery')}
+                    onChange={(e) => {
+                      setFulfilmentType(e.target.value as 'collection' | 'delivery');
+                      setFulfilmentTouched(true);
+                    }}
                     className="w-full px-3 py-2 text-sm bg-white border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-emerald-500"
                   >
                     <option value="collection">In-Shop Collection</option>
@@ -498,8 +544,20 @@ export const EditSaleModal: React.FC<EditSaleModalProps> = ({
                   </select>
                 </div>
               </div>
+              {fulfilmentType === 'delivery' && (
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1">Delivery Address / Rider Info</label>
+                  <input
+                    type="text"
+                    value={deliveryInfo}
+                    onChange={(e) => setDeliveryInfo(e.target.value)}
+                    placeholder="Delivery landmark, rider name or contact"
+                    className="w-full px-3 py-2 text-sm bg-white border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-emerald-500"
+                  />
+                </div>
+              )}
               <div>
-                <label className="block text-xs font-semibold text-slate-700 mb-1">Delivery Info / Notes</label>
+                <label className="block text-xs font-semibold text-slate-700 mb-1">Receipt Notes</label>
                 <input
                   type="text"
                   value={notes}

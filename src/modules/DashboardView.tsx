@@ -258,10 +258,11 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
 
     for (const f of followUps) {
       let effStatus: FollowUpStatus = f.status;
-      if (
+      if (f.status === 'moved_to_customers' || Boolean(f.movedToCustomerAt)) {
+        effStatus = 'moved_to_customers';
+      } else if (
         f.status !== 'completed' &&
         f.status !== 'no_further_action' &&
-        f.status !== 'moved_to_customers' &&
         f.status !== 'contacted' &&
         f.status !== 'interested' &&
         f.dueDate
@@ -270,7 +271,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
         else if (f.dueDate === todayStr) effStatus = 'due_today';
         else effStatus = 'upcoming';
       }
-      const isMoved = effStatus === 'moved_to_customers' || Boolean(f.movedToCustomerAt);
+      const isMoved = effStatus === 'moved_to_customers';
       const isDone = effStatus === 'completed' || effStatus === 'no_further_action' || isMoved;
       const isPending = !isDone;
       const { bucket } = classifyFollowUpPriority(f.dueDate, isPending, todayStr);
@@ -1381,9 +1382,6 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
         </button>
       </div>
 
-      {/* TABASAMU FERTILITY CARE: Top-of-Dashboard Priority Follow-Up Queue (Immediate visibility without scrolling) */}
-      {isTabasamuShop && followUpCommandCenterSection}
-
       {/* Executive Navy-to-Ocean-Blue Gradient Hero Banner */}
       <section className="rounded-[20px] bg-[linear-gradient(110deg,#0A1D4D_0%,#112F74_48%,#1465A8_100%)] text-white px-6 py-6 sm:px-8 sm:py-7 shadow-[0_14px_32px_-14px_rgba(10,29,77,0.42)]">
         <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-6">
@@ -1736,8 +1734,8 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
       </div>
       )}
 
-      {/* NON-TABASAMU SHOPS: Preserve original layout below the 6 KPI summary cards */}
-      {!isTabasamuShop && followUpCommandCenterSection}
+      {/* Follow-Up Command Center in its standard position below KPI summary cards */}
+      {followUpCommandCenterSection}
 
       {/* Charts Row */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">

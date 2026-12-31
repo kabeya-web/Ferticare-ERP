@@ -44,6 +44,7 @@ import {
   computeSaleEditStockDeltas,
   reconcileSaleEditPayments,
 } from './saleEditEngine';
+import { sanitizeLineItemForFirestore, stripUndefinedDeep } from './firestoreSanitizer';
 import {
   FIELD_LIMITS,
   type AuditLog,
@@ -1429,11 +1430,10 @@ export async function recordSale(
   );
   const cleanSaleDate = clampStr(params.saleDate || todayIsoDate(), 32);
 
-  // Strip costPrice to 0 on staff-visible /sales doc so staff never see buying cost
-  const sanitizedItems: LineItem[] = params.items.map((i) => ({
-    ...i,
-    costPrice: 0,
-  }));
+  // Strip costPrice to 0 on staff-visible /sales doc and omit any undefined fields
+  const sanitizedItems: LineItem[] = params.items.map((i) =>
+    sanitizeLineItemForFirestore(i, { stripCostPrice: true })
+  );
 
   const initialPayments: SalePaymentRecord[] = amountPaid > 0
     ? [{
@@ -1499,7 +1499,7 @@ export async function recordSale(
       salePayload.reviewFlags = params.reviewFlags.slice(0, 10).map((f) => clampStr(f, 80));
     }
 
-    batch.set(doc(db, 'tenants', tenantId, 'sales', saleId), salePayload);
+    batch.set(doc(db, 'tenants', tenantId, 'sales', saleId), stripUndefinedDeep(salePayload));
 
     // If recorded by Owner/Super Admin or historical import with financials, lock cost & profit snapshot into admin-only /saleFinancials
     if (params.isOwnerOrAdmin || params.preserveHistoricalFinancials) {
@@ -2960,7 +2960,7 @@ export async function updateFollowUpStatus(
       patch.escalatedByName = staffName;
       patch.escalationNotes = clampStr(updates.escalationNotes, 400);
     }
-    await updateDoc(doc(db, 'tenants', tenantId, 'followUps', itemId), patch);
+    await updateDoc(doc(db, 'tenants', tenantId, 'followUps', itemId), stripUndefinedDeep(patch));
     if (updates.escalationNotes !== undefined) {
       await logAuditEvent({
         tenantId,
@@ -4358,7 +4358,9 @@ export async function placeCustomerOrder(params: {
   if (!user) throw new Error('Must be signed in to place an order.');
   const orderId = generateSafeId('ord');
   const orderNumber = `ORD-${Date.now().toString().slice(-6)}`;
-  const sanitizedItems = params.items.map((i) => ({ ...i, costPrice: 0 }));
+  const sanitizedItems = params.items.map((i) =>
+    sanitizeLineItemForFirestore(i, { stripCostPrice: true })
+  );
   const totalAmount = clampNonNeg(sanitizedItems.reduce((acc, i) => acc + i.total, 0));
   const requiresRx = Boolean(params.requiresPrescription || sanitizedItems.some((i) => i.requiresPrescription));
 
@@ -4658,7 +4660,9 @@ export async function completeOrderIdempotently(
     balanceDue <= 0 ? 'paid' : amountPaid > 0 ? 'partial' : 'unpaid';
   const soldByName = clampStr(user.displayName || user.email || 'Staff', FIELD_LIMITS.NAME_MAX);
 
-  const sanitizedItems = order.items.map((i) => ({ ...i, costPrice: 0 }));
+  const sanitizedItems = order.items.map((i) =>
+    sanitizeLineItemForFirestore(i, { stripCostPrice: true })
+  );
   const payments: SalePaymentRecord[] = amountPaid > 0
     ? [{
         amount: amountPaid,
@@ -5676,26 +5680,18 @@ export async function updateSaleFull(
 
   const nowIso = new Date().toISOString();
   const editorName = clampStr(user.displayName || user.email || 'Owner', FIELD_LIMITS.NAME_MAX);
+  if (!tenantId || !sale?.id) {
+    throw new Error('Missing shop or sale identifier. Please refresh and try again.');
+  }
   const cleanCustomerName = clampStr(updates.customerName || 'Walk-in Customer', FIELD_LIMITS.NAME_MAX);
   const cleanCustomerPhone = clampStr(updates.customerPhone || '', FIELD_LIMITS.PHONE_MAX);
   const cleanCustomerLocation = clampStr(updates.customerLocation || '', FIELD_LIMITS.ADDRESS_MAX);
   const cleanSaleDate = clampStr(updates.saleDate || sale.saleDate || todayIsoDate(), 32);
   const cleanNotes = clampStr(updates.notes, FIELD_LIMITS.NOTES_MAX);
 
-  const sanitizedItems: LineItem[] = updates.items.map((i) => {
-    const qty = Math.max(1, Number(i.qty) || 1);
-    const unitPrice = clampNonNeg(i.unitPrice);
-    return {
-      ...i,
-      productId: i.productId || 'custom_item',
-      sku: clampStr(i.sku || 'CUSTOM', 64),
-      name: clampStr(i.name || 'Item', FIELD_LIMITS.PRODUCT_NAME_MAX),
-      qty,
-      unitPrice,
-      total: clampNonNeg(qty * unitPrice),
-      costPrice: 0,
-    };
-  });
+  const sanitizedItems: LineItem[] = updates.items.map((i) =>
+    sanitizeLineItemForFirestore(i, { stripCostPrice: true })
+  );
 
   const subtotal = clampNonNeg(sanitizedItems.reduce((s, i) => s + i.total, 0));
   const discount = Math.min(subtotal, clampNonNeg(updates.discount));
@@ -5811,7 +5807,7 @@ export async function updateSaleFull(
       salePatch.stockDeducted = false;
     }
 
-    batch.update(doc(db, 'tenants', tenantId, 'sales', sale.id), salePatch);
+    batch.update(doc(db, 'tenants', tenantId, 'sales', sale.id), stripUndefinedDeep(salePatch));
 
     for (const delta of stockDeltas) {
       batch.update(doc(db, 'tenants', tenantId, 'products', delta.productId), {
@@ -5852,28 +5848,34 @@ export async function updateSaleFull(
       const totalCost = clampNonNeg(itemCosts.reduce((s, c) => s + c.totalCost, 0));
       const profit = updates.status === 'cancelled' ? 0 : totalAmount - totalCost - directCost;
       if (context.saleFinancial) {
-        batch.update(doc(db, 'tenants', tenantId, 'saleFinancials', sale.id), {
-          receiptNumber: versionState.receiptNumber,
-          totalCost,
-          directCost,
-          totalSales: updates.status === 'cancelled' ? 0 : totalAmount,
-          profit,
-          itemCosts,
-          updatedAt: serverTimestamp(),
-        });
+        batch.update(
+          doc(db, 'tenants', tenantId, 'saleFinancials', sale.id),
+          stripUndefinedDeep({
+            receiptNumber: versionState.receiptNumber,
+            totalCost,
+            directCost,
+            totalSales: updates.status === 'cancelled' ? 0 : totalAmount,
+            profit,
+            itemCosts,
+            updatedAt: serverTimestamp(),
+          })
+        );
       } else {
-        batch.set(doc(db, 'tenants', tenantId, 'saleFinancials', sale.id), {
-          tenantId,
-          saleId: sale.id,
-          receiptNumber: versionState.receiptNumber,
-          totalCost,
-          directCost,
-          totalSales: updates.status === 'cancelled' ? 0 : totalAmount,
-          profit,
-          itemCosts,
-          createdAt: serverTimestamp(),
-          updatedAt: serverTimestamp(),
-        });
+        batch.set(
+          doc(db, 'tenants', tenantId, 'saleFinancials', sale.id),
+          stripUndefinedDeep({
+            tenantId,
+            saleId: sale.id,
+            receiptNumber: versionState.receiptNumber,
+            totalCost,
+            directCost,
+            totalSales: updates.status === 'cancelled' ? 0 : totalAmount,
+            profit,
+            itemCosts,
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          })
+        );
       }
     }
 
@@ -5897,26 +5899,29 @@ export async function updateSaleFull(
         debtPatch.originalAmount = nextDebtOriginal;
       }
       if (context.isOwnerOrAdmin || context.linkedDebt.status !== 'settled') {
-        batch.update(doc(db, 'tenants', tenantId, 'debts', context.linkedDebt.id), debtPatch);
+        batch.update(doc(db, 'tenants', tenantId, 'debts', context.linkedDebt.id), stripUndefinedDeep(debtPatch));
       }
     } else if (balanceDue > 0 && updates.status !== 'cancelled') {
       activeDebtId = generateSafeId('debt');
-      batch.set(doc(db, 'tenants', tenantId, 'debts', activeDebtId), {
-        tenantId,
-        customerId: updates.customerId || '',
-        customerName: cleanCustomerName,
-        customerPhone: cleanCustomerPhone,
-        saleId: sale.id,
-        originalAmount: balanceDue,
-        amountPaid: 0,
-        balance: balanceDue,
-        dueDate: new Date(Date.now() + 14 * 86_400_000).toISOString().slice(0, 10),
-        status: 'open',
-        notes: clampStr(`Balance after editing receipt ${versionState.receiptNumber}`, FIELD_LIMITS.NOTES_MAX),
-        createdBy: user.uid,
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      });
+      batch.set(
+        doc(db, 'tenants', tenantId, 'debts', activeDebtId),
+        stripUndefinedDeep({
+          tenantId,
+          customerId: updates.customerId || '',
+          customerName: cleanCustomerName,
+          customerPhone: cleanCustomerPhone,
+          saleId: sale.id,
+          originalAmount: balanceDue,
+          amountPaid: 0,
+          balance: balanceDue,
+          dueDate: new Date(Date.now() + 14 * 86_400_000).toISOString().slice(0, 10),
+          status: 'open',
+          notes: clampStr(`Balance after editing receipt ${versionState.receiptNumber}`, FIELD_LIMITS.NOTES_MAX),
+          createdBy: user.uid,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        })
+      );
     }
 
     // Record a debtPayments audit entry ONLY if a brand-new additional payment was collected during edit
@@ -5929,22 +5934,26 @@ export async function updateSaleFull(
         paymentRecon.addedPaymentRecord.method === 'cash'
           ? paymentRecon.addedPaymentRecord.method
           : 'other';
-      batch.set(doc(db, 'tenants', tenantId, 'debtPayments', payId), {
-        tenantId,
-        debtId: activeDebtId && context.linkedDebt ? activeDebtId : '',
-        saleId: sale.id,
-        customerId: updates.customerId || '',
-        customerName: cleanCustomerName,
-        amount: paymentRecon.addedPaymentRecord.amount,
-        paymentMethod: expenseCompatibleMethod,
-        purpose: 'debt_repayment',
-        reference: clampStr(paymentRecon.addedPaymentRecord.reference || versionState.receiptNumber, 120),
-        paidDate: (paymentRecon.addedPaymentRecord.paidAt || '').slice(0, 10) || todayIsoDate(),
-        notes: clampStr(`Payment recorded during sale edit ${versionState.receiptNumber}: ${reason}`, FIELD_LIMITS.NOTES_MAX),
-        recordedByUid: user.uid,
-        recordedByName: editorName,
-        createdAt: serverTimestamp(),
-      });
+      batch.set(
+        doc(db, 'tenants', tenantId, 'debtPayments', payId),
+        stripUndefinedDeep({
+          tenantId,
+          debtId: activeDebtId && context.linkedDebt ? activeDebtId : '',
+          saleId: sale.id,
+          customerId: updates.customerId || '',
+          customerName: cleanCustomerName,
+          amount: paymentRecon.addedPaymentRecord.amount,
+          paymentMethod: expenseCompatibleMethod,
+          source: context.linkedDebt ? 'debt_repayment' : 'sale_payment',
+          purpose: useOverride ? 'adjustment' : balanceDue <= 0 ? 'current_sale' : 'partial_payment',
+          reference: clampStr(paymentRecon.addedPaymentRecord.reference || versionState.receiptNumber, 120),
+          paidDate: (paymentRecon.addedPaymentRecord.paidAt || '').slice(0, 10) || todayIsoDate(),
+          notes: clampStr(`Payment recorded during sale edit ${versionState.receiptNumber}: ${reason}`, FIELD_LIMITS.NOTES_MAX),
+          recordedByUid: user.uid,
+          recordedByName: editorName,
+          createdAt: serverTimestamp(),
+        })
+      );
     }
 
     // Reconcile Customer totals (handles both same customer and customer reassignment)
@@ -6417,16 +6426,17 @@ export async function updateDosageMilestone(
   const user = auth.currentUser;
   if (!user) throw new Error('Not signed in');
   const path = `tenants/${tenantId}/dosageFollowUps/${dosage.id}`;
+  const cleanPatch = stripUndefinedDeep(patch);
   const nextMilestones: Record<DosageMilestoneKey, DosageMilestone> = {
     ...dosage.milestones,
     [milestoneKey]: {
       ...dosage.milestones[milestoneKey],
-      ...patch,
+      ...cleanPatch,
     },
   };
   try {
     await updateDoc(doc(db, 'tenants', tenantId, 'dosageFollowUps', dosage.id), {
-      milestones: nextMilestones,
+      milestones: stripUndefinedDeep(nextMilestones),
       updatedAt: serverTimestamp(),
     });
     await logAuditEvent({
@@ -6598,13 +6608,9 @@ export async function createBillingDocument(
     input.docNumber || `${prefix}-${new Date().getFullYear()}-${Date.now().toString().slice(-5)}`,
     64
   );
-  const sanitizedItems: LineItem[] = input.items.map((i) => ({
-    ...i,
-    qty: Math.max(1, Number(i.qty) || 1),
-    unitPrice: clampNonNeg(i.unitPrice),
-    total: clampNonNeg((Number(i.qty) || 1) * clampNonNeg(i.unitPrice)),
-    costPrice: 0,
-  }));
+  const sanitizedItems: LineItem[] = input.items.map((i) =>
+    sanitizeLineItemForFirestore(i, { stripCostPrice: true })
+  );
   const subtotal = clampNonNeg(sanitizedItems.reduce((s, i) => s + i.total, 0));
   const discount = Math.min(subtotal, clampNonNeg(input.discount));
   const vatCalc = calculateVat(subtotal - discount, input.vatMode, input.vatRate ?? 18);
@@ -6660,7 +6666,7 @@ export async function createBillingDocument(
   if (input.linkedSaleId) payload.linkedSaleId = sanitizeId(input.linkedSaleId, 'sale');
 
   try {
-    await setDoc(doc(db, 'tenants', tenantId, 'billingDocuments', docId), payload);
+    await setDoc(doc(db, 'tenants', tenantId, 'billingDocuments', docId), stripUndefinedDeep(payload));
     await logAuditEvent({
       tenantId,
       action: `CREATE_${input.docType.toUpperCase()}`,

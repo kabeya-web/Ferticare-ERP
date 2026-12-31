@@ -20,6 +20,7 @@ import {
   syncPublicProductDoc,
 } from './firestoreService';
 import { clampNonNeg, clampStr, generateSafeId, todayIsoDate } from './format';
+import { stripUndefinedDeep } from './firestoreSanitizer';
 import {
   canActorApprovePharmacySale,
   mapPharmacyPermissionsToCoarse,
@@ -1433,12 +1434,12 @@ export async function updatePharmacyEmployee(
       patch.suspendedReason = clampStr(updates.suspendedReason.trim(), 300);
     }
     if (updates.pharmacyPermissions) {
-      patch.pharmacyPermissions = { ...updates.pharmacyPermissions };
+      patch.pharmacyPermissions = stripUndefinedDeep({ ...updates.pharmacyPermissions });
       const coarse = mapPharmacyPermissionsToCoarse(updates.pharmacyPermissions);
       Object.assign(patch, coarse);
     }
 
-    await updateDoc(ref, patch);
+    await updateDoc(ref, stripUndefinedDeep(patch));
 
     await logAuditEvent({
       tenantId,
@@ -1484,11 +1485,11 @@ export async function savePharmacyWorkflowSettings(
       ...(Array.isArray(existing.pharmacyCustomRoles) ? { pharmacyCustomRoles: existing.pharmacyCustomRoles } : {}),
       ...(typeof existing.pharmacyOfficePosEnabled === 'boolean' ? { pharmacyOfficePosEnabled: existing.pharmacyOfficePosEnabled } : {}),
       ...(typeof existing.pharmacyOfficePosUpdatedAt === 'string' ? { pharmacyOfficePosUpdatedAt: existing.pharmacyOfficePosUpdatedAt } : {}),
-      ...patch,
+      ...stripUndefinedDeep(patch),
       updatedAt: serverTimestamp(),
     };
 
-    await setDoc(ref, payload);
+    await setDoc(ref, stripUndefinedDeep(payload));
 
     await logAuditEvent({
       tenantId,

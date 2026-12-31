@@ -15,6 +15,7 @@ import {
 } from 'firebase/firestore';
 import { auth, db, handleFirestoreError, OperationType } from './firebase';
 import { clampNonNeg, clampStr, generateSafeId, todayIsoDate } from './format';
+import { stripUndefinedDeep } from './firestoreSanitizer';
 import {
   calculateBmi,
   calculateInsuranceBillSplit,
@@ -334,7 +335,7 @@ export async function updateAppointmentStatus(
   const path = `tenants/${tenantId}/appointments/${appointmentId}`;
   try {
     await updateDoc(doc(db, 'tenants', tenantId, 'appointments', appointmentId), {
-      ...patch,
+      ...stripUndefinedDeep(patch),
       updatedAt: serverTimestamp(),
     });
   } catch (err) {
@@ -539,7 +540,7 @@ export async function finalizeDraftConsultation(
   const path = `tenants/${tenantId}/consultations/${consultationId}`;
   try {
     await updateDoc(doc(db, 'tenants', tenantId, 'consultations', consultationId), {
-      ...patch,
+      ...stripUndefinedDeep(patch),
       status: finalizeNow ? 'finalized' : 'draft',
       finalizedAtIso: finalizeNow ? new Date().toISOString() : '',
       updatedAt: serverTimestamp(),
@@ -801,7 +802,7 @@ export async function dispensePrescriptionAtomic(
 
       // 4. Update prescription record
       tx.update(rxRef, {
-        items: nextItems,
+        items: stripUndefinedDeep(nextItems),
         status: finalStatus,
         dispensedByUid: uid,
         dispensedByName: staff,
@@ -926,7 +927,7 @@ export async function receivePharmacyPurchaseOrder(
   });
 
   batch.update(doc(db, 'tenants', tenantId, 'purchaseOrders', po.id), {
-    items: updatedItems,
+    items: stripUndefinedDeep(updatedItems),
     status: 'received',
     receivedDate: todayIsoDate(),
     updatedAt: serverTimestamp(),
@@ -1095,7 +1096,7 @@ export async function updateLabOrderWorkflow(
 ): Promise<void> {
   try {
     await updateDoc(doc(db, 'tenants', tenantId, 'labOrders', orderId), {
-      ...patch,
+      ...stripUndefinedDeep(patch),
       updatedAt: serverTimestamp(),
     });
   } catch (err) {
@@ -1270,7 +1271,7 @@ export async function updateRadiologyOrder(
 ): Promise<void> {
   try {
     await updateDoc(doc(db, 'tenants', tenantId, 'radiologyOrders', orderId), {
-      ...patch,
+      ...stripUndefinedDeep(patch),
       updatedAt: serverTimestamp(),
     });
   } catch (err) {

@@ -257,3 +257,132 @@ export function sortFollowUpRowsByPriority<
   });
 }
 
+export type FollowUpCategoryKey =
+  | 'all'
+  | 'pending'
+  | 'overdue'
+  | 'due_today'
+  | 'upcoming'
+  | 'interested'
+  | 'contacted'
+  | 'moved_to_customers'
+  | 'completed'
+  | 'no_further_action';
+
+export type EffectiveFollowUpStatus =
+  | 'overdue'
+  | 'due_today'
+  | 'upcoming'
+  | 'interested'
+  | 'contacted'
+  | 'moved_to_customers'
+  | 'completed'
+  | 'no_further_action';
+
+export interface FollowUpCategoryStats {
+  all: number;
+  pending: number;
+  overdue: number;
+  due_today: number;
+  upcoming: number;
+  interested: number;
+  contacted: number;
+  moved_to_customers: number;
+  completed: number;
+  no_further_action: number;
+}
+
+/**
+ * Resolves a single mutually-exclusive effective status for a FollowUpItem.
+ * - Outcome statuses (`moved_to_customers`, `completed`, `no_further_action`) always win first
+ *   (including legacy records where `movedToCustomerAt` was stamped before status was normalized).
+ * - Active workflow statuses (`interested`, `contacted`) remain in their explicit workflow bucket
+ *   while still counting inside `pending` (open/active follow-ups).
+ * - Open queue items (`overdue`, `due_today`, `upcoming`, or unspecified) are dynamically classified
+ *   against `todayIso` so overdue items are always elevated accurately.
+ */
+export function resolveFollowUpEffectiveStatus(
+  item: { status: string; dueDate?: string; movedToCustomerAt?: string },
+  todayIso: string = new Date().toISOString().slice(0, 10)
+): EffectiveFollowUpStatus {
+  if (item.status === 'moved_to_customers' || Boolean(item.movedToCustomerAt)) {
+    return 'moved_to_customers';
+  }
+  if (item.status === 'completed') return 'completed';
+  if (item.status === 'no_further_action') return 'no_further_action';
+  if (item.status === 'interested') return 'interested';
+  if (item.status === 'contacted') return 'contacted';
+
+  const cleanDue = (item.dueDate || '').slice(0, 10);
+  if (cleanDue && cleanDue < todayIso) return 'overdue';
+  if (cleanDue === todayIso) return 'due_today';
+  return 'upcoming';
+}
+
+export function isFollowUpPendingStatus(effectiveStatus: EffectiveFollowUpStatus): boolean {
+  return (
+    effectiveStatus === 'overdue' ||
+    effectiveStatus === 'due_today' ||
+    effectiveStatus === 'upcoming' ||
+    effectiveStatus === 'interested' ||
+    effectiveStatus === 'contacted'
+  );
+}
+
+/**
+ * Dynamically computes exact, non-overlapping counts across all 10 Follow-Up categories:
+ *   pending = overdue + due_today + upcoming + interested + contacted
+ *   all     = pending + moved_to_customers + completed + no_further_action
+ */
+export function computeFollowUpCategoryStats<
+  T extends { status: string; dueDate?: string; movedToCustomerAt?: string }
+>(items: T[], todayIso: string = new Date().toISOString().slice(0, 10)): FollowUpCategoryStats {
+  const stats: FollowUpCategoryStats = {
+    all: items.length,
+    pending: 0,
+    overdue: 0,
+    due_today: 0,
+    upcoming: 0,
+    interested: 0,
+    contacted: 0,
+    moved_to_customers: 0,
+    completed: 0,
+    no_further_action: 0,
+  };
+
+  for (const item of items) {
+    const eff = resolveFollowUpEffectiveStatus(item, todayIso);
+    stats[eff] += 1;
+    if (isFollowUpPendingStatus(eff)) {
+      stats.pending += 1;
+    }
+  }
+
+  return stats;
+}
+
+const EFFECTIVE_STATUS_PRIORITY_ORDER: Record<EffectiveFollowUpStatus, number> = {
+  overdue: 0,
+  due_today: 1,
+  upcoming: 2,
+  interested: 3,
+  contacted: 4,
+  moved_to_customers: 5,
+  completed: 6,
+  no_further_action: 7,
+};
+
+export function matchesFollowUpCategory(
+  effectiveStatus: EffectiveFollowUpStatus,
+  category: FollowUpCategoryKey
+): boolean {
+  if (category === 'all') return true;
+  if (category === 'pending') return isFollowUpPendingStatus(effectiveStatus);
+  return effectiveStatus === category;
+}
+
+export function getFollowUpEffectivePriorityWeight(effectiveStatus: EffectiveFollowUpStatus): number {
+  return EFFECTIVE_STATUS_PRIORITY_ORDER[effectiveStatus] ?? 99;
+}
+
+

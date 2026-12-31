@@ -3207,6 +3207,7 @@ export default function App() {
                     sales={sales}
                     debts={debts}
                     products={products}
+                    employees={employees}
                     smsConfig={smsConfig}
                     followUps={followUps}
                     dosageFollowUps={dosageFollowUps}

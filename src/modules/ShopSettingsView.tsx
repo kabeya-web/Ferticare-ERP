@@ -15,10 +15,10 @@ import {
   Upload,
   User,
 } from 'lucide-react';
-import { doc, updateDoc } from 'firebase/firestore';
+import { doc, serverTimestamp, updateDoc } from 'firebase/firestore';
 import { ErpPageHero } from '../components/ErpUi';
 import { ThermalReceipt } from '../components/ThermalReceipt';
-import { db } from '../lib/firebase';
+import { db, formatUserError } from '../lib/firebase';
 import {
   checkPhoneAvailability,
   saveTenantSettings,
@@ -283,7 +283,7 @@ export function ShopSettingsView({
       });
       await onRefresh();
     } catch (err) {
-      setBanner({ type: 'error', text: err instanceof Error ? err.message : 'Failed to save settings.' });
+      setBanner({ type: 'error', text: formatUserError(err, 'Failed to save settings.') });
     } finally {
       setSaving(false);
     }
@@ -317,6 +317,7 @@ export function ShopSettingsView({
       }
       await updateDoc(doc(db, 'users', profile.uid), {
         phone: normalized || '',
+        updatedAt: serverTimestamp(),
       });
       await syncPhoneLoginIndex(profile.uid, userEmail, normalized || '', profile.phone || '');
       setBanner({
@@ -329,7 +330,7 @@ export function ShopSettingsView({
     } catch (err) {
       setBanner({
         type: 'error',
-        text: err instanceof Error ? err.message : 'Failed to update login phone number.',
+        text: formatUserError(err, 'Failed to update login phone number.'),
       });
     } finally {
       setSavingLoginPhone(false);

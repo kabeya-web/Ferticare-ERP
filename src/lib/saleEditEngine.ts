@@ -8,6 +8,11 @@ import type {
   SaleStatus,
   VatMode,
 } from '../types/erp';
+import {
+  sanitizeLineItemForFirestore,
+  sanitizeReceiptVersionForFirestore,
+  stripUndefinedDeep,
+} from './firestoreSanitizer';
 
 export interface StockDeltaEntry {
   productId: string;
@@ -284,44 +289,55 @@ export function buildNextReceiptVersionState(
   ).trim();
 
   const existingVersions: SaleReceiptVersion[] = Array.isArray(existingSale.receiptVersions)
-    ? existingSale.receiptVersions.map((v) => ({ ...v, status: 'superseded' as const }))
+    ? existingSale.receiptVersions.map((v, idx) =>
+        sanitizeReceiptVersionForFirestore({
+          ...v,
+          version: Number(v.version) || idx + 1,
+          receiptNumber: v.receiptNumber || originalReceiptNumber,
+          status: 'superseded',
+        })
+      )
     : [];
 
   if (existingVersions.length === 0) {
     const baseVersion = Math.max(1, Number(existingSale.receiptVersion) || 1);
-    existingVersions.push({
-      version: baseVersion,
-      receiptNumber: existingSale.receiptNumber || originalReceiptNumber,
-      status: 'superseded',
-      issuedAtIso: existingSale.saleDate
-        ? `${existingSale.saleDate}T00:00:00.000Z`
-        : nextInput.editedAtIso,
-      issuedByUid: existingSale.soldByUid || '',
-      issuedByName: existingSale.soldByName || 'Staff',
-      customerName: existingSale.customerName,
-      customerPhone: existingSale.customerPhone || '',
-      items: Array.isArray(existingSale.items) ? existingSale.items : [],
-      itemsDescription: existingSale.itemsDescription || '',
-      subtotal: Number(existingSale.subtotal) || 0,
-      discount: Number(existingSale.discount) || 0,
-      vatEnabled: existingSale.vatEnabled,
-      vatMode: existingSale.vatMode,
-      vatRate: existingSale.vatRate,
-      vatAmount: existingSale.vatAmount,
-      totalAmount: Number(existingSale.totalAmount) || 0,
-      amountPaid: Number(existingSale.amountPaid) || 0,
-      balanceDue: Number(existingSale.balanceDue) || 0,
-      paymentMethod: existingSale.paymentMethod || 'cash',
-      statusAtIssue: existingSale.status || 'completed',
-      notes: existingSale.notes || '',
-    });
+    existingVersions.push(
+      sanitizeReceiptVersionForFirestore({
+        version: baseVersion,
+        receiptNumber: existingSale.receiptNumber || originalReceiptNumber,
+        status: 'superseded',
+        issuedAtIso: existingSale.saleDate
+          ? `${existingSale.saleDate}T00:00:00.000Z`
+          : nextInput.editedAtIso,
+        issuedByUid: existingSale.soldByUid || '',
+        issuedByName: existingSale.soldByName || 'Staff',
+        customerName: existingSale.customerName || 'Walk-in Customer',
+        customerPhone: existingSale.customerPhone || '',
+        items: Array.isArray(existingSale.items)
+          ? existingSale.items.map((item) => sanitizeLineItemForFirestore(item, { stripCostPrice: true }))
+          : [],
+        itemsDescription: existingSale.itemsDescription || '',
+        subtotal: Number(existingSale.subtotal) || 0,
+        discount: Number(existingSale.discount) || 0,
+        vatEnabled: existingSale.vatEnabled === true,
+        vatMode: existingSale.vatMode || (existingSale.vatEnabled ? 'exclusive' : 'none'),
+        vatRate: existingSale.vatEnabled ? Number(existingSale.vatRate) || 0 : 0,
+        vatAmount: existingSale.vatEnabled ? Number(existingSale.vatAmount) || 0 : 0,
+        totalAmount: Number(existingSale.totalAmount) || 0,
+        amountPaid: Number(existingSale.amountPaid) || 0,
+        balanceDue: Number(existingSale.balanceDue) || 0,
+        paymentMethod: existingSale.paymentMethod || 'cash',
+        statusAtIssue: existingSale.status || 'completed',
+        notes: existingSale.notes || '',
+      })
+    );
   }
 
   const maxExistingVersion = existingVersions.reduce((mx, v) => Math.max(mx, Number(v.version) || 1), 1);
   const nextVersion = Math.min(100, Math.max(maxExistingVersion, Number(existingSale.receiptVersion) || 1) + 1);
   const nextReceiptNumber = `${originalReceiptNumber}-R${nextVersion}`.slice(0, 64);
 
-  const newSnapshot: SaleReceiptVersion = {
+  const newSnapshot: SaleReceiptVersion = sanitizeReceiptVersionForFirestore({
     version: nextVersion,
     receiptNumber: nextReceiptNumber,
     status: 'current',
@@ -331,21 +347,21 @@ export function buildNextReceiptVersionState(
     editReason: nextInput.editReason,
     customerName: nextInput.customerName,
     customerPhone: nextInput.customerPhone || '',
-    items: nextInput.items,
+    items: nextInput.items.map((item) => sanitizeLineItemForFirestore(item, { stripCostPrice: true })),
     itemsDescription: nextInput.itemsDescription || '',
     subtotal: nextInput.subtotal,
     discount: nextInput.discount,
-    vatEnabled: nextInput.vatEnabled,
-    vatMode: nextInput.vatMode,
-    vatRate: nextInput.vatRate,
-    vatAmount: nextInput.vatAmount,
+    vatEnabled: nextInput.vatEnabled === true,
+    vatMode: nextInput.vatMode || (nextInput.vatEnabled ? 'exclusive' : 'none'),
+    vatRate: nextInput.vatEnabled ? Number(nextInput.vatRate) || 0 : 0,
+    vatAmount: nextInput.vatEnabled ? Number(nextInput.vatAmount) || 0 : 0,
     totalAmount: nextInput.totalAmount,
     amountPaid: nextInput.amountPaid,
     balanceDue: nextInput.balanceDue,
     paymentMethod: nextInput.paymentMethod,
     statusAtIssue: nextInput.statusAtIssue,
     notes: nextInput.notes || '',
-  };
+  });
 
   // Respect Firestore rule max of 30 versions while always keeping v1 and the latest versions
   let combined = [...existingVersions, newSnapshot];
@@ -357,6 +373,6 @@ export function buildNextReceiptVersionState(
     originalReceiptNumber,
     receiptNumber: nextReceiptNumber,
     receiptVersion: nextVersion,
-    receiptVersions: combined,
+    receiptVersions: stripUndefinedDeep(combined),
   };
 }
