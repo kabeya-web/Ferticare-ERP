@@ -46,10 +46,29 @@ const FIREBASE_JWKS = createRemoteJWKSet(
   new URL('https://www.googleapis.com/service_accounts/v1/jwk/securetoken@system.gserviceaccount.com')
 );
 
-const ai = new GoogleGenAI({
-  apiKey: process.env.GEMINI_API_KEY,
-  httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
-});
+const GEMINI_API_KEY_ENV = 'GEMINI_API_KEY';
+let cachedGeminiClient: GoogleGenAI | null = null;
+let cachedGeminiKeyFingerprint = '';
+
+export function getGeminiApiKey(): string {
+  return (process.env[GEMINI_API_KEY_ENV] || '').trim();
+}
+
+export function getGeminiClient(): GoogleGenAI {
+  const apiKey = getGeminiApiKey();
+  if (!apiKey) {
+    throw new Error('GEMINI_API_KEY_MISSING');
+  }
+  const fingerprint = crypto.createHash('sha256').update(apiKey).digest('hex');
+  if (!cachedGeminiClient || cachedGeminiKeyFingerprint !== fingerprint) {
+    cachedGeminiClient = new GoogleGenAI({
+      apiKey,
+      httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
+    });
+    cachedGeminiKeyFingerprint = fingerprint;
+  }
+  return cachedGeminiClient;
+}
 
 const VALID_ID_REGEX = /^[a-zA-Z0-9_-]{1,128}$/;
 // Verified live NextSMS Tanzania API endpoints (https://messaging-service.co.tz):
@@ -2014,7 +2033,7 @@ export function createApiApp(): express.Express {
         res.status(400).json({ error: 'Please enter a business question between 2 and 1,500 characters.' });
         return;
       }
-      if (!process.env.GEMINI_API_KEY) {
+      if (!getGeminiApiKey()) {
         res.status(503).json({ error: 'Gemini API key is not configured on the server.' });
         return;
       }
@@ -2207,6 +2226,7 @@ ${JSON.stringify(businessSnapshot)}`;
         ? `${safeHistory.map((m) => `${m.role === 'user' ? 'Shop User' : 'Assistant'}: ${m.text}`).join('\n')}\nShop User: ${question.trim()}`
         : question.trim();
 
+      const ai = getGeminiClient();
       const interaction = await ai.interactions.create({
         model: 'gemini-helium',
         input: conversationPrompt,
@@ -2229,7 +2249,11 @@ ${JSON.stringify(businessSnapshot)}`;
         res.status(403).json({ error: 'Access denied: you do not have permission to analyze this shop.' });
         return;
       }
-      console.error('AI Assistant Error:', err);
+      if (msg === 'GEMINI_API_KEY_MISSING') {
+        res.status(503).json({ error: 'Gemini API key is not configured on the server.' });
+        return;
+      }
+      console.error('AI Assistant Error:', msg);
       res.status(500).json({ error: `AI Assistant error: ${msg}` });
     }
   });
@@ -2250,7 +2274,7 @@ ${JSON.stringify(businessSnapshot)}`;
         res.status(400).json({ error: 'Invalid tenant identifier.' });
         return;
       }
-      if (!process.env.GEMINI_API_KEY) {
+      if (!getGeminiApiKey()) {
         res.status(503).json({ error: 'Gemini API key is not configured on the server.' });
         return;
       }
@@ -2332,6 +2356,7 @@ Pick up to 6 highest-priority customers who need follow-up (e.g. refill check-in
 CUSTOMERS JSON:
 ${JSON.stringify(compactCustomers)}`;
 
+      const ai = getGeminiClient();
       const interaction = await ai.interactions.create({
         model: 'gemini-helium',
         input: prompt,
@@ -2386,6 +2411,10 @@ ${JSON.stringify(compactCustomers)}`;
       }
       if (msg === 'FORBIDDEN') {
         res.status(403).json({ error: 'Not authorized for this shop.' });
+        return;
+      }
+      if (msg === 'GEMINI_API_KEY_MISSING') {
+        res.status(503).json({ error: 'Gemini API key is not configured on the server.' });
         return;
       }
       res.status(500).json({ error: msg });
