@@ -428,6 +428,15 @@ export function isRetailPharmacyTenant(tenant?: Pick<Tenant, 'businessType'> | n
   return String(tenant?.businessType || '').trim().toLowerCase() === 'pharmacy';
 }
 
+/**
+ * Returns true strictly for Supplement Shops (including Fertility Care & Supplements).
+ * Guarantees Supplement-Shop-only enhancements never affect Retail Pharmacy or other business types.
+ */
+export function isSupplementShopTenant(tenant?: Pick<Tenant, 'businessType'> | null): boolean {
+  const bt = String(tenant?.businessType || '').trim().toLowerCase();
+  return bt === 'supplement_shop' || bt === 'fertility_care';
+}
+
 export const PHARMACY_WORKSPACE_TABS = [
   'pharmacy_home',
   'dashboard',

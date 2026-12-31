@@ -106,6 +106,7 @@ import {
 type AdminTab =
   | 'dashboard'
   | 'pharmacy_oversight'
+  | 'supplement_capital'
   | 'pharmacies'
   | 'ownership'
   | 'plans'
@@ -315,6 +316,107 @@ export function SuperAdminView({ onEnteredSupportShop }: { onEnteredSupportShop?
       loadPharmacyOversight(pharmacyFilterId);
     }
   }, [activeTab, pharmacyFilterId, loadPharmacyOversight]);
+
+  // System Admin Supplement Shops Capital & Profit Summary State
+  const [suppCapLoading, setSuppCapLoading] = useState(false);
+  const [suppCapError, setSuppCapError] = useState<string | null>(null);
+  const [suppCapShopFilter, setSuppCapShopFilter] = useState<string>('');
+  const [suppCapPeriod, setSuppCapPeriod] = useState<'all' | 'daily' | 'weekly' | 'monthly' | 'yearly'>('monthly');
+  const [suppCapData, setSuppCapData] = useState<{
+    consolidated: {
+      shopCount: number;
+      activeSalesCount: number;
+      totalSalesRevenue: number;
+      totalBuyingCostsCapital: number;
+      grossProfit: number;
+      operatingExpenses: number;
+      netProfit: number;
+      profitMarginPct: number;
+      verifiedCostSalesCount: number;
+      missingCostSalesCount: number;
+      missingCostRevenue: number;
+    };
+    shops: Array<{
+      tenantId: string;
+      name: string;
+      businessType: string;
+      ownerName: string;
+      currency: string;
+      activeSalesCount: number;
+      totalSalesRevenue: number;
+      totalBuyingCostsCapital: number;
+      grossProfit: number;
+      operatingExpenses: number;
+      netProfit: number;
+      profitMarginPct: number;
+      verifiedCostSalesCount: number;
+      missingCostSalesCount: number;
+      missingCostRevenue: number;
+    }>;
+  } | null>(null);
+
+  const loadSupplementCapitalSummary = useCallback(
+    async (tenantIdFilter: string, periodPreset: 'all' | 'daily' | 'weekly' | 'monthly' | 'yearly') => {
+      const user = auth.currentUser;
+      if (!user) return;
+      setSuppCapLoading(true);
+      setSuppCapError(null);
+      try {
+        const idToken = await user.getIdToken();
+        const today = new Date().toISOString().slice(0, 10);
+        const nowDate = new Date();
+        let from = '';
+        let to = '';
+        if (periodPreset === 'daily') {
+          from = today;
+          to = today;
+        } else if (periodPreset === 'weekly') {
+          const w = new Date(nowDate.getTime() - 6 * 86_400_000);
+          from = w.toISOString().slice(0, 10);
+          to = today;
+        } else if (periodPreset === 'monthly') {
+          from = `${today.slice(0, 7)}-01`;
+          to = today;
+        } else if (periodPreset === 'yearly') {
+          from = `${today.slice(0, 4)}-01-01`;
+          to = today;
+        }
+        const params = new URLSearchParams();
+        if (tenantIdFilter) params.set('tenantId', tenantIdFilter);
+        if (from) params.set('from', from);
+        if (to) params.set('to', to);
+        const qs = params.toString() ? `?${params.toString()}` : '';
+        const res = await safeFetchJson<{
+          success?: boolean;
+          consolidated?: NonNullable<typeof suppCapData>['consolidated'];
+          shops?: NonNullable<typeof suppCapData>['shops'];
+          error?: string;
+        }>(`/api/admin/supplement-capital-summary${qs}`, {
+          method: 'GET',
+          headers: { Authorization: `Bearer ${idToken}` },
+        });
+        if (!res.ok || !res.data?.success || !res.data.consolidated) {
+          setSuppCapError(res.error || res.data?.error || 'Unable to load Supplement Shop capital summary.');
+        } else {
+          setSuppCapData({
+            consolidated: res.data.consolidated,
+            shops: Array.isArray(res.data.shops) ? res.data.shops : [],
+          });
+        }
+      } catch (err) {
+        setSuppCapError(err instanceof Error ? err.message : 'Unable to load Supplement Shop capital summary.');
+      } finally {
+        setSuppCapLoading(false);
+      }
+    },
+    []
+  );
+
+  useEffect(() => {
+    if (activeTab === 'supplement_capital') {
+      loadSupplementCapitalSummary(suppCapShopFilter, suppCapPeriod);
+    }
+  }, [activeTab, suppCapShopFilter, suppCapPeriod, loadSupplementCapitalSummary]);
 
   // Support Reply & Broadcast Notice
   const [ticketReplies, setTicketReplies] = useState<Record<string, string>>({});
@@ -794,6 +896,7 @@ export function SuperAdminView({ onEnteredSupportShop }: { onEnteredSupportShop?
           [
             { id: 'dashboard', label: 'Dashboard', icon: <LayoutDashboard className="w-3.5 h-3.5" /> },
             { id: 'pharmacy_oversight', label: 'Pharmacy Oversight', icon: <TrendingUp className="w-3.5 h-3.5" /> },
+            { id: 'supplement_capital', label: 'Supplement Capital', icon: <Wallet className="w-3.5 h-3.5" /> },
             { id: 'pharmacies', label: `Manage Shops (${tenants.length})`, icon: <Building2 className="w-3.5 h-3.5" /> },
             { id: 'ownership', label: 'Ownership Transfers (3 Options)', icon: <UserCheck className="w-3.5 h-3.5" /> },
             { id: 'plans', label: `Plans (${plans.length})`, icon: <CreditCard className="w-3.5 h-3.5" /> },
@@ -830,6 +933,190 @@ export function SuperAdminView({ onEnteredSupportShop }: { onEnteredSupportShop?
           </button>
         ))}
       </div>
+
+      {/* SUPPLEMENT SHOPS CAPITAL & PROFIT SUMMARY (SYSTEM ADMIN ONLY) */}
+      {activeTab === 'supplement_capital' && (() => {
+        const supplementShopsList = tenants.filter(
+          (t) => t.businessType === 'supplement_shop' || t.businessType === 'fertility_care'
+        );
+        return (
+          <div className="space-y-6">
+            <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-5 shadow-xs space-y-4">
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div>
+                  <h3 className="text-base font-bold text-slate-900 dark:text-white flex items-center gap-2">
+                    <Wallet className="w-4 h-4 text-[#132B67] dark:text-sky-400" />
+                    Supplement Shops — Buying Costs (Capital) &amp; Profit Summary
+                  </h3>
+                  <p className="text-xs text-slate-500 mt-1">
+                    Platform-wide financial oversight strictly across registered Supplement Shops. Filter by individual shop and period.
+                  </p>
+                </div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <select
+                    value={suppCapShopFilter}
+                    onChange={(e) => setSuppCapShopFilter(e.target.value)}
+                    className="px-3 py-2 text-xs bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl text-slate-800 dark:text-slate-100"
+                  >
+                    <option value="">All Supplement Shops ({supplementShopsList.length})</option>
+                    {supplementShopsList.map((shop) => (
+                      <option key={shop.id} value={shop.id}>
+                        {shop.name}
+                      </option>
+                    ))}
+                  </select>
+                  <select
+                    value={suppCapPeriod}
+                    onChange={(e) =>
+                      setSuppCapPeriod(e.target.value as 'all' | 'daily' | 'weekly' | 'monthly' | 'yearly')
+                    }
+                    className="px-3 py-2 text-xs bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl text-slate-800 dark:text-slate-100"
+                  >
+                    <option value="daily">Daily (Today)</option>
+                    <option value="weekly">Weekly (7 Days)</option>
+                    <option value="monthly">Monthly (This Month)</option>
+                    <option value="yearly">Yearly (This Year)</option>
+                    <option value="all">All Time</option>
+                  </select>
+                  <button
+                    type="button"
+                    disabled={suppCapLoading}
+                    onClick={() => loadSupplementCapitalSummary(suppCapShopFilter, suppCapPeriod)}
+                    className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold text-white bg-[#132B67] hover:bg-[#0F2557] rounded-xl disabled:opacity-50"
+                  >
+                    <RefreshCw className={`w-3.5 h-3.5 ${suppCapLoading ? 'animate-spin' : ''}`} />
+                    Refresh
+                  </button>
+                </div>
+              </div>
+
+              {suppCapError && (
+                <div className="p-3 rounded-xl bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-800 text-xs text-rose-700 dark:text-rose-300">
+                  {suppCapError}
+                </div>
+              )}
+
+              {suppCapData && (
+                <>
+                  <div className="grid grid-cols-2 lg:grid-cols-6 gap-3">
+                    <div className="col-span-2 rounded-xl bg-slate-900 dark:bg-slate-950 text-white p-4">
+                      <div className="text-[10px] font-bold uppercase tracking-wider text-sky-300">
+                        TOTAL BUYING COSTS (CAPITAL)
+                      </div>
+                      <div className="mt-1 text-2xl font-mono-num font-extrabold">
+                        {formatMoney(suppCapData.consolidated.totalBuyingCostsCapital, 'TZS')}
+                      </div>
+                      <div className="mt-1 text-[11px] text-slate-300">
+                        Across {suppCapData.consolidated.shopCount} supplement shop(s) ·{' '}
+                        {suppCapData.consolidated.verifiedCostSalesCount}/{suppCapData.consolidated.activeSalesCount} verified
+                      </div>
+                    </div>
+                    <div className="rounded-xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700 p-3.5">
+                      <div className="text-[10px] font-bold uppercase text-slate-500">Total Revenue</div>
+                      <div className="mt-1 text-base font-mono-num font-bold text-slate-900 dark:text-white">
+                        {formatMoney(suppCapData.consolidated.totalSalesRevenue, 'TZS')}
+                      </div>
+                    </div>
+                    <div className="rounded-xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700 p-3.5">
+                      <div className="text-[10px] font-bold uppercase text-slate-500">Gross Profit</div>
+                      <div className="mt-1 text-base font-mono-num font-bold text-emerald-700 dark:text-emerald-400">
+                        {formatMoney(suppCapData.consolidated.grossProfit, 'TZS')}
+                      </div>
+                    </div>
+                    <div className="rounded-xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700 p-3.5">
+                      <div className="text-[10px] font-bold uppercase text-slate-500">Operating Expenses</div>
+                      <div className="mt-1 text-base font-mono-num font-bold text-slate-900 dark:text-white">
+                        {formatMoney(suppCapData.consolidated.operatingExpenses, 'TZS')}
+                      </div>
+                    </div>
+                    <div className="rounded-xl bg-emerald-50/70 dark:bg-emerald-950/30 border border-emerald-200 dark:border-emerald-800 p-3.5">
+                      <div className="text-[10px] font-bold uppercase text-emerald-800 dark:text-emerald-300">
+                        Net Profit ({suppCapData.consolidated.profitMarginPct.toFixed(1)}%)
+                      </div>
+                      <div className="mt-1 text-base font-mono-num font-bold text-emerald-800 dark:text-emerald-300">
+                        {formatMoney(suppCapData.consolidated.netProfit, 'TZS')}
+                      </div>
+                    </div>
+                  </div>
+
+                  {suppCapData.consolidated.missingCostSalesCount > 0 && (
+                    <div className="p-3 rounded-xl bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800 text-xs text-amber-900 dark:text-amber-200 flex items-center gap-2">
+                      <AlertTriangle className="w-4 h-4 shrink-0 text-amber-600" />
+                      <span>
+                        <strong>{suppCapData.consolidated.missingCostSalesCount} sale record(s)</strong> (revenue{' '}
+                        {formatMoney(suppCapData.consolidated.missingCostRevenue, 'TZS')}) are missing purchase cost data and are explicitly flagged below.
+                      </span>
+                    </div>
+                  )}
+
+                  <div className="overflow-x-auto border border-slate-200 dark:border-slate-800 rounded-xl">
+                    <table className="w-full text-xs">
+                      <thead>
+                        <tr className="bg-slate-50 dark:bg-slate-800/60 border-b border-slate-200 dark:border-slate-800 text-left text-[11px] font-semibold uppercase text-slate-500">
+                          <th className="px-4 py-3">Supplement Shop</th>
+                          <th className="px-4 py-3 text-right">Sales</th>
+                          <th className="px-4 py-3 text-right">Revenue</th>
+                          <th className="px-4 py-3 text-right">Buying Cost (Capital)</th>
+                          <th className="px-4 py-3 text-right">Gross Profit</th>
+                          <th className="px-4 py-3 text-right">Expenses</th>
+                          <th className="px-4 py-3 text-right">Net Profit</th>
+                          <th className="px-4 py-3 text-right">Margin</th>
+                          <th className="px-4 py-3 text-right">Missing Cost</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                        {suppCapData.shops.map((row) => (
+                          <tr key={row.tenantId} className="hover:bg-slate-50 dark:hover:bg-slate-800/40">
+                            <td className="px-4 py-3">
+                              <div className="font-semibold text-slate-900 dark:text-white">{row.name}</div>
+                              <div className="text-[11px] text-slate-500">{row.ownerName || row.businessType}</div>
+                            </td>
+                            <td className="px-4 py-3 text-right font-mono-num">{row.activeSalesCount}</td>
+                            <td className="px-4 py-3 text-right font-mono-num font-semibold">
+                              {formatMoney(row.totalSalesRevenue, row.currency)}
+                            </td>
+                            <td className="px-4 py-3 text-right font-mono-num font-bold text-[#132B67] dark:text-sky-300">
+                              {formatMoney(row.totalBuyingCostsCapital, row.currency)}
+                            </td>
+                            <td className="px-4 py-3 text-right font-mono-num text-emerald-700 dark:text-emerald-400">
+                              {formatMoney(row.grossProfit, row.currency)}
+                            </td>
+                            <td className="px-4 py-3 text-right font-mono-num">
+                              {formatMoney(row.operatingExpenses, row.currency)}
+                            </td>
+                            <td className="px-4 py-3 text-right font-mono-num font-bold">
+                              {formatMoney(row.netProfit, row.currency)}
+                            </td>
+                            <td className="px-4 py-3 text-right font-mono-num">
+                              {row.profitMarginPct.toFixed(1)}%
+                            </td>
+                            <td className="px-4 py-3 text-right font-mono-num">
+                              {row.missingCostSalesCount > 0 ? (
+                                <span className="font-semibold text-amber-700 dark:text-amber-400">
+                                  {row.missingCostSalesCount} flagged
+                                </span>
+                              ) : (
+                                <span className="text-emerald-700 dark:text-emerald-400">Verified</span>
+                              )}
+                            </td>
+                          </tr>
+                        ))}
+                        {suppCapData.shops.length === 0 && (
+                          <tr>
+                            <td colSpan={9} className="px-4 py-8 text-center text-slate-500">
+                              No Supplement Shops found for the selected filter.
+                            </td>
+                          </tr>
+                        )}
+                      </tbody>
+                    </table>
+                  </div>
+                </>
+              )}
+            </div>
+          </div>
+        );
+      })()}
 
       {/* READ-ONLY PHARMACY OVERSIGHT (SYSTEM ADMIN) */}
       {activeTab === 'pharmacy_oversight' && (

@@ -14,13 +14,17 @@ import { auth } from '../lib/firebase';
 import { generateRequestId, safeFetchJson } from '../lib/apiClient';
 import {
   logCommunication,
+  updateCustomerPreferredLanguage,
   updateDosageMilestone,
+  updateDosageReminderEvent,
   upsertNoPurchaseFollowUp,
 } from '../lib/firestoreService';
+import { buildDosageReminderMessage } from '../lib/followUpEngine';
 import { normalizeTanzanianPhone } from '../lib/format';
 import type {
   DosageFollowUp,
   DosageMilestoneKey,
+  FollowUpLanguage,
   SmsConfig,
   Tenant,
 } from '../types/erp';
@@ -30,7 +34,10 @@ export type ApprovalQueueItem =
       kind: 'dosage';
       id: string;
       dosage: DosageFollowUp;
-      milestoneKey: DosageMilestoneKey;
+      milestoneKey?: DosageMilestoneKey;
+      eventKey?: string;
+      dayOffset?: number;
+      cycleNumber?: number;
       customerId: string;
       recipientName: string;
       phone: string;
@@ -38,6 +45,7 @@ export type ApprovalQueueItem =
       dueDate: string;
       consentGiven: boolean;
       preferredChannel: 'whatsapp' | 'sms' | 'call';
+      preferredLanguage?: FollowUpLanguage;
       defaultMessage: string;
     }
   | {
@@ -72,6 +80,11 @@ export const FollowUpApprovalPopup: React.FC<FollowUpApprovalPopupProps> = ({
   const current = items[index] || null;
 
   const [messageText, setMessageText] = useState(current?.defaultMessage || '');
+  const [messageLang, setMessageLang] = useState<FollowUpLanguage>(
+    current?.kind === 'dosage'
+      ? current.preferredLanguage || current.dosage.preferredLanguage || 'sw'
+      : 'sw'
+  );
   const [channel, setChannel] = useState<'whatsapp' | 'sms'>(
     current?.kind === 'dosage' && current.preferredChannel === 'sms' ? 'sms' : 'whatsapp'
   );
@@ -85,11 +98,82 @@ export const FollowUpApprovalPopup: React.FC<FollowUpApprovalPopupProps> = ({
   useEffect(() => {
     if (!current) return;
     setMessageText(current.defaultMessage);
+    setMessageLang(
+      current.kind === 'dosage'
+        ? current.preferredLanguage || current.dosage.preferredLanguage || 'sw'
+        : 'sw'
+    );
     setChannel(current.kind === 'dosage' && current.preferredChannel === 'sms' ? 'sms' : 'whatsapp');
     setResultNotice(null);
   }, [current?.id]);
 
   if (!current) return null;
+
+  const handleSwitchMessageLanguage = (nextLang: FollowUpLanguage) => {
+    setMessageLang(nextLang);
+    if (current.kind === 'dosage') {
+      const dayOffset =
+        current.dayOffset ||
+        (current.milestoneKey === 'day_10'
+          ? 10
+          : current.milestoneKey === 'day_20'
+            ? 20
+            : current.milestoneKey === 'day_30'
+              ? 30
+              : 10);
+      setMessageText(
+        buildDosageReminderMessage({
+          patientName: current.recipientName,
+          productName: current.productName,
+          shopName: tenant.name,
+          dueDate: current.dueDate,
+          firstMedicineDate: current.dosage.firstMedicineDate || current.dosage.dosageDate,
+          dayOffset,
+          cycleNumber: current.cycleNumber || 1,
+          isCycleEnd: dayOffset === 30,
+          lang: nextLang,
+        })
+      );
+      if (current.customerId) {
+        updateCustomerPreferredLanguage(tenant.id, current.customerId, nextLang).catch(() => {});
+      }
+    } else {
+      const shop = tenant.name || 'FertiCare';
+      setMessageText(
+        nextLang === 'sw'
+          ? `Habari ${current.recipientName}, tunakusalimia kutoka ${shop}. Tuliona ulijisajili nasi hivi karibuni na bado hujapata huduma au bidhaa. Je, kuna swali au usaidizi wowote tunaoweza kukupatia leo? Karibu sana!`
+          : `Hello ${current.recipientName}, warm greetings from ${shop}. We noticed you recently registered with us and haven't made a purchase yet. Is there any question or assistance we can offer you today? We are happy to help!`
+      );
+      if (current.customerId) {
+        updateCustomerPreferredLanguage(tenant.id, current.customerId, nextLang).catch(() => {});
+      }
+    }
+  };
+
+  const persistDosageOutcome = async (patch: {
+    messageBody?: string;
+    channel?: 'whatsapp' | 'sms' | 'call';
+    status: 'approved_sent' | 'failed' | 'cancelled';
+    deliveryStatus?: 'sent' | 'logged' | 'manual_wa_link' | 'provider_not_configured' | 'failed' | 'pending';
+    deliveryError?: string;
+    approvedByUid?: string;
+    approvedByName?: string;
+    approvedAt?: string;
+    sentAt?: string;
+  }) => {
+    if (current.kind !== 'dosage') return;
+    if (current.eventKey) {
+      await updateDosageReminderEvent(tenant.id, tenant.name, current.dosage, current.eventKey, {
+        ...patch,
+        language: messageLang,
+      });
+    } else if (current.milestoneKey) {
+      await updateDosageMilestone(tenant.id, current.dosage, current.milestoneKey, {
+        ...patch,
+        language: messageLang,
+      });
+    }
+  };
 
   const advanceOrClose = async () => {
     await onProcessed();
@@ -140,7 +224,7 @@ export const FollowUpApprovalPopup: React.FC<FollowUpApprovalPopupProps> = ({
         if (!smsReady) {
           // Honest status: NEVER mark as sent when provider is not configured
           if (current.kind === 'dosage') {
-            await updateDosageMilestone(tenant.id, current.dosage, current.milestoneKey, {
+            await persistDosageOutcome({
               messageBody: body,
               channel: 'sms',
               status: 'failed',
@@ -210,7 +294,7 @@ export const FollowUpApprovalPopup: React.FC<FollowUpApprovalPopupProps> = ({
           res.error || data.error || data.errorSummary || firstResult?.error || (!res.ok ? `HTTP ${res.status}` : '');
 
         if (current.kind === 'dosage') {
-          await updateDosageMilestone(tenant.id, current.dosage, current.milestoneKey, {
+          await persistDosageOutcome({
             messageBody: body,
             channel: 'sms',
             status: submitted ? 'approved_sent' : 'failed',
@@ -294,7 +378,7 @@ export const FollowUpApprovalPopup: React.FC<FollowUpApprovalPopupProps> = ({
             : 'failed';
 
         if (current.kind === 'dosage') {
-          await updateDosageMilestone(tenant.id, current.dosage, current.milestoneKey, {
+          await persistDosageOutcome({
             messageBody: body,
             channel: 'whatsapp',
             status: res.ok ? 'approved_sent' : 'failed',
@@ -371,7 +455,7 @@ export const FollowUpApprovalPopup: React.FC<FollowUpApprovalPopupProps> = ({
     const approverName = user.displayName || user.email || 'Authorized Staff';
     try {
       if (current.kind === 'dosage') {
-        await updateDosageMilestone(tenant.id, current.dosage, current.milestoneKey, {
+        await persistDosageOutcome({
           status: 'cancelled',
           approvedByUid: user.uid,
           approvedByName: approverName,
@@ -405,11 +489,13 @@ export const FollowUpApprovalPopup: React.FC<FollowUpApprovalPopupProps> = ({
 
   const badgeLabel =
     current.kind === 'dosage'
-      ? current.milestoneKey === 'day_10'
-        ? 'DAY 10 DOSAGE CHECK-IN (20 DAYS LEFT)'
-        : current.milestoneKey === 'day_20'
-          ? 'DAY 20 DOSAGE CHECK-IN (10 DAYS LEFT)'
-          : 'DAY 30 DOSAGE COMPLETION (CONSULT HEALTHCARE PRO)'
+      ? current.dayOffset && current.dayOffset !== 10 && current.dayOffset !== 20 && current.dayOffset !== 30
+        ? `DAY ${current.dayOffset} DOSAGE REMINDER${current.cycleNumber && current.cycleNumber > 1 ? ` (CYCLE ${current.cycleNumber})` : ''}`
+        : current.milestoneKey === 'day_10' || current.dayOffset === 10
+          ? 'DAY 10 DOSAGE CHECK-IN (20 DAYS LEFT)'
+          : current.milestoneKey === 'day_20' || current.dayOffset === 20
+            ? 'DAY 20 DOSAGE CHECK-IN (10 DAYS LEFT)'
+            : 'DAY 30 DOSAGE COMPLETION (CONSULT HEALTHCARE PRO)'
       : `72-HOUR REGISTERED NON-PURCHASER (${current.hoursSinceRegistration}h SINCE SIGN-UP)`;
 
   return (
@@ -479,6 +565,42 @@ export const FollowUpApprovalPopup: React.FC<FollowUpApprovalPopupProps> = ({
               <strong>Medical Safety Safeguard:</strong> Day 30 messages advise consulting a qualified healthcare professional before starting another cycle. Never prescribe or instruct medication changes.
             </div>
           )}
+
+          {/* Language Selector (Swahili & English — automatically saved to customer profile) */}
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div>
+              <span className="text-xs font-semibold text-slate-700 dark:text-slate-300">
+                Message Language
+              </span>
+              <span className="block text-[10px] text-slate-500">
+                Saved as customer&apos;s preferred language for future reminders
+              </span>
+            </div>
+            <div className="inline-flex rounded-xl bg-slate-100 dark:bg-slate-800 p-1 text-xs font-semibold">
+              <button
+                type="button"
+                onClick={() => handleSwitchMessageLanguage('sw')}
+                className={`px-3 py-1.5 rounded-lg transition-colors ${
+                  messageLang === 'sw'
+                    ? 'bg-[#132B67] text-white'
+                    : 'text-slate-600 dark:text-slate-300'
+                }`}
+              >
+                Swahili (SW)
+              </button>
+              <button
+                type="button"
+                onClick={() => handleSwitchMessageLanguage('en')}
+                className={`px-3 py-1.5 rounded-lg transition-colors ${
+                  messageLang === 'en'
+                    ? 'bg-[#132B67] text-white'
+                    : 'text-slate-600 dark:text-slate-300'
+                }`}
+              >
+                English (EN)
+              </button>
+            </div>
+          </div>
 
           {/* Channel Selector */}
           <div className="flex items-center justify-between gap-3">

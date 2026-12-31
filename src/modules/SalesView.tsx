@@ -34,11 +34,14 @@ import {
   updateSaleStatus,
 } from '../lib/firestoreService';
 import { formatMoney, todayIsoDate } from '../lib/format';
-import { formatUserError } from '../lib/firebase';
+import { auth, formatUserError } from '../lib/firebase';
 import { REVIEW_FLAG_LABELS, type HistoricalReviewFlag } from '../lib/historicalSalesImporter';
 import { downloadSaleReceiptPdf } from '../lib/pdfReceipt';
 import { ThermalReceipt, printThermalReceiptElement } from '../components/ThermalReceipt';
 import { EditSaleModal } from '../components/EditSaleModal';
+import { EditSaleBuyingCostModal } from '../components/EditSaleBuyingCostModal';
+import { isSupplementShopTenant } from '../lib/industryModules';
+import { resolveSaleBuyingCost, type ResolvedSaleCostSummary } from '../lib/supplementCapitalEngine';
 import { OFFICIAL_2026_REFERENCE } from '../lib/reconciliationEngine';
 import { calculateVat, NON_TRA_RECEIPT_DISCLAIMER_EN } from '../lib/vatEngine';
 import { ErpEmptyState, ErpPageHero, ErpStatCard, ErpTablePagination } from '../components/ErpUi';
@@ -161,6 +164,8 @@ export const SalesView: React.FC<SalesViewProps> = ({
   const [selectedSale, setSelectedSale] = useState<Sale | null>(null);
   const [selectedReceiptVersion, setSelectedReceiptVersion] = useState<number | null>(null);
   const [editModalSale, setEditModalSale] = useState<Sale | null>(null);
+  const [editBuyingCostSale, setEditBuyingCostSale] = useState<Sale | null>(null);
+  const [missingCostOnly, setMissingCostOnly] = useState(false);
   const [addPayAmount, setAddPayAmount] = useState('');
   const [addPayMethod, setAddPayMethod] = useState<PaymentMethod>('cash');
   const [addPayRef, setAddPayRef] = useState('');
@@ -214,8 +219,35 @@ export const SalesView: React.FC<SalesViewProps> = ({
     return Array.from(set).sort((a, b) => a.localeCompare(b));
   }, [sales, employees]);
 
+  const isSupplementShop = isSupplementShopTenant(tenant);
+
+  const productCostsByProductId = useMemo(() => {
+    const map: Record<string, ProductCost> = {};
+    for (const pc of productCosts) map[pc.productId] = pc;
+    return map;
+  }, [productCosts]);
+
+  const resolvedCostBySaleId = useMemo(() => {
+    const map: Record<string, ResolvedSaleCostSummary> = {};
+    if (!isOwner || !isSupplementShop) return map;
+    for (const s of sales) {
+      map[s.id] = resolveSaleBuyingCost(s, saleFinMap[s.id], productCostsByProductId, productsMap);
+    }
+    return map;
+  }, [isOwner, isSupplementShop, sales, saleFinMap, productCostsByProductId, productsMap]);
+
+  const missingBuyingCostCount = useMemo(() => {
+    if (!isOwner || !isSupplementShop) return 0;
+    return Object.values(resolvedCostBySaleId).filter(
+      (r) => !r.isCancelled && (r.costStatus === 'missing' || r.costStatus === 'partial')
+    ).length;
+  }, [isOwner, isSupplementShop, resolvedCostBySaleId]);
+
   const getSaleProfit = (sale: Sale): number => {
     if (!isOwner) return 0;
+    if (isSupplementShop && resolvedCostBySaleId[sale.id]) {
+      return resolvedCostBySaleId[sale.id].grossProfit;
+    }
     const fin = saleFinMap[sale.id];
     if (fin) return fin.profit;
     return sale.totalAmount - sale.costOfGoods;
@@ -263,6 +295,10 @@ export const SalesView: React.FC<SalesViewProps> = ({
       if (balanceFilter === 'settled' && s.balanceDue > 0) return false;
       if (staffFilter !== 'all' && s.soldByName !== staffFilter) return false;
       if (reviewOnly && !hasActionableReviewFlags(s)) return false;
+      if (missingCostOnly && isOwner && isSupplementShop) {
+        const rc = resolvedCostBySaleId[s.id];
+        if (!rc || rc.isCancelled || rc.costStatus === 'complete') return false;
+      }
       if (q) {
         const cust = s.customerId ? customersById[s.customerId] : undefined;
         const hitReceipt = s.receiptNumber.toLowerCase().includes(q);
@@ -1029,6 +1065,24 @@ export const SalesView: React.FC<SalesViewProps> = ({
             </button>
           )}
 
+          {isOwner && isSupplementShop && missingBuyingCostCount > 0 && (
+            <button
+              type="button"
+              onClick={() => {
+                setMissingCostOnly((v) => !v);
+                setPage(1);
+              }}
+              className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg border transition-colors ${
+                missingCostOnly
+                  ? 'bg-[#132B67] text-white border-[#132B67]'
+                  : 'bg-amber-50 dark:bg-amber-950/30 text-amber-900 dark:text-amber-300 border-amber-300 dark:border-amber-700'
+              }`}
+            >
+              <AlertTriangle className="w-3.5 h-3.5" />
+              Missing Buying Cost ({missingBuyingCostCount})
+            </button>
+          )}
+
           {hasActiveFilter && (
             <button
               type="button"
@@ -1089,6 +1143,9 @@ export const SalesView: React.FC<SalesViewProps> = ({
                     <th className="px-4 py-3">Status</th>
                     <th className="px-4 py-3 text-right">Total</th>
                     <th className="px-4 py-3 text-right">Balance</th>
+                    {isOwner && isSupplementShop && (
+                      <th className="px-4 py-3 text-right">Buying Cost</th>
+                    )}
                     {isOwner && <th className="px-4 py-3 text-right">Profit</th>}
                     <th className="px-4 py-3 text-right">Action</th>
                   </tr>
@@ -1141,13 +1198,60 @@ export const SalesView: React.FC<SalesViewProps> = ({
                             {s.balanceDue > 0 ? formatMoney(s.balanceDue, cur) : 'Paid'}
                           </span>
                         </td>
+                        {isOwner && isSupplementShop && (() => {
+                          const rc = resolvedCostBySaleId[s.id];
+                          if (s.status === 'cancelled') {
+                            return (
+                              <td className="px-4 py-3 text-right font-mono-num text-xs text-slate-400 whitespace-nowrap">
+                                —
+                              </td>
+                            );
+                          }
+                          if (rc && rc.costStatus === 'missing') {
+                            return (
+                              <td className="px-4 py-3 text-right text-xs whitespace-nowrap">
+                                <span className="inline-flex items-center gap-1 text-amber-700 dark:text-amber-400 font-semibold">
+                                  <AlertTriangle className="w-3 h-3" />
+                                  Missing cost
+                                </span>
+                              </td>
+                            );
+                          }
+                          return (
+                            <td className="px-4 py-3 text-right font-mono-num text-xs whitespace-nowrap">
+                              <div className="font-semibold text-slate-800 dark:text-slate-200">
+                                {formatMoney(rc ? rc.totalBuyingCost : s.costOfGoods, cur)}
+                              </div>
+                              {rc && rc.costStatus === 'partial' && (
+                                <div className="text-[10px] font-sans font-semibold text-amber-700 dark:text-amber-400">
+                                  Partial ({rc.missingItemCount} missing)
+                                </div>
+                              )}
+                            </td>
+                          );
+                        })()}
                         {isOwner && (
                           <td className="px-4 py-3 text-right font-mono-num text-xs font-semibold text-emerald-700 dark:text-emerald-400 whitespace-nowrap">
-                            {s.status === 'cancelled' ? '—' : formatMoney(getSaleProfit(s), cur)}
+                            {s.status === 'cancelled'
+                              ? '—'
+                              : isSupplementShop && resolvedCostBySaleId[s.id]?.costStatus === 'missing'
+                                ? <span className="text-amber-700 dark:text-amber-400 font-sans">Needs cost</span>
+                                : formatMoney(getSaleProfit(s), cur)}
                           </td>
                         )}
                         <td className="px-4 py-3 text-right whitespace-nowrap">
                           <div className="inline-flex items-center gap-1.5 justify-end">
+                            {isOwner && canWrite && isSupplementShop && s.status !== 'cancelled' && (
+                              <button
+                                type="button"
+                                onClick={() => setEditBuyingCostSale(s)}
+                                className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-semibold text-[#132B67] dark:text-sky-300 bg-sky-50 dark:bg-sky-950/50 border border-sky-200 dark:border-sky-800 hover:bg-sky-100 rounded-lg"
+                                title="Edit product buying cost (capital) without duplicating sale"
+                              >
+                                <Lock className="w-3 h-3" />
+                                Cost
+                              </button>
+                            )}
                             {isOwner && canWrite && (
                               <button
                                 type="button"
@@ -1200,6 +1304,31 @@ export const SalesView: React.FC<SalesViewProps> = ({
           existingSales={sales}
           onClose={() => setShowHistoricalImport(false)}
           onImportComplete={onRefresh}
+        />
+      )}
+
+      {/* SUPPLEMENT SHOP OWNER/ADMIN BUYING COST EDITOR MODAL */}
+      {editBuyingCostSale && isOwner && isSupplementShop && (
+        <EditSaleBuyingCostModal
+          tenant={tenant}
+          sale={editBuyingCostSale}
+          saleFinancial={saleFinMap[editBuyingCostSale.id]}
+          products={products}
+          productCosts={productCosts}
+          editorName={
+            auth.currentUser?.displayName ||
+            auth.currentUser?.email ||
+            tenant.ownerName ||
+            'Admin'
+          }
+          onClose={() => setEditBuyingCostSale(null)}
+          onSaved={async () => {
+            await onRefresh();
+            setFeedback({
+              type: 'ok',
+              text: `Buying cost updated for ${editBuyingCostSale.receiptNumber}. Profit & Capital totals recalculated and logged to Audit Trail.`,
+            });
+          }}
         />
       )}
 
@@ -1472,11 +1601,21 @@ export const SalesView: React.FC<SalesViewProps> = ({
               {/* OWNER-ONLY INTERNAL FINANCIAL BREAKDOWN (NEVER printed, NEVER shown to non-owners) */}
               {isOwner && (
                 <div className="no-print rounded-xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700 p-4 space-y-3">
-                  <div className="flex items-center justify-between">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
                     <div className="inline-flex items-center gap-1.5 text-xs font-bold text-[#132B67] dark:text-sky-300">
                       <Lock className="w-3.5 h-3.5" />
                       Owner Financial Breakdown (Private — Excluded from Customer Receipts)
                     </div>
+                    {isSupplementShop && canWrite && selectedSale.status !== 'cancelled' && (
+                      <button
+                        type="button"
+                        onClick={() => setEditBuyingCostSale(selectedSale)}
+                        className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-bold text-white bg-[#132B67] hover:bg-[#0F2557] rounded-lg"
+                      >
+                        <Edit3 className="w-3 h-3" />
+                        Edit Buying Cost
+                      </button>
+                    )}
                   </div>
                   <div
                     className={`grid grid-cols-2 ${

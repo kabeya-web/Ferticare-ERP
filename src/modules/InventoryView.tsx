@@ -27,6 +27,7 @@ import {
   TABASAMU_CATALOG_SYNC_VERSION,
   TABASAMU_PRODUCT_CATALOG,
 } from '../lib/tabasamuCatalog';
+import { isSupplementShopTenant } from '../lib/industryModules';
 import { ErpEmptyState, ErpPageHero, ErpStatCard, ErpTablePagination } from '../components/ErpUi';
 import {
   getCategoriesForBusinessType,
@@ -98,6 +99,10 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
   const [isPublic, setIsPublic] = useState(true);
   const [requiresPrescription, setRequiresPrescription] = useState(false);
   const [hideWhenOutOfStock, setHideWhenOutOfStock] = useState(false);
+  const [defaultFollowUpIntervalDays, setDefaultFollowUpIntervalDays] = useState('');
+  const [defaultFollowUpDaysInput, setDefaultFollowUpDaysInput] = useState('');
+  const [defaultFollowUpRecurring, setDefaultFollowUpRecurring] = useState(false);
+  const [followUpInstructions, setFollowUpInstructions] = useState('');
 
   // Stock Adjustment Modal
   const [adjProduct, setAdjProduct] = useState<Product | null>(null);
@@ -110,6 +115,7 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
   const [feedback, setFeedback] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
 
   const isTabasamu = isTabasamuTenant(tenant);
+  const isSupplementShop = isSupplementShopTenant(tenant);
   const missingTabasamuCount = useMemo(
     () => (isTabasamu ? getTabasamuCatalogMissingCount(products) : 0),
     [isTabasamu, products]
@@ -250,6 +256,10 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
     setIsPublic(true);
     setRequiresPrescription(false);
     setHideWhenOutOfStock(false);
+    setDefaultFollowUpIntervalDays('');
+    setDefaultFollowUpDaysInput('');
+    setDefaultFollowUpRecurring(false);
+    setFollowUpInstructions('');
     setModalOpen(true);
   };
 
@@ -286,6 +296,16 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
     setIsPublic(Boolean(p.isPublic));
     setRequiresPrescription(Boolean(p.requiresPrescription));
     setHideWhenOutOfStock(Boolean(p.hideWhenOutOfStock));
+    setDefaultFollowUpIntervalDays(
+      p.defaultFollowUpIntervalDays ? String(p.defaultFollowUpIntervalDays) : ''
+    );
+    setDefaultFollowUpDaysInput(
+      Array.isArray(p.defaultFollowUpDays) && p.defaultFollowUpDays.length > 0
+        ? p.defaultFollowUpDays.join(', ')
+        : ''
+    );
+    setDefaultFollowUpRecurring(Boolean(p.defaultFollowUpRecurring));
+    setFollowUpInstructions(p.followUpInstructions || '');
     setModalOpen(true);
   };
 
@@ -333,6 +353,27 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
         requiresPrescription,
         hideWhenOutOfStock,
         showOutOfStock: false,
+        ...(isSupplementShop
+          ? {
+              defaultFollowUpIntervalDays: defaultFollowUpIntervalDays.trim()
+                ? Math.max(0, Math.min(180, Math.round(Number(defaultFollowUpIntervalDays) || 0)))
+                : undefined,
+              defaultFollowUpDays: defaultFollowUpDaysInput.trim()
+                ? Array.from(
+                    new Set(
+                      defaultFollowUpDaysInput
+                        .split(/[,\s]+/)
+                        .map((s) => Math.round(Number(s.trim())))
+                        .filter((n) => Number.isFinite(n) && n >= 1 && n <= 365)
+                    )
+                  )
+                    .sort((a, b) => a - b)
+                    .slice(0, 12)
+                : undefined,
+              defaultFollowUpRecurring,
+              followUpInstructions: followUpInstructions.trim() || undefined,
+            }
+          : {}),
       };
       const tenantMeta = { id: tenant.id, name: tenant.name, currency: tenant.currency };
       if (editing) {
@@ -1184,6 +1225,64 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
                   />
                 </div>
               </div>
+
+              {/* Supplement Shop Optional Patient Dosage Follow-Up Defaults */}
+              {isSupplementShop && (
+                <div className="p-3.5 rounded-xl bg-sky-50/60 dark:bg-sky-950/20 border border-sky-200 dark:border-sky-800 space-y-2.5">
+                  <div className="text-xs font-bold text-[#132B67] dark:text-sky-300">
+                    Patient Follow-Up Schedule Defaults (Optional · Supplement Shop)
+                  </div>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    <div>
+                      <label className="block text-[11px] font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                        Default Interval (days, e.g. 10 or 14)
+                      </label>
+                      <input
+                        type="number"
+                        min={0}
+                        max={180}
+                        value={defaultFollowUpIntervalDays}
+                        onChange={(e) => setDefaultFollowUpIntervalDays(e.target.value)}
+                        placeholder="e.g. 10"
+                        className="w-full px-3 py-1.5 text-xs font-mono-num bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-lg"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-[11px] font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                        Custom Milestone Days (e.g. 10, 20, 30)
+                      </label>
+                      <input
+                        type="text"
+                        value={defaultFollowUpDaysInput}
+                        onChange={(e) => setDefaultFollowUpDaysInput(e.target.value)}
+                        placeholder="10, 20, 30"
+                        className="w-full px-3 py-1.5 text-xs font-mono-num bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-lg"
+                      />
+                    </div>
+                  </div>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 items-center">
+                    <input
+                      type="text"
+                      maxLength={400}
+                      value={followUpInstructions}
+                      onChange={(e) => setFollowUpInstructions(e.target.value)}
+                      placeholder="Care check-in note (never alters prescribed dosage)"
+                      className="w-full px-3 py-1.5 text-xs bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-lg"
+                    />
+                    <label className="flex items-center gap-2 text-xs cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={defaultFollowUpRecurring}
+                        onChange={(e) => setDefaultFollowUpRecurring(e.target.checked)}
+                        className="rounded border-slate-300"
+                      />
+                      <span className="font-medium text-slate-700 dark:text-slate-200">
+                        Enable recurring follow-up cycles by default
+                      </span>
+                    </label>
+                  </div>
+                </div>
+              )}
 
               {/* Marketplace & Rx checkboxes */}
               <div className="space-y-2 pt-2 border-t border-slate-200 dark:border-slate-800 text-xs">

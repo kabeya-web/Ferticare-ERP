@@ -142,21 +142,6 @@ service cloud.firestore {
                 && empHasAny(get(/databases/$(database)/documents/tenants/$(tenantId)/employees/$(request.auth.uid)).data, p1, p2, p3, p4)));
     }
 
-    function tenantDocCanWrite1(t, tenantId, p1) {
-      return tenantSubActive(t)
-        && (t.get('ownerId', '') == request.auth.uid
-            || (exists(/databases/$(database)/documents/tenants/$(tenantId)/employees/$(request.auth.uid))
-                && empHasPerm(get(/databases/$(database)/documents/tenants/$(tenantId)/employees/$(request.auth.uid)).data, p1)));
-    }
-
-    function tenantDocCanWrite2(t, tenantId, p1, p2) {
-      return tenantSubActive(t)
-        && (t.get('ownerId', '') == request.auth.uid
-            || (exists(/databases/$(database)/documents/tenants/$(tenantId)/employees/$(request.auth.uid))
-                && (empHasPerm(get(/databases/$(database)/documents/tenants/$(tenantId)/employees/$(request.auth.uid)).data, p1)
-                    || empHasPerm(get(/databases/$(database)/documents/tenants/$(tenantId)/employees/$(request.auth.uid)).data, p2))));
-    }
-
     function canTenantWriteAny(tenantId, p1, p2, p3, p4) {
       return isVerified() && (
         (exists(/databases/$(database)/documents/tenants/$(tenantId))
@@ -166,29 +151,11 @@ service cloud.firestore {
     }
 
     function canTenantWrite2(tenantId, p1, p2) {
-      return isVerified() && (
-        (exists(/databases/$(database)/documents/tenants/$(tenantId))
-          && tenantDocCanWrite2(get(/databases/$(database)/documents/tenants/$(tenantId)).data, tenantId, p1, p2))
-        || isAdminUid()
-      );
+      return canTenantWriteAny(tenantId, p1, p2, '', '');
     }
 
     function canTenantWrite1(tenantId, permField) {
-      return isVerified() && (
-        (exists(/databases/$(database)/documents/tenants/$(tenantId))
-          && tenantDocCanWrite1(get(/databases/$(database)/documents/tenants/$(tenantId)).data, tenantId, permField))
-        || isAdminUid()
-      );
-    }
-
-    function canManageProducts(tenantId) {
-      return isAdminUid()
-        || (exists(/databases/$(database)/documents/tenants/$(tenantId))
-            && tenantDocCanWrite1(get(/databases/$(database)/documents/tenants/$(tenantId)).data, tenantId, 'canManageInventory'));
-    }
-
-    function canReadDoc(tenantId, docId) {
-      return isValidId(tenantId) && isValidId(docId) && canTenantRead(tenantId);
+      return canTenantWriteAny(tenantId, permField, '', '', '');
     }
 
     function canAdminDelete(tenantId, docId) {
@@ -385,10 +352,14 @@ service cloud.firestore {
         && okNum(chg, 'stockQuantity')
         && okNum(chg, 'lowStockThreshold')
         && okBool(chg, 'isPublic')
+        && okBool(chg, 'defaultFollowUpRecurring')
+        && okStr(chg, 'followUpInstructions', 0, 400)
+        && (!('defaultFollowUpIntervalDays' in chg) || (incoming().defaultFollowUpIntervalDays is int && incoming().defaultFollowUpIntervalDays >= 0 && incoming().defaultFollowUpIntervalDays <= 180))
+        && (!('defaultFollowUpDays' in chg) || (incoming().defaultFollowUpDays is list && incoming().defaultFollowUpDays.size() <= 12))
         && (
           isAdminUid()
           || (
-            canManageProducts(tenantId)
+            canTenantWrite1(tenantId, 'canManageInventory')
             && (!('purchasePrice' in chg) || isTenantOwner(tenantId))
             && chg.hasOnly([
               'sku', 'name', 'brandName', 'genericName', 'strength', 'dosageForm', 'packaging',
@@ -397,7 +368,9 @@ service cloud.firestore {
               'purchasePrice', 'sellingPrice',
               'stockQuantity', 'lowStockThreshold', 'expiryDate', 'unit', 'isPublic',
               'isVisible', 'isMapped', 'mappedCatalogCode',
-              'requiresPrescription', 'hideWhenOutOfStock', 'showOutOfStock', 'updatedAt'
+              'requiresPrescription', 'hideWhenOutOfStock', 'showOutOfStock',
+              'defaultFollowUpIntervalDays', 'defaultFollowUpDays', 'defaultFollowUpRecurring', 'followUpInstructions',
+              'updatedAt'
             ])
           )
           || (
@@ -416,6 +389,7 @@ service cloud.firestore {
         && okNum(chg, 'totalPurchases')
         && okNum(chg, 'totalDebt')
         && okEnum(chg, 'customerType', ['existing', 'potential', 'inactive'])
+        && okEnum(chg, 'preferredLanguage', ['sw', 'en'])
         && (
           isAdmin()
           || (
@@ -423,14 +397,14 @@ service cloud.firestore {
             && chg.hasOnly([
               'fullName', 'phone', 'altPhone', 'email', 'address', 'region', 'district',
               'customerType', 'optOutMarketing', 'assignedStaffName', 'archived', 'notes',
-              'totalPurchases', 'totalDebt', 'lastFollowUpDate', 'updatedAt'
+              'preferredLanguage', 'totalPurchases', 'totalDebt', 'lastFollowUpDate', 'updatedAt'
             ])
           )
           || (
             canTenantWrite1(tenantId, 'canManageFollowUps')
             && chg.hasOnly([
               'altPhone', 'email', 'address', 'region', 'district', 'customerType',
-              'assignedStaffName', 'notes', 'lastFollowUpDate', 'updatedAt'
+              'assignedStaffName', 'notes', 'preferredLanguage', 'lastFollowUpDate', 'updatedAt'
             ])
           )
           || (
@@ -1012,7 +986,8 @@ service cloud.firestore {
           'brandName', 'genericName', 'strength', 'dosageForm', 'packaging',
           'batchNumber', 'manufacturer', 'barcode', 'storageRequirements', 'supplierName',
           'imageUrl', 'intendedUse', 'dosageInfo', 'precautions', 'isVisible', 'isMapped',
-          'mappedCatalogCode', 'requiresPrescription', 'hideWhenOutOfStock', 'showOutOfStock', 'sourceRecordId'
+          'mappedCatalogCode', 'requiresPrescription', 'hideWhenOutOfStock', 'showOutOfStock', 'sourceRecordId',
+          'defaultFollowUpIntervalDays', 'defaultFollowUpDays', 'defaultFollowUpRecurring', 'followUpInstructions'
         ])
         && data.tenantId == tenantId
         && isValidString(data.sku, 1, 64)
@@ -1031,7 +1006,11 @@ service cloud.firestore {
         && data.updatedAt is timestamp
         && isOptString(data, 'imageUrl', 200000)
         && isOptBool(data, 'isVisible')
-        && isOptBool(data, 'requiresPrescription');
+        && isOptBool(data, 'requiresPrescription')
+        && isOptIntRange(data, 'defaultFollowUpIntervalDays', 0, 180)
+        && (!('defaultFollowUpDays' in data) || (data.defaultFollowUpDays is list && data.defaultFollowUpDays.size() <= 12))
+        && isOptBool(data, 'defaultFollowUpRecurring')
+        && isOptString(data, 'followUpInstructions', 400);
     }
 
     function isValidProductCost(data, tenantId, productId) {
@@ -1181,7 +1160,7 @@ service cloud.firestore {
       return hasKeys(data, [
           'tenantId', 'fullName', 'phone', 'email', 'address', 'notes',
           'totalPurchases', 'totalDebt', 'lastFollowUpDate', 'createdBy', 'createdAt', 'updatedAt'
-        ], ['altPhone', 'region', 'district', 'customerType', 'optOutMarketing', 'assignedStaffName', 'archived', 'sourceRecordId'])
+        ], ['altPhone', 'region', 'district', 'customerType', 'optOutMarketing', 'assignedStaffName', 'archived', 'preferredLanguage', 'sourceRecordId'])
         && data.tenantId == tenantId
         && isValidString(data.fullName, 1, 120)
         && isValidString(data.phone, 0, 40)
@@ -1194,6 +1173,7 @@ service cloud.firestore {
         && isOptBool(data, 'optOutMarketing')
         && isOptString(data, 'assignedStaffName', 120)
         && isOptBool(data, 'archived')
+        && (!('preferredLanguage' in data) || data.preferredLanguage in ['sw', 'en'])
         && isValidString(data.notes, 0, 800)
         && isNonNegNumber(data.totalPurchases)
         && isNonNegNumber(data.totalDebt)
@@ -1270,7 +1250,10 @@ service cloud.firestore {
       return hasKeys(data, [
           'tenantId', 'saleId', 'receiptNumber', 'totalCost', 'totalSales', 'profit',
           'itemCosts', 'createdAt', 'updatedAt'
-        ], ['directCost'])
+        ], [
+          'directCost', 'costStatus', 'missingCostItemCount',
+          'lastCostEditedBy', 'lastCostEditedByUid', 'lastCostEditedAtIso', 'lastCostEditReason'
+        ])
         && data.tenantId == tenantId
         && data.saleId == saleId
         && isValidString(data.receiptNumber, 1, 64)
@@ -1279,6 +1262,12 @@ service cloud.firestore {
         && isNonNegNumber(data.totalSales)
         && isAnyNumber(data.profit)
         && data.itemCosts is list && data.itemCosts.size() <= 50 && (data.itemCosts.size() == 0 || data.itemCosts[0] is map)
+        && (!('costStatus' in data) || data.costStatus in ['complete', 'partial', 'missing'])
+        && isOptNonNeg(data, 'missingCostItemCount')
+        && isOptString(data, 'lastCostEditedBy', 120)
+        && isOptId(data, 'lastCostEditedByUid')
+        && isOptString(data, 'lastCostEditedAtIso', 60)
+        && isOptString(data, 'lastCostEditReason', 300)
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
     }
@@ -1573,7 +1562,8 @@ service cloud.firestore {
         ], [
           'showOutOfStock', 'hiddenExpenseCategories', 'savingsAccounts',
           'pharmacyApprovalSettings', 'pharmacyCustomRoles',
-          'pharmacyOfficePosEnabled', 'pharmacyOfficePosUpdatedAt'
+          'pharmacyOfficePosEnabled', 'pharmacyOfficePosUpdatedAt',
+          'dosageReminderMode', 'dosageDefaultLanguage'
         ])
         && data.tenantId == tenantId
         && data.whatsappProvider in ['whatsapp_cloud_api', 'twilio', 'wa_me_direct']
@@ -1590,6 +1580,8 @@ service cloud.firestore {
         && (!('pharmacyCustomRoles' in data) || (data.pharmacyCustomRoles is list && data.pharmacyCustomRoles.size() <= 25 && (data.pharmacyCustomRoles.size() == 0 || data.pharmacyCustomRoles[0] is map)))
         && isOptBool(data, 'pharmacyOfficePosEnabled')
         && isOptString(data, 'pharmacyOfficePosUpdatedAt', 60)
+        && (!('dosageReminderMode' in data) || data.dosageReminderMode in ['admin_approval', 'automatic'])
+        && (!('dosageDefaultLanguage' in data) || data.dosageDefaultLanguage in ['sw', 'en'])
         && data.updatedAt is timestamp;
     }
 
@@ -1747,14 +1739,38 @@ service cloud.firestore {
     }
 
     function isValidDosageFollowUp(data, tenantId) {
-      return hasKeys(data, ['tenantId', 'customerId', 'patientName', 'phone', 'productName', 'dosageDate', 'notes', 'responsibleStaffUid', 'responsibleStaffName', 'consentGiven', 'preferredChannel', 'milestones', 'createdBy', 'createdAt', 'updatedAt'], ['productId', 'movedToCustomerAt', 'movedToCustomerByName'])
+      return hasKeys(data, [
+          'tenantId', 'customerId', 'patientName', 'phone', 'productName', 'dosageDate',
+          'notes', 'responsibleStaffUid', 'responsibleStaffName', 'consentGiven',
+          'preferredChannel', 'milestones', 'createdBy', 'createdAt', 'updatedAt'
+        ], [
+          'productId', 'movedToCustomerAt', 'movedToCustomerByName',
+          'firstMedicineDate', 'preferredLanguage', 'scheduleType', 'intervalDays',
+          'customMilestoneDays', 'recurring', 'maxCycles', 'currentCycle', 'planStatus',
+          'scheduleApproved', 'scheduleApprovedByUid', 'scheduleApprovedByName',
+          'scheduleApprovedAtIso', 'reminders'
+        ])
         && data.tenantId == tenantId
         && (data.customerId == '' || isValidId(data.customerId))
         && isValidString(data.patientName, 1, 120)
         && isValidString(data.phone, 0, 40)
-        && (!('productId' in data) || data.productId == '' || isValidId(data.productId))
+        && isOptId(data, 'productId')
         && isValidString(data.productName, 1, 160)
         && isValidString(data.dosageDate, 4, 32)
+        && isOptString(data, 'firstMedicineDate', 32)
+        && (!('preferredLanguage' in data) || data.preferredLanguage in ['sw', 'en'])
+        && (!('scheduleType' in data) || data.scheduleType in ['milestones_10_20_30', 'custom_interval', 'custom_days'])
+        && isOptIntRange(data, 'intervalDays', 1, 180)
+        && (!('customMilestoneDays' in data) || (data.customMilestoneDays is list && data.customMilestoneDays.size() <= 12))
+        && isOptBool(data, 'recurring')
+        && isOptIntRange(data, 'maxCycles', 1, 12)
+        && isOptIntRange(data, 'currentCycle', 1, 12)
+        && (!('planStatus' in data) || data.planStatus in ['active', 'paused', 'completed', 'cancelled'])
+        && isOptBool(data, 'scheduleApproved')
+        && isOptId(data, 'scheduleApprovedByUid')
+        && isOptString(data, 'scheduleApprovedByName', 120)
+        && isOptString(data, 'scheduleApprovedAtIso', 60)
+        && (!('reminders' in data) || (data.reminders is list && data.reminders.size() <= 60))
         && isValidString(data.notes, 0, 600)
         && (data.responsibleStaffUid == '' || isValidId(data.responsibleStaffUid))
         && isValidString(data.responsibleStaffName, 1, 120)
@@ -1780,7 +1796,7 @@ service cloud.firestore {
         && data.status in ['pending', 'approved_sent', 'dismissed', 'auto_closed_purchased']
         && isValidString(data.messageBody, 1, 1200)
         && data.channel in ['whatsapp', 'sms']
-        && (!('approvedByUid' in data) || data.approvedByUid == '' || isValidId(data.approvedByUid))
+        && isOptId(data, 'approvedByUid')
         && isOptString(data, 'approvedByName', 120)
         && isOptString(data, 'handledAt', 40)
         && isOptString(data, 'deliveryStatus', 40)
@@ -1793,9 +1809,9 @@ service cloud.firestore {
         && data.tenantId == tenantId
         && data.docType in ['proforma', 'invoice', 'receipt']
         && isValidString(data.docNumber, 1, 64)
-        && (!('linkedProformaId' in data) || data.linkedProformaId == '' || isValidId(data.linkedProformaId))
-        && (!('linkedInvoiceId' in data) || data.linkedInvoiceId == '' || isValidId(data.linkedInvoiceId))
-        && (!('linkedSaleId' in data) || data.linkedSaleId == '' || isValidId(data.linkedSaleId))
+        && isOptId(data, 'linkedProformaId')
+        && isOptId(data, 'linkedInvoiceId')
+        && isOptId(data, 'linkedSaleId')
         && (data.customerId == '' || isValidId(data.customerId))
         && isValidString(data.customerName, 1, 120)
         && isValidString(data.customerPhone, 0, 40)
@@ -2685,13 +2701,13 @@ service cloud.firestore {
           && incoming().createdAt == request.time
           && incoming().updatedAt == request.time
           && (incoming().purchasePrice == 0 || isTenantOwner(tenantId) || isAdminUid())
-          && canManageProducts(tenantId)
+          && canTenantWrite1(tenantId, 'canManageInventory')
           && isValidProduct(incoming(), tenantId);
         allow update: if canUpdateProductDoc(tenantId, productId);
         allow delete: if isVerified()
           && isValidId(tenantId)
           && isValidId(productId)
-          && canManageProducts(tenantId);
+          && canTenantWrite1(tenantId, 'canManageInventory');
       }
 
       // 5b-ii. Product Buying Costs (Owner, Super Admin, or explicitly authorized Pharmacy staff)
@@ -2796,7 +2812,17 @@ service cloud.firestore {
               && isOptNonNeg(incoming(), 'directCost')
               && isOptNonNeg(incoming(), 'totalSales')
               && (!('profit' in incoming()) || isAnyNumber(incoming().profit))
-              && incoming().diff(existing()).affectedKeys().hasOnly(['receiptNumber', 'totalCost', 'directCost', 'totalSales', 'profit', 'itemCosts', 'updatedAt']))
+              && (!('costStatus' in incoming()) || incoming().costStatus in ['complete', 'partial', 'missing'])
+              && isOptNonNeg(incoming(), 'missingCostItemCount')
+              && isOptString(incoming(), 'lastCostEditedBy', 120)
+              && isOptId(incoming(), 'lastCostEditedByUid')
+              && isOptString(incoming(), 'lastCostEditedAtIso', 60)
+              && isOptString(incoming(), 'lastCostEditReason', 300)
+              && incoming().diff(existing()).affectedKeys().hasOnly([
+                'receiptNumber', 'totalCost', 'directCost', 'totalSales', 'profit', 'itemCosts',
+                'costStatus', 'missingCostItemCount', 'lastCostEditedBy', 'lastCostEditedByUid',
+                'lastCostEditedAtIso', 'lastCostEditReason', 'updatedAt'
+              ]))
           );
         allow delete: if isAdmin() && isValidId(tenantId) && isValidId(saleId);
       }
@@ -2939,7 +2965,7 @@ service cloud.firestore {
 
       // 5k-ii. Shop SMS Config (Non-secret metadata)
       match /smsConfig/{configId} {
-        allow get: if canReadDoc(tenantId, configId);
+        allow get: if isValidId(tenantId) && isValidId(configId) && canTenantRead(tenantId);
         allow list: if false;
         allow create, update: if isVerified()
           && isValidId(tenantId)
@@ -3077,7 +3103,7 @@ service cloud.firestore {
         allow delete: if canOwnerDelete(tenantId, categoryId);
       }
 
-      // 5s. Patient Dosage Follow-Ups (Day 10, Day 20, Day 30)
+      // 5s. Patient Dosage Follow-Ups (Day 10/20/30 + Supplement Shop Configurable Bilingual Schedules)
       match /dosageFollowUps/{dosageId} {
         allow read: if isValidId(tenantId) && canTenantRead(tenantId);
         allow create, update: if isValidTenantMutation(tenantId, dosageId, 'createdBy')
@@ -3087,7 +3113,19 @@ service cloud.firestore {
             || (resource != null
               && isOptString(incoming(), 'patientName', 120)
               && isOptString(incoming(), 'phone', 40)
-              && incoming().diff(existing()).affectedKeys().hasOnly(['customerId', 'patientName', 'phone', 'productName', 'dosageDate', 'notes', 'responsibleStaffUid', 'responsibleStaffName', 'consentGiven', 'preferredChannel', 'milestones', 'movedToCustomerAt', 'movedToCustomerByName', 'updatedAt']))
+              && (!('preferredLanguage' in incoming()) || incoming().preferredLanguage in ['sw', 'en'])
+              && (!('scheduleType' in incoming()) || incoming().scheduleType in ['milestones_10_20_30', 'custom_interval', 'custom_days'])
+              && (!('planStatus' in incoming()) || incoming().planStatus in ['active', 'paused', 'completed', 'cancelled'])
+              && (!('reminders' in incoming()) || (incoming().reminders is list && incoming().reminders.size() <= 60))
+              && incoming().diff(existing()).affectedKeys().hasOnly([
+                'customerId', 'patientName', 'phone', 'productName', 'dosageDate', 'firstMedicineDate',
+                'preferredLanguage', 'scheduleType', 'intervalDays', 'customMilestoneDays',
+                'recurring', 'maxCycles', 'currentCycle', 'planStatus',
+                'scheduleApproved', 'scheduleApprovedByUid', 'scheduleApprovedByName', 'scheduleApprovedAtIso',
+                'reminders', 'notes', 'responsibleStaffUid', 'responsibleStaffName',
+                'consentGiven', 'preferredChannel', 'milestones',
+                'movedToCustomerAt', 'movedToCustomerByName', 'updatedAt'
+              ]))
           );
         allow delete: if canOwnerDelete(tenantId, dosageId);
       }

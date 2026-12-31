@@ -569,6 +569,11 @@ export interface Product {
   requiresPrescription?: boolean;
   hideWhenOutOfStock?: boolean;
   showOutOfStock?: boolean;
+  /** Supplement Shop configurable follow-up reminder schedule defaults (optional). */
+  defaultFollowUpIntervalDays?: number;
+  defaultFollowUpDays?: number[];
+  defaultFollowUpRecurring?: boolean;
+  followUpInstructions?: string;
   sourceRecordId?: string;
   createdBy: string;
   createdAt: Timestamp | null;
@@ -754,6 +759,8 @@ export interface Customer {
   optOutMarketing?: boolean;
   assignedStaffName?: string;
   archived?: boolean;
+  /** Customer's preferred messaging language for dosage & follow-up communications. */
+  preferredLanguage?: 'sw' | 'en';
   notes: string;
   totalPurchases: number;
   totalDebt: number;
@@ -892,7 +899,20 @@ export interface SaleFinancial {
   directCost?: number;
   totalSales: number;
   profit: number;
-  itemCosts: Array<{ productId: string; unitCost: number; qty: number; totalCost: number }>;
+  itemCosts: Array<{
+    productId: string;
+    productName?: string;
+    unitCost: number;
+    qty: number;
+    totalCost: number;
+    costMissing?: boolean;
+  }>;
+  costStatus?: 'complete' | 'partial' | 'missing';
+  missingCostItemCount?: number;
+  lastCostEditedBy?: string;
+  lastCostEditedByUid?: string;
+  lastCostEditedAtIso?: string;
+  lastCostEditReason?: string;
   createdAt: Timestamp | null;
   updatedAt: Timestamp | null;
 }
@@ -1264,6 +1284,9 @@ export interface TenantSettings {
   }>;
   pharmacyOfficePosEnabled?: boolean;
   pharmacyOfficePosUpdatedAt?: string;
+  /** Supplement Shop automatic dosage reminder delivery mode (Mode A: automatic, Mode B: admin_approval). */
+  dosageReminderMode?: 'admin_approval' | 'automatic';
+  dosageDefaultLanguage?: 'sw' | 'en';
   updatedAt: Timestamp | null;
 }
 
@@ -1559,12 +1582,50 @@ export type FollowUpDeliveryStatus =
   | 'failed'
   | 'pending';
 
+export type FollowUpLanguage = 'sw' | 'en';
+
+export type DosageScheduleType = 'milestones_10_20_30' | 'custom_interval' | 'custom_days';
+
+export type DosagePlanStatus = 'active' | 'paused' | 'completed' | 'cancelled';
+
+export type DosageReminderEventStatus =
+  | 'upcoming'
+  | 'due_today'
+  | 'overdue'
+  | 'pending_approval'
+  | 'approved_sent'
+  | 'completed'
+  | 'paused'
+  | 'cancelled'
+  | 'failed';
+
+export interface DosageReminderEvent {
+  eventKey: string;
+  cycleNumber: number;
+  dayOffset: number;
+  label: string;
+  dueDate: string;
+  status: DosageReminderEventStatus;
+  language: FollowUpLanguage;
+  messageBody: string;
+  channel?: 'whatsapp' | 'sms' | 'call';
+  autoSent?: boolean;
+  approvedByUid?: string;
+  approvedByName?: string;
+  approvedAt?: string;
+  sentAt?: string;
+  deliveryStatus?: FollowUpDeliveryStatus;
+  deliveryError?: string;
+}
+
 export interface DosageMilestone {
   day: 10 | 20 | 30;
   dueDate: string;
   status: DosageMilestoneStatus;
   messageBody: string;
+  language?: FollowUpLanguage;
   channel?: 'whatsapp' | 'sms' | 'call';
+  autoSent?: boolean;
   approvedByUid?: string;
   approvedByName?: string;
   approvedAt?: string;
@@ -1581,7 +1642,22 @@ export interface DosageFollowUp {
   phone: string;
   productId?: string;
   productName: string;
+  /** First date the patient started taking the medicine/supplement (mirrored with firstMedicineDate). */
   dosageDate: string;
+  firstMedicineDate?: string;
+  preferredLanguage?: FollowUpLanguage;
+  scheduleType?: DosageScheduleType;
+  intervalDays?: number;
+  customMilestoneDays?: number[];
+  recurring?: boolean;
+  maxCycles?: number;
+  currentCycle?: number;
+  planStatus?: DosagePlanStatus;
+  scheduleApproved?: boolean;
+  scheduleApprovedByUid?: string;
+  scheduleApprovedByName?: string;
+  scheduleApprovedAtIso?: string;
+  reminders?: DosageReminderEvent[];
   notes: string;
   responsibleStaffUid: string;
   responsibleStaffName: string;

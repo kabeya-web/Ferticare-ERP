@@ -32,7 +32,7 @@ import {
 } from './format';
 import { groupCartByShop, type MultiShopCartItem } from './cartStorage';
 import { calculateVat, carryForwardVatWithoutDuplication } from './vatEngine';
-import { computeDosageMilestones } from './followUpEngine';
+import { computeDosageMilestones, generateDosageRemindersFromStartDate } from './followUpEngine';
 import {
   getFollowUpActionLabel,
   isValidFollowUpActionCode,
@@ -63,6 +63,9 @@ import {
   type DosageFollowUp,
   type DosageMilestone,
   type DosageMilestoneKey,
+  type DosagePlanStatus,
+  type DosageReminderEvent,
+  type DosageScheduleType,
   type Employee,
   type Expense,
   type ExpenseCategory,
@@ -71,6 +74,7 @@ import {
   type FollowUpActionCode,
   type FollowUpConversation,
   type FollowUpItem,
+  type FollowUpLanguage,
   type FollowUpStatus,
   type FulfilmentMethod,
   type ImportBatch,
@@ -546,7 +550,7 @@ export async function saveTenantSettings(
       name: clampStr(acc.name || DEFAULT_SAVINGS_ACCOUNTS[idx].name, 80),
       description: clampStr(acc.description || '', 200),
     }));
-    await setDoc(doc(db, 'tenants', tenantId, 'settings', 'default'), {
+    const payload: Record<string, unknown> = {
       tenantId,
       whatsappProvider: data.whatsappProvider,
       whatsappPhoneNumberId: clampStr(data.whatsappPhoneNumberId, FIELD_LIMITS.NAME_MAX),
@@ -559,6 +563,53 @@ export async function saveTenantSettings(
       hiddenExpenseCategories: cleanHidden,
       savingsAccounts: normalizedAccounts,
       updatedAt: serverTimestamp(),
+    };
+    if (data.dosageReminderMode === 'automatic' || data.dosageReminderMode === 'admin_approval') {
+      payload.dosageReminderMode = data.dosageReminderMode;
+    }
+    if (data.dosageDefaultLanguage === 'sw' || data.dosageDefaultLanguage === 'en') {
+      payload.dosageDefaultLanguage = data.dosageDefaultLanguage;
+    }
+    await setDoc(doc(db, 'tenants', tenantId, 'settings', 'default'), payload, { merge: true });
+  } catch (err) {
+    handleFirestoreError(err, OperationType.WRITE, path);
+  }
+}
+
+export async function saveDosageReminderSettings(
+  tenantId: string,
+  currentSettings: TenantSettings | null,
+  dosageReminderMode: 'admin_approval' | 'automatic',
+  dosageDefaultLanguage: FollowUpLanguage = 'sw'
+): Promise<void> {
+  const path = `tenants/${tenantId}/settings/default`;
+  try {
+    const existing = currentSettings || (await fetchTenantSettings(tenantId));
+    await setDoc(
+      doc(db, 'tenants', tenantId, 'settings', 'default'),
+      {
+        tenantId,
+        whatsappProvider: existing?.whatsappProvider || 'wa_me_direct',
+        whatsappPhoneNumberId: clampStr(existing?.whatsappPhoneNumberId || '', FIELD_LIMITS.NAME_MAX),
+        whatsappBusinessAccountId: clampStr(existing?.whatsappBusinessAccountId || '', FIELD_LIMITS.NAME_MAX),
+        senderDisplayName: clampStr(existing?.senderDisplayName || '', FIELD_LIMITS.NAME_MAX),
+        receiptFooter: clampStr(existing?.receiptFooter || '', 300),
+        defaultTaxRate: Math.min(100, clampNonNeg(existing?.defaultTaxRate || 0)),
+        followUpDays: Math.min(365, Math.max(0, Math.round(Number(existing?.followUpDays ?? 30) || 0))),
+        dosageReminderMode,
+        dosageDefaultLanguage,
+        updatedAt: serverTimestamp(),
+      },
+      { merge: true }
+    );
+    await logAuditEvent({
+      tenantId,
+      action: 'UPDATE_DOSAGE_REMINDER_MODE',
+      entityType: 'settings',
+      entityId: 'default',
+      previousValue: existing?.dosageReminderMode || 'admin_approval',
+      newValue: `${dosageReminderMode} (defaultLang=${dosageDefaultLanguage})`,
+      summary: `Set Supplement Shop dosage reminder mode to ${dosageReminderMode === 'automatic' ? 'Mode A (Automatic NextSMS)' : 'Mode B (Admin Approval Queue)'}`,
     });
   } catch (err) {
     handleFirestoreError(err, OperationType.WRITE, path);
@@ -765,6 +816,10 @@ export async function createProduct(
     barcode?: string;
     storageRequirements?: string;
     supplierName?: string;
+    defaultFollowUpIntervalDays?: number;
+    defaultFollowUpDays?: number[];
+    defaultFollowUpRecurring?: boolean;
+    followUpInstructions?: string;
   },
   options?: { isOwnerOrAdmin?: boolean; tenantMeta?: Pick<Tenant, 'id' | 'name' | 'currency'> }
 ): Promise<string> {
@@ -827,12 +882,33 @@ export async function createProduct(
     ['barcode', input.barcode, 80],
     ['storageRequirements', input.storageRequirements, 160],
     ['supplierName', input.supplierName, 140],
+    ['followUpInstructions', input.followUpInstructions, 400],
   ];
   for (const [key, rawVal, maxLen] of optStrFields) {
     const cleaned = clampStr(rawVal || '', maxLen);
     if (cleaned) {
       productDoc[key] = cleaned;
     }
+  }
+  if (typeof input.defaultFollowUpIntervalDays === 'number' && input.defaultFollowUpIntervalDays >= 1) {
+    productDoc.defaultFollowUpIntervalDays = Math.min(180, Math.round(input.defaultFollowUpIntervalDays));
+  }
+  if (Array.isArray(input.defaultFollowUpDays) && input.defaultFollowUpDays.length > 0) {
+    const cleanDays = Array.from(
+      new Set(
+        input.defaultFollowUpDays
+          .map((n) => Math.round(Number(n)))
+          .filter((n) => Number.isFinite(n) && n >= 1 && n <= 365)
+      )
+    )
+      .sort((a, b) => a - b)
+      .slice(0, 12);
+    if (cleanDays.length > 0) {
+      productDoc.defaultFollowUpDays = cleanDays;
+    }
+  }
+  if (input.defaultFollowUpRecurring !== undefined) {
+    productDoc.defaultFollowUpRecurring = Boolean(input.defaultFollowUpRecurring);
   }
 
   try {
@@ -954,6 +1030,10 @@ export async function updateProduct(
     barcode?: string;
     storageRequirements?: string;
     supplierName?: string;
+    defaultFollowUpIntervalDays?: number;
+    defaultFollowUpDays?: number[];
+    defaultFollowUpRecurring?: boolean;
+    followUpInstructions?: string;
   },
   options?: {
     isOwnerOrAdmin?: boolean;
@@ -1009,6 +1089,26 @@ export async function updateProduct(
     supplierName: clampStr(updates.supplierName || '', 140),
     updatedAt: serverTimestamp(),
   };
+  if (updates.followUpInstructions !== undefined) {
+    patch.followUpInstructions = clampStr(updates.followUpInstructions || '', 400);
+  }
+  if (typeof updates.defaultFollowUpIntervalDays === 'number' && updates.defaultFollowUpIntervalDays >= 0) {
+    patch.defaultFollowUpIntervalDays = Math.min(180, Math.round(updates.defaultFollowUpIntervalDays));
+  }
+  if (Array.isArray(updates.defaultFollowUpDays)) {
+    patch.defaultFollowUpDays = Array.from(
+      new Set(
+        updates.defaultFollowUpDays
+          .map((n) => Math.round(Number(n)))
+          .filter((n) => Number.isFinite(n) && n >= 1 && n <= 365)
+      )
+    )
+      .sort((a, b) => a - b)
+      .slice(0, 12);
+  }
+  if (updates.defaultFollowUpRecurring !== undefined) {
+    patch.defaultFollowUpRecurring = Boolean(updates.defaultFollowUpRecurring);
+  }
   if (isOwnerOrAdmin) {
     // Zero legacy purchasePrice on /products doc once migrated to /productCosts.
     // Non-owner staff intentionally omit purchasePrice so Firestore leaves existing().purchasePrice untouched.
@@ -1287,6 +1387,7 @@ export async function updateCustomer(
     optOutMarketing?: boolean;
     assignedStaffName?: string;
     archived?: boolean;
+    preferredLanguage?: FollowUpLanguage;
     notes: string;
     lastFollowUpDate: string;
   }
@@ -1309,10 +1410,148 @@ export async function updateCustomer(
     if (updates.optOutMarketing !== undefined) patch.optOutMarketing = Boolean(updates.optOutMarketing);
     if (updates.assignedStaffName !== undefined) patch.assignedStaffName = clampStr(updates.assignedStaffName, FIELD_LIMITS.NAME_MAX);
     if (updates.archived !== undefined) patch.archived = Boolean(updates.archived);
+    if (updates.preferredLanguage === 'sw' || updates.preferredLanguage === 'en') {
+      patch.preferredLanguage = updates.preferredLanguage;
+    }
 
     await updateDoc(doc(db, 'tenants', tenantId, 'customers', customerId), patch);
   } catch (err) {
     handleFirestoreError(err, OperationType.UPDATE, path);
+  }
+}
+
+export async function updateCustomerPreferredLanguage(
+  tenantId: string,
+  customerId: string,
+  preferredLanguage: FollowUpLanguage
+): Promise<void> {
+  if (!tenantId || !customerId) return;
+  const path = `tenants/${tenantId}/customers/${customerId}`;
+  try {
+    await updateDoc(doc(db, 'tenants', tenantId, 'customers', customerId), {
+      preferredLanguage,
+      updatedAt: serverTimestamp(),
+    });
+  } catch (err) {
+    handleFirestoreError(err, OperationType.UPDATE, path);
+  }
+}
+
+/**
+ * Supplement Shop Admin/Owner-Only Buying Cost Editor.
+ * - Updates or creates ONLY `tenants/{tenantId}/saleFinancials/{saleId}` without creating duplicate sales.
+ * - Preserves original saleDate, customer details, quantities, selling prices, payments, and receiptNumber.
+ * - Writes an immutable audit log entry with previousValue, newValue, actor, and timestamp.
+ */
+export async function updateSaleBuyingCosts(
+  tenantId: string,
+  sale: Sale,
+  existingFinancial: SaleFinancial | undefined,
+  input: {
+    itemCosts: Array<{
+      productId: string;
+      productName?: string;
+      unitCost: number;
+      qty: number;
+      totalCost: number;
+      costMissing?: boolean;
+    }>;
+    totalCost: number;
+    directCost?: number;
+    reason: string;
+    editorName: string;
+  }
+): Promise<void> {
+  const user = await ensureVerifiedAuthUser();
+  const cleanTenantId = String(tenantId || '').trim();
+  const cleanSaleId = String(sale.id || '').trim();
+  if (!SAFE_DOC_ID_RE.test(cleanTenantId) || !SAFE_DOC_ID_RE.test(cleanSaleId)) {
+    throw new Error('Invalid shop or sale identifier.');
+  }
+
+  const finPath = `tenants/${cleanTenantId}/saleFinancials/${cleanSaleId}`;
+  const safeItemCosts = (input.itemCosts || []).slice(0, 50).map((ic) => {
+    const qty = Math.max(0, Number(ic.qty) || 0);
+    const unitCost = clampNonNeg(ic.unitCost);
+    const totalCost = Math.round(clampNonNeg(ic.totalCost ?? unitCost * qty) * 100) / 100;
+    return {
+      productId: clampStr(ic.productId || 'item', 128) || 'item',
+      productName: clampStr(ic.productName || 'Product', 160),
+      unitCost: Math.round(unitCost * 100) / 100,
+      qty,
+      totalCost,
+      costMissing: Boolean(ic.costMissing),
+    };
+  });
+
+  const safeTotalCost = Math.round(clampNonNeg(input.totalCost) * 100) / 100;
+  const safeDirectCost = Math.round(clampNonNeg(input.directCost ?? existingFinancial?.directCost ?? sale.directCost ?? 0) * 100) / 100;
+  const grossSales = clampNonNeg(sale.totalAmount);
+  const refundAmt = Math.min(grossSales, clampNonNeg(sale.refundAmount || 0));
+  const netSales = Math.max(0, Math.round((grossSales - refundAmt) * 100) / 100);
+  const nextProfit = Math.round((netSales - safeTotalCost - safeDirectCost) * 100) / 100;
+  const missingCount = safeItemCosts.filter((i) => i.costMissing).length;
+  const costStatus: 'complete' | 'partial' | 'missing' =
+    missingCount === 0 ? 'complete' : missingCount < safeItemCosts.length ? 'partial' : 'missing';
+  const nowIso = new Date().toISOString();
+  const safeEditorName = clampStr(input.editorName || user.displayName || user.email || 'Admin', FIELD_LIMITS.NAME_MAX);
+  const safeReason = clampStr(input.reason || 'Buying cost updated', 300);
+
+  const prevCost = existingFinancial ? clampNonNeg(existingFinancial.totalCost) : clampNonNeg(sale.costOfGoods);
+  const prevProfit = existingFinancial ? Number(existingFinancial.profit || 0) : netSales - prevCost - safeDirectCost;
+
+  try {
+    const finRef = doc(db, 'tenants', cleanTenantId, 'saleFinancials', cleanSaleId);
+    const finSnap = await getDoc(finRef);
+
+    if (finSnap.exists()) {
+      await updateDoc(finRef, {
+        receiptNumber: clampStr(sale.receiptNumber || cleanSaleId, 64),
+        totalCost: safeTotalCost,
+        directCost: safeDirectCost,
+        totalSales: netSales,
+        profit: nextProfit,
+        itemCosts: safeItemCosts,
+        costStatus,
+        missingCostItemCount: missingCount,
+        lastCostEditedBy: safeEditorName,
+        lastCostEditedByUid: user.uid,
+        lastCostEditedAtIso: nowIso,
+        lastCostEditReason: safeReason,
+        updatedAt: serverTimestamp(),
+      });
+    } else {
+      await setDoc(finRef, {
+        tenantId: cleanTenantId,
+        saleId: cleanSaleId,
+        receiptNumber: clampStr(sale.receiptNumber || cleanSaleId, 64),
+        totalCost: safeTotalCost,
+        directCost: safeDirectCost,
+        totalSales: netSales,
+        profit: nextProfit,
+        itemCosts: safeItemCosts,
+        costStatus,
+        missingCostItemCount: missingCount,
+        lastCostEditedBy: safeEditorName,
+        lastCostEditedByUid: user.uid,
+        lastCostEditedAtIso: nowIso,
+        lastCostEditReason: safeReason,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    }
+
+    await logAuditEvent({
+      tenantId: cleanTenantId,
+      action: 'UPDATE_SALE_BUYING_COST',
+      entityType: 'sale',
+      entityId: cleanSaleId,
+      previousValue: `Cost: ${prevCost}, Profit: ${Math.round(prevProfit)}`,
+      newValue: `Cost: ${safeTotalCost}, Profit: ${Math.round(nextProfit)} (${safeReason})`,
+      summary: `Updated buying cost on ${sale.receiptNumber} (${sale.customerName}, ${sale.saleDate}) from ${prevCost} to ${safeTotalCost}. Reason: ${safeReason}`,
+    });
+  } catch (err) {
+    handleFirestoreError(err, OperationType.WRITE, finPath);
   }
 }
 
@@ -6361,27 +6600,66 @@ export async function createDosageFollowUp(
     productId?: string;
     productName: string;
     dosageDate: string;
+    firstMedicineDate?: string;
     notes: string;
     responsibleStaffUid?: string;
     responsibleStaffName?: string;
     consentGiven: boolean;
     preferredChannel: 'whatsapp' | 'sms' | 'call';
     lang?: SiteLanguage;
+    preferredLanguage?: FollowUpLanguage;
+    scheduleType?: DosageScheduleType;
+    intervalDays?: number;
+    customMilestoneDays?: number[];
+    recurring?: boolean;
+    maxCycles?: number;
+    scheduleApproved?: boolean;
   }
 ): Promise<string> {
   const user = auth.currentUser;
   if (!user) throw new Error('Not signed in');
   const dosageId = generateSafeId('dos');
   const path = `tenants/${tenantId}/dosageFollowUps/${dosageId}`;
-  const cleanDate = clampStr(input.dosageDate || todayIsoDate(), 32);
+  const cleanDate = clampStr(input.firstMedicineDate || input.dosageDate || todayIsoDate(), 32);
   const staffName = clampStr(input.responsibleStaffName || user.displayName || user.email || 'Staff', FIELD_LIMITS.NAME_MAX);
+  const chosenLang: FollowUpLanguage = input.preferredLanguage || input.lang || 'sw';
+  const scheduleType: DosageScheduleType = input.scheduleType || 'milestones_10_20_30';
+  const intervalDays = input.intervalDays ? Math.max(1, Math.min(180, Math.round(input.intervalDays))) : undefined;
+  const customMilestoneDays = Array.isArray(input.customMilestoneDays)
+    ? Array.from(
+        new Set(
+          input.customMilestoneDays
+            .map((n) => Math.round(Number(n)))
+            .filter((n) => Number.isFinite(n) && n >= 1 && n <= 365)
+        )
+      )
+        .sort((a, b) => a - b)
+        .slice(0, 12)
+    : undefined;
+  const recurring = Boolean(input.recurring);
+  const maxCycles = recurring ? Math.max(1, Math.min(12, Math.round(Number(input.maxCycles) || 3))) : 1;
   const milestones = computeDosageMilestones(
     cleanDate,
     input.patientName,
     input.productName,
     shopName,
-    input.lang || 'sw'
+    chosenLang
   );
+  const reminders = generateDosageRemindersFromStartDate({
+    firstMedicineDate: cleanDate,
+    patientName: input.patientName,
+    productName: input.productName,
+    shopName,
+    lang: chosenLang,
+    scheduleType,
+    intervalDays,
+    customMilestoneDays,
+    recurring,
+    maxCycles,
+    currentCycle: 1,
+    planStatus: 'active',
+    todayIso: todayIsoDate(),
+  });
 
   try {
     const payload: Record<string, unknown> = {
@@ -6391,25 +6669,47 @@ export async function createDosageFollowUp(
       phone: clampStr(input.phone, FIELD_LIMITS.PHONE_MAX),
       productName: clampStr(input.productName, FIELD_LIMITS.PRODUCT_NAME_MAX),
       dosageDate: cleanDate,
+      firstMedicineDate: cleanDate,
+      preferredLanguage: chosenLang,
+      scheduleType,
+      recurring,
+      maxCycles,
+      currentCycle: 1,
+      planStatus: 'active',
+      scheduleApproved: input.scheduleApproved !== false,
+      scheduleApprovedByUid: user.uid,
+      scheduleApprovedByName: staffName,
+      scheduleApprovedAtIso: new Date().toISOString(),
+      reminders: stripUndefinedDeep(reminders),
       notes: clampStr(input.notes, 600),
       responsibleStaffUid: input.responsibleStaffUid || user.uid,
       responsibleStaffName: staffName,
       consentGiven: Boolean(input.consentGiven),
       preferredChannel: input.preferredChannel,
-      milestones,
+      milestones: stripUndefinedDeep(milestones),
       createdBy: user.uid,
       createdAt: serverTimestamp(),
       updatedAt: serverTimestamp(),
     };
     if (input.productId) payload.productId = sanitizeId(input.productId, 'prod');
+    if (intervalDays) payload.intervalDays = intervalDays;
+    if (customMilestoneDays && customMilestoneDays.length > 0) {
+      payload.customMilestoneDays = customMilestoneDays;
+    }
 
     await setDoc(doc(db, 'tenants', tenantId, 'dosageFollowUps', dosageId), payload);
+
+    // Automatically persist preferredLanguage on linked customer record when available
+    if (input.customerId) {
+      updateCustomerPreferredLanguage(tenantId, input.customerId, chosenLang).catch(() => {});
+    }
+
     await logAuditEvent({
       tenantId,
       action: 'CREATE_DOSAGE_FOLLOWUP',
       entityType: 'dosageFollowUp',
       entityId: dosageId,
-      summary: `Created 30-day dosage schedule for ${input.patientName} (${input.productName}, start ${cleanDate})`,
+      summary: `Created ${scheduleType} dosage schedule (${chosenLang.toUpperCase()}) for ${input.patientName} (${input.productName}, start ${cleanDate})`,
     });
     return dosageId;
   } catch (err) {
@@ -6434,17 +6734,325 @@ export async function updateDosageMilestone(
       ...cleanPatch,
     },
   };
-  try {
-    await updateDoc(doc(db, 'tenants', tenantId, 'dosageFollowUps', dosage.id), {
-      milestones: stripUndefinedDeep(nextMilestones),
-      updatedAt: serverTimestamp(),
+
+  // Mirror update into reminders[] if present so legacy and automatic reminder lists stay 100% synced
+  const dayNum = milestoneKey === 'day_10' ? 10 : milestoneKey === 'day_20' ? 20 : 30;
+  const targetEventKey = `cycle1_day${dayNum}`;
+  const updateBody: Record<string, unknown> = {
+    milestones: stripUndefinedDeep(nextMilestones),
+    updatedAt: serverTimestamp(),
+  };
+
+  if (patch.language === 'sw' || patch.language === 'en') {
+    updateBody.preferredLanguage = patch.language;
+    if (dosage.customerId) {
+      updateCustomerPreferredLanguage(tenantId, dosage.customerId, patch.language).catch(() => {});
+    }
+  }
+
+  if (Array.isArray(dosage.reminders) && dosage.reminders.length > 0) {
+    const nextReminders = dosage.reminders.map((r) => {
+      if (r.eventKey !== targetEventKey) return r;
+      const mappedStatus =
+        patch.status === 'approved_sent'
+          ? 'approved_sent'
+          : patch.status === 'cancelled'
+            ? 'cancelled'
+            : r.status;
+      return stripUndefinedDeep({
+        ...r,
+        status: mappedStatus,
+        messageBody: patch.messageBody ?? r.messageBody,
+        language: patch.language ?? r.language,
+        channel: patch.channel ?? r.channel,
+        approvedByUid: patch.approvedByUid ?? r.approvedByUid,
+        approvedByName: patch.approvedByName ?? r.approvedByName,
+        approvedAt: patch.approvedAt ?? r.approvedAt,
+        sentAt: patch.sentAt ?? r.sentAt,
+        deliveryStatus: patch.deliveryStatus ?? r.deliveryStatus,
+        deliveryError: patch.deliveryError ?? r.deliveryError,
+      });
     });
+    updateBody.reminders = nextReminders;
+  }
+
+  try {
+    await updateDoc(doc(db, 'tenants', tenantId, 'dosageFollowUps', dosage.id), updateBody);
     await logAuditEvent({
       tenantId,
       action: 'UPDATE_DOSAGE_MILESTONE',
       entityType: 'dosageFollowUp',
       entityId: dosage.id,
       summary: `Dosage ${milestoneKey} for ${dosage.patientName}: status=${patch.status || dosage.milestones[milestoneKey].status}, delivery=${patch.deliveryStatus || 'n/a'}`,
+    });
+  } catch (err) {
+    handleFirestoreError(err, OperationType.UPDATE, path);
+  }
+}
+
+export async function updateDosageReminderEvent(
+  tenantId: string,
+  shopName: string,
+  dosage: DosageFollowUp,
+  eventKey: string,
+  patch: Partial<DosageReminderEvent>
+): Promise<void> {
+  const user = auth.currentUser;
+  if (!user) throw new Error('Not signed in');
+  const path = `tenants/${tenantId}/dosageFollowUps/${dosage.id}`;
+  const cleanPatch = stripUndefinedDeep(patch);
+  const baseReminders =
+    Array.isArray(dosage.reminders) && dosage.reminders.length > 0
+      ? dosage.reminders
+      : generateDosageRemindersFromStartDate({
+          firstMedicineDate: dosage.firstMedicineDate || dosage.dosageDate,
+          patientName: dosage.patientName,
+          productName: dosage.productName,
+          shopName,
+          lang: dosage.preferredLanguage || 'sw',
+          scheduleType: dosage.scheduleType || 'milestones_10_20_30',
+          intervalDays: dosage.intervalDays,
+          customMilestoneDays: dosage.customMilestoneDays,
+          recurring: dosage.recurring,
+          maxCycles: dosage.maxCycles,
+          currentCycle: dosage.currentCycle || 1,
+          planStatus: dosage.planStatus || 'active',
+          todayIso: todayIsoDate(),
+        });
+
+  let updatedReminders: DosageReminderEvent[] = baseReminders.map((r) =>
+    r.eventKey === eventKey ? (stripUndefinedDeep({ ...r, ...cleanPatch }) as DosageReminderEvent) : r
+  );
+
+  let nextCycle = dosage.currentCycle || 1;
+  let nextPlanStatus: DosagePlanStatus = dosage.planStatus || 'active';
+
+  // If recurring is enabled and all current reminders are completed/sent, automatically queue next cycle
+  if (
+    dosage.recurring &&
+    nextPlanStatus === 'active' &&
+    updatedReminders.every((r) => r.status === 'approved_sent' || r.status === 'completed')
+  ) {
+    const maxCycles = Math.max(1, Math.min(12, Number(dosage.maxCycles) || 3));
+    if (nextCycle < maxCycles) {
+      updatedReminders = generateDosageRemindersFromStartDate({
+        firstMedicineDate: dosage.firstMedicineDate || dosage.dosageDate,
+        patientName: dosage.patientName,
+        productName: dosage.productName,
+        shopName,
+        lang: patch.language || dosage.preferredLanguage || 'sw',
+        scheduleType: dosage.scheduleType || 'milestones_10_20_30',
+        intervalDays: dosage.intervalDays,
+        customMilestoneDays: dosage.customMilestoneDays,
+        recurring: true,
+        maxCycles,
+        currentCycle: nextCycle,
+        planStatus: 'active',
+        existingReminders: updatedReminders,
+        todayIso: todayIsoDate(),
+      });
+      nextCycle = Math.min(maxCycles, Math.max(...updatedReminders.map((r) => r.cycleNumber)));
+    } else {
+      nextPlanStatus = 'completed';
+    }
+  } else if (
+    !dosage.recurring &&
+    updatedReminders.length > 0 &&
+    updatedReminders.every(
+      (r) => r.status === 'approved_sent' || r.status === 'completed' || r.status === 'cancelled'
+    )
+  ) {
+    nextPlanStatus = 'completed';
+  }
+
+  const updateBody: Record<string, unknown> = {
+    reminders: stripUndefinedDeep(updatedReminders),
+    currentCycle: nextCycle,
+    planStatus: nextPlanStatus,
+    updatedAt: serverTimestamp(),
+  };
+
+  if (patch.language === 'sw' || patch.language === 'en') {
+    updateBody.preferredLanguage = patch.language;
+    if (dosage.customerId) {
+      updateCustomerPreferredLanguage(tenantId, dosage.customerId, patch.language).catch(() => {});
+    }
+  }
+
+  // Mirror cycle1 day_10/20/30 into legacy milestones map for backward compatibility
+  const matchLegacy = /^cycle1_day(10|20|30)$/.exec(eventKey);
+  if (matchLegacy && dosage.milestones) {
+    const mKey = `day_${matchLegacy[1]}` as DosageMilestoneKey;
+    if (dosage.milestones[mKey]) {
+      const legacyStatus =
+        patch.status === 'approved_sent' || patch.status === 'completed'
+          ? 'approved_sent'
+          : patch.status === 'cancelled'
+            ? 'cancelled'
+            : dosage.milestones[mKey].status;
+      updateBody.milestones = stripUndefinedDeep({
+        ...dosage.milestones,
+        [mKey]: {
+          ...dosage.milestones[mKey],
+          status: legacyStatus,
+          messageBody: patch.messageBody ?? dosage.milestones[mKey].messageBody,
+          language: patch.language ?? dosage.milestones[mKey].language,
+          channel: patch.channel ?? dosage.milestones[mKey].channel,
+          approvedByUid: patch.approvedByUid ?? dosage.milestones[mKey].approvedByUid,
+          approvedByName: patch.approvedByName ?? dosage.milestones[mKey].approvedByName,
+          approvedAt: patch.approvedAt ?? dosage.milestones[mKey].approvedAt,
+          sentAt: patch.sentAt ?? dosage.milestones[mKey].sentAt,
+          deliveryStatus: patch.deliveryStatus ?? dosage.milestones[mKey].deliveryStatus,
+          deliveryError: patch.deliveryError ?? dosage.milestones[mKey].deliveryError,
+        },
+      });
+    }
+  }
+
+  try {
+    await updateDoc(doc(db, 'tenants', tenantId, 'dosageFollowUps', dosage.id), updateBody);
+    await logAuditEvent({
+      tenantId,
+      action: 'UPDATE_DOSAGE_REMINDER',
+      entityType: 'dosageFollowUp',
+      entityId: dosage.id,
+      summary: `Dosage reminder ${eventKey} for ${dosage.patientName}: status=${patch.status || 'updated'}, delivery=${patch.deliveryStatus || 'n/a'}`,
+    });
+  } catch (err) {
+    handleFirestoreError(err, OperationType.UPDATE, path);
+  }
+}
+
+/**
+ * Pause, resume, reschedule, cancel, or update language on a Patient Dosage Plan
+ * while preserving all already-sent history and preventing duplicate reminders.
+ */
+export async function updateDosageFollowUpPlan(
+  tenantId: string,
+  shopName: string,
+  dosage: DosageFollowUp,
+  updates: {
+    planStatus?: DosagePlanStatus;
+    firstMedicineDate?: string;
+    preferredLanguage?: FollowUpLanguage;
+    scheduleType?: DosageScheduleType;
+    intervalDays?: number;
+    customMilestoneDays?: number[];
+    recurring?: boolean;
+    maxCycles?: number;
+    consentGiven?: boolean;
+    scheduleApproved?: boolean;
+    notes?: string;
+  }
+): Promise<void> {
+  const user = auth.currentUser;
+  if (!user) throw new Error('Not signed in');
+  const path = `tenants/${tenantId}/dosageFollowUps/${dosage.id}`;
+  const nextStatus: DosagePlanStatus = updates.planStatus || dosage.planStatus || 'active';
+  const nextStart = clampStr(
+    updates.firstMedicineDate || dosage.firstMedicineDate || dosage.dosageDate,
+    32
+  );
+  const nextLang: FollowUpLanguage = updates.preferredLanguage || dosage.preferredLanguage || 'sw';
+  const nextScheduleType: DosageScheduleType =
+    updates.scheduleType || dosage.scheduleType || 'milestones_10_20_30';
+  const nextIntervalDays =
+    updates.intervalDays !== undefined ? updates.intervalDays : dosage.intervalDays;
+  const nextCustomDays =
+    updates.customMilestoneDays !== undefined
+      ? updates.customMilestoneDays
+      : dosage.customMilestoneDays;
+  const nextRecurring = updates.recurring !== undefined ? updates.recurring : Boolean(dosage.recurring);
+  const nextMaxCycles =
+    updates.maxCycles !== undefined ? updates.maxCycles : dosage.maxCycles || (nextRecurring ? 3 : 1);
+
+  const nextReminders = generateDosageRemindersFromStartDate({
+    firstMedicineDate: nextStart,
+    patientName: dosage.patientName,
+    productName: dosage.productName,
+    shopName,
+    lang: nextLang,
+    scheduleType: nextScheduleType,
+    intervalDays: nextIntervalDays,
+    customMilestoneDays: nextCustomDays,
+    recurring: nextRecurring,
+    maxCycles: nextMaxCycles,
+    currentCycle: dosage.currentCycle || 1,
+    planStatus: nextStatus,
+    existingReminders: dosage.reminders,
+    todayIso: todayIsoDate(),
+  });
+
+  // Also refresh unsent legacy milestones dates/language if rescheduled
+  const freshLegacy = computeDosageMilestones(
+    nextStart,
+    dosage.patientName,
+    dosage.productName,
+    shopName,
+    nextLang
+  );
+  const mergedLegacy: Record<DosageMilestoneKey, DosageMilestone> = {
+    day_10:
+      dosage.milestones?.day_10?.status === 'approved_sent'
+        ? dosage.milestones.day_10
+        : {
+            ...freshLegacy.day_10,
+            status: nextStatus === 'cancelled' ? 'cancelled' : dosage.milestones?.day_10?.status || 'pending',
+          },
+    day_20:
+      dosage.milestones?.day_20?.status === 'approved_sent'
+        ? dosage.milestones.day_20
+        : {
+            ...freshLegacy.day_20,
+            status: nextStatus === 'cancelled' ? 'cancelled' : dosage.milestones?.day_20?.status || 'pending',
+          },
+    day_30:
+      dosage.milestones?.day_30?.status === 'approved_sent'
+        ? dosage.milestones.day_30
+        : {
+            ...freshLegacy.day_30,
+            status: nextStatus === 'cancelled' ? 'cancelled' : dosage.milestones?.day_30?.status || 'pending',
+          },
+  };
+
+  const patchBody: Record<string, unknown> = {
+    dosageDate: nextStart,
+    firstMedicineDate: nextStart,
+    preferredLanguage: nextLang,
+    scheduleType: nextScheduleType,
+    recurring: nextRecurring,
+    maxCycles: nextMaxCycles,
+    planStatus: nextStatus,
+    reminders: stripUndefinedDeep(nextReminders),
+    milestones: stripUndefinedDeep(mergedLegacy),
+    updatedAt: serverTimestamp(),
+  };
+  if (nextIntervalDays) patchBody.intervalDays = Math.max(1, Math.min(180, Math.round(nextIntervalDays)));
+  if (nextCustomDays && nextCustomDays.length > 0) patchBody.customMilestoneDays = nextCustomDays;
+  if (updates.consentGiven !== undefined) patchBody.consentGiven = Boolean(updates.consentGiven);
+  if (updates.scheduleApproved !== undefined) {
+    patchBody.scheduleApproved = Boolean(updates.scheduleApproved);
+    if (updates.scheduleApproved) {
+      patchBody.scheduleApprovedByUid = user.uid;
+      patchBody.scheduleApprovedByName = clampStr(user.displayName || user.email || 'Admin', FIELD_LIMITS.NAME_MAX);
+      patchBody.scheduleApprovedAtIso = new Date().toISOString();
+    }
+  }
+  if (updates.notes !== undefined) patchBody.notes = clampStr(updates.notes, 600);
+
+  try {
+    await updateDoc(doc(db, 'tenants', tenantId, 'dosageFollowUps', dosage.id), patchBody);
+    if (updates.preferredLanguage && dosage.customerId) {
+      updateCustomerPreferredLanguage(tenantId, dosage.customerId, nextLang).catch(() => {});
+    }
+    await logAuditEvent({
+      tenantId,
+      action: 'UPDATE_DOSAGE_PLAN',
+      entityType: 'dosageFollowUp',
+      entityId: dosage.id,
+      previousValue: `status=${dosage.planStatus || 'active'}, start=${dosage.dosageDate}, lang=${dosage.preferredLanguage || 'sw'}`,
+      newValue: `status=${nextStatus}, start=${nextStart}, lang=${nextLang}`,
+      summary: `Updated dosage plan for ${dosage.patientName} (${dosage.productName}): status=${nextStatus}, start=${nextStart}`,
     });
   } catch (err) {
     handleFirestoreError(err, OperationType.UPDATE, path);

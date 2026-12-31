@@ -60,6 +60,7 @@ import { BrandMark } from './components/BrandMark';
 import { CalculatorWidget } from './components/CalculatorWidget';
 import { DemoTrainingWorkspace } from './components/DemoTrainingWorkspace';
 import { FollowUpApprovalPopup, type ApprovalQueueItem } from './components/FollowUpApprovalPopup';
+import { DueDateAlarmCenter } from './components/DueDateAlarmCenter';
 import { ShopFooter } from './components/ShopFooter';
 import { useAuth } from './contexts/AuthContext';
 import { useLanguage } from './contexts/LanguageContext';
@@ -2367,6 +2368,23 @@ export default function App() {
             </button>
 
             {/* Notifications Bell */}
+            {mode === 'shop' && tenant && firebaseUser && (
+              <DueDateAlarmCenter
+                userId={firebaseUser.uid}
+                tenant={tenant}
+                dosageFollowUps={dosageFollowUps}
+                followUps={followUps}
+                customers={customers}
+                sales={sales}
+                noPurchaseFollowUps={noPurchaseFollowUps}
+                debts={debts}
+                appointments={appointments}
+                products={products}
+                orders={orders}
+                onNavigateTab={(tab) => handleNavigate(tab as ShopModuleId)}
+              />
+            )}
+
             {mode === 'shop' && tenant && (
               <div className="relative">
                 <button
@@ -3203,6 +3221,7 @@ export default function App() {
                 {!isRetailPharmacy && activeTab === 'followups' && (
                   <FollowUpsView
                     tenant={tenant}
+                    settings={settings}
                     customers={customers}
                     sales={sales}
                     debts={debts}

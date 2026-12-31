@@ -6039,6 +6039,456 @@ ${JSON.stringify(compactCustomers)}`;
     }
   });
 
+  // =========================================================
+  // SUPPLEMENT SHOP MODULE ENHANCEMENTS — BACKEND ENDPOINTS
+  // Strictly scoped to Supplement Shops (supplement_shop / fertility_care).
+  // Never interferes with Pharmacy Module or other business types.
+  // =========================================================
+
+  const isSupplementShopBusinessType = (bt: unknown): boolean => {
+    const clean = String(bt || '').trim().toLowerCase();
+    return clean === 'supplement_shop' || clean === 'fertility_care';
+  };
+
+  // System Admin ONLY: Consolidated & Per-Shop Supplement Capital & Profit Summary
+  app.get('/api/admin/supplement-capital-summary', async (req: Request, res: Response) => {
+    try {
+      const caller = await verifyFirebaseBearer(req);
+      const isAdminCaller = await isCallerDatabaseAdmin(caller);
+      if (!isAdminCaller) {
+        res.status(403).json({ success: false, error: 'System Admin privileges required.' });
+        return;
+      }
+
+      const listCol = async (colPath: string, pageSize = 300): Promise<Array<Record<string, unknown>>> =>
+        fetchFirestoreCollectionAsUser(colPath, caller.token, pageSize).catch(() => []);
+
+      const allTenants = await listCol('tenants', 200);
+      const supplementShops = allTenants.filter((t) => isSupplementShopBusinessType(t.businessType));
+      const filterTenantId =
+        typeof req.query.tenantId === 'string' && VALID_ID_REGEX.test(req.query.tenantId)
+          ? req.query.tenantId
+          : '';
+      const fromDate =
+        typeof req.query.from === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(req.query.from)
+          ? req.query.from
+          : '';
+      const toDate =
+        typeof req.query.to === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(req.query.to)
+          ? req.query.to
+          : '';
+
+      const targetShops = filterTenantId
+        ? supplementShops.filter((s) => s.id === filterTenantId)
+        : supplementShops;
+
+      const perShop = await Promise.all(
+        targetShops.map(async (shop) => {
+          const tid = String(shop.id);
+          const [salesDocs, finDocs, expDocs, prodDocs, prodCostDocs] = await Promise.all([
+            listCol(`tenants/${tid}/sales`, 500),
+            listCol(`tenants/${tid}/saleFinancials`, 500),
+            listCol(`tenants/${tid}/expenses`, 400),
+            listCol(`tenants/${tid}/products`, 400),
+            listCol(`tenants/${tid}/productCosts`, 400),
+          ]);
+
+          const finBySale: Record<string, Record<string, unknown>> = {};
+          for (const f of finDocs) finBySale[String(f.saleId || f.id)] = f;
+          const costByProd: Record<string, number> = {};
+          for (const pc of prodCostDocs) {
+            const bp = Number(pc.buyingPrice) || 0;
+            if (bp > 0) costByProd[String(pc.productId || pc.id)] = bp;
+          }
+          const prodPurchaseByProd: Record<string, number> = {};
+          for (const p of prodDocs) {
+            const pp = Number(p.purchasePrice) || 0;
+            if (pp > 0) prodPurchaseByProd[String(p.id)] = pp;
+          }
+
+          let activeSalesCount = 0;
+          let totalSalesRevenue = 0;
+          let totalBuyingCostsCapital = 0;
+          let totalDirectCosts = 0;
+          let verifiedCostSalesCount = 0;
+          let missingCostSalesCount = 0;
+          let missingCostRevenue = 0;
+
+          const seenIds = new Set<string>();
+          for (const s of salesDocs) {
+            const sid = String(s.id || '');
+            if (!sid || seenIds.has(sid)) continue;
+            seenIds.add(sid);
+
+            const saleDate = String(s.saleDate || '').slice(0, 10);
+            if (fromDate && saleDate < fromDate) continue;
+            if (toDate && saleDate > toDate) continue;
+
+            const st = String(s.status || '');
+            const ap = String(s.approvalStatus || '');
+            if (st === 'cancelled' || ap === 'rejected' || ap === 'cancelled') continue;
+
+            activeSalesCount += 1;
+            const gross = Math.max(0, Number(s.totalAmount) || 0);
+            const refund = Math.min(gross, Math.max(0, Number(s.refundAmount) || 0));
+            const effectiveRev = Math.max(0, gross - refund);
+            const ratio = gross > 0 ? effectiveRev / gross : 1;
+
+            const fin = finBySale[sid];
+            const items = Array.isArray(s.items) ? (s.items as Array<Record<string, unknown>>) : [];
+            const finItems = Array.isArray(fin?.itemCosts)
+              ? (fin.itemCosts as Array<Record<string, unknown>>)
+              : [];
+            const finItemMap = new Map<string, Record<string, unknown>>();
+            for (const fi of finItems) {
+              if (fi.productId) finItemMap.set(String(fi.productId), fi);
+            }
+
+            let rawCost = 0;
+            let missingItems = 0;
+            const explicitEdit = Boolean(fin?.lastCostEditedAtIso || fin?.costStatus === 'complete');
+
+            if (items.length === 0) {
+              const finTot = Math.max(0, Number(fin?.totalCost) || 0);
+              const cogTot = Math.max(0, Number(s.costOfGoods) || 0);
+              if (finTot > 0 || explicitEdit) {
+                rawCost = finTot;
+              } else if (cogTot > 0) {
+                rawCost = cogTot;
+              } else if (gross > 0) {
+                missingItems = 1;
+              }
+            } else {
+              for (let idx = 0; idx < items.length; idx += 1) {
+                const it = items[idx];
+                const pid = String(it.productId || '');
+                const qty = Math.max(0, Number(it.qty) || 0);
+                const fe = finItemMap.get(pid) || finItems[idx];
+                const feUnit = Math.max(0, Number(fe?.unitCost) || 0);
+                const feTot = Math.max(0, Number(fe?.totalCost) || 0);
+
+                if (fe && (feUnit > 0 || feTot > 0)) {
+                  rawCost += feTot > 0 ? feTot : feUnit * qty;
+                } else if (fe && explicitEdit && fe.costMissing === false) {
+                  rawCost += 0;
+                } else if (costByProd[pid] > 0) {
+                  rawCost += costByProd[pid] * qty;
+                } else if (prodPurchaseByProd[pid] > 0) {
+                  rawCost += prodPurchaseByProd[pid] * qty;
+                } else if (Number(it.costPrice) > 0) {
+                  rawCost += Number(it.costPrice) * qty;
+                } else if (qty > 0) {
+                  missingItems += 1;
+                }
+              }
+              if (missingItems === items.length) {
+                const finTot = Math.max(0, Number(fin?.totalCost) || 0);
+                const cogTot = Math.max(0, Number(s.costOfGoods) || 0);
+                if (finTot > 0) {
+                  rawCost = finTot;
+                  missingItems = 0;
+                } else if (cogTot > 0) {
+                  rawCost = cogTot;
+                  missingItems = 0;
+                }
+              }
+            }
+
+            const adjustedCost = Math.round(rawCost * ratio * 100) / 100;
+            const adjustedDirect =
+              Math.round(Math.max(0, Number(fin?.directCost ?? s.directCost ?? 0)) * ratio * 100) / 100;
+
+            totalSalesRevenue += effectiveRev;
+            totalBuyingCostsCapital += adjustedCost;
+            totalDirectCosts += adjustedDirect;
+
+            if (missingItems > 0 && gross > 0) {
+              missingCostSalesCount += 1;
+              missingCostRevenue += effectiveRev;
+            } else {
+              verifiedCostSalesCount += 1;
+            }
+          }
+
+          let operatingExpenses = 0;
+          for (const e of expDocs) {
+            if (String(e.status || '') === 'voided') continue;
+            const ed = String(e.expenseDate || '').slice(0, 10);
+            if (fromDate && ed < fromDate) continue;
+            if (toDate && ed > toDate) continue;
+            operatingExpenses += Math.max(0, Number(e.amount) || 0);
+          }
+
+          const grossProfit = Math.round((totalSalesRevenue - totalBuyingCostsCapital - totalDirectCosts) * 100) / 100;
+          const netProfit = Math.round((grossProfit - operatingExpenses) * 100) / 100;
+          const profitMarginPct =
+            totalSalesRevenue > 0 ? Math.round((netProfit / totalSalesRevenue) * 10000) / 100 : 0;
+
+          return {
+            tenantId: tid,
+            name: String(shop.name || ''),
+            businessType: String(shop.businessType || 'supplement_shop'),
+            ownerName: String(shop.ownerName || ''),
+            currency: String(shop.currency || 'TZS'),
+            subscriptionStatus: String(shop.subscriptionStatus || 'trial'),
+            activeSalesCount,
+            totalSalesRevenue: Math.round(totalSalesRevenue * 100) / 100,
+            totalBuyingCostsCapital: Math.round(totalBuyingCostsCapital * 100) / 100,
+            totalDirectCosts: Math.round(totalDirectCosts * 100) / 100,
+            grossProfit,
+            operatingExpenses: Math.round(operatingExpenses * 100) / 100,
+            netProfit,
+            profitMarginPct,
+            verifiedCostSalesCount,
+            missingCostSalesCount,
+            missingCostRevenue: Math.round(missingCostRevenue * 100) / 100,
+          };
+        })
+      );
+
+      const consolidated = perShop.reduce(
+        (acc, r) => ({
+          shopCount: acc.shopCount + 1,
+          activeSalesCount: acc.activeSalesCount + r.activeSalesCount,
+          totalSalesRevenue: acc.totalSalesRevenue + r.totalSalesRevenue,
+          totalBuyingCostsCapital: acc.totalBuyingCostsCapital + r.totalBuyingCostsCapital,
+          totalDirectCosts: acc.totalDirectCosts + r.totalDirectCosts,
+          grossProfit: acc.grossProfit + r.grossProfit,
+          operatingExpenses: acc.operatingExpenses + r.operatingExpenses,
+          netProfit: acc.netProfit + r.netProfit,
+          verifiedCostSalesCount: acc.verifiedCostSalesCount + r.verifiedCostSalesCount,
+          missingCostSalesCount: acc.missingCostSalesCount + r.missingCostSalesCount,
+          missingCostRevenue: acc.missingCostRevenue + r.missingCostRevenue,
+        }),
+        {
+          shopCount: 0,
+          activeSalesCount: 0,
+          totalSalesRevenue: 0,
+          totalBuyingCostsCapital: 0,
+          totalDirectCosts: 0,
+          grossProfit: 0,
+          operatingExpenses: 0,
+          netProfit: 0,
+          verifiedCostSalesCount: 0,
+          missingCostSalesCount: 0,
+          missingCostRevenue: 0,
+        }
+      );
+
+      res.json({
+        success: true,
+        periodFrom: fromDate,
+        periodTo: toDate,
+        consolidated: {
+          ...consolidated,
+          profitMarginPct:
+            consolidated.totalSalesRevenue > 0
+              ? Math.round((consolidated.netProfit / consolidated.totalSalesRevenue) * 10000) / 100
+              : 0,
+        },
+        shops: perShop,
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Unable to load Supplement Shop capital summary.';
+      if (msg === 'UNAUTHENTICATED') {
+        res.status(401).json({ success: false, error: 'Authentication required.' });
+        return;
+      }
+      res.status(500).json({ success: false, error: msg });
+    }
+  });
+
+  // Supplement Shop Mode A Automatic Dosage Reminder Dispatch (reuses existing NextSMS integration)
+  app.post('/api/dosage/auto-dispatch', async (req: Request, res: Response) => {
+    try {
+      const caller = await verifyFirebaseBearer(req);
+      if (!caller.emailVerified) {
+        res.status(403).json({ success: false, errorCode: 'EMAIL_NOT_VERIFIED', error: 'Verified account required.' });
+        return;
+      }
+
+      const { tenantId, items } = req.body as {
+        tenantId?: unknown;
+        items?: Array<{
+          dosageId?: unknown;
+          eventKey?: unknown;
+          phone?: unknown;
+          messageBody?: unknown;
+          consentGiven?: unknown;
+          scheduleApproved?: unknown;
+        }>;
+      };
+
+      if (typeof tenantId !== 'string' || !VALID_ID_REGEX.test(tenantId)) {
+        res.status(400).json({ success: false, errorCode: 'INVALID_TENANT', error: 'Invalid shop identifier.' });
+        return;
+      }
+      if (!Array.isArray(items) || items.length === 0 || items.length > 50) {
+        res.status(400).json({
+          success: false,
+          errorCode: 'INVALID_ITEMS',
+          error: 'Provide between 1 and 50 due reminders per automatic dispatch batch.',
+        });
+        return;
+      }
+
+      const tenant = await fetchFirestoreDocAsUser(`tenants/${tenantId}`, caller.token);
+      if (!tenant || !isSupplementShopBusinessType(tenant.businessType)) {
+        res.status(403).json({
+          success: false,
+          errorCode: 'NOT_SUPPLEMENT_SHOP',
+          error: 'Automatic dosage reminder dispatch is restricted exclusively to Supplement Shops.',
+        });
+        return;
+      }
+
+      if (!(await isTenantSubscriptionActive(tenant, caller))) {
+        res.status(402).json({
+          success: false,
+          errorCode: 'SUBSCRIPTION_EXPIRED',
+          error: 'Shop subscription is expired or suspended.',
+        });
+        return;
+      }
+
+      const isAdminCaller = await isCallerDatabaseAdmin(caller);
+      if (tenant.ownerId !== caller.uid && !isAdminCaller) {
+        const empDoc = await fetchFirestoreDocAsUser(`tenants/${tenantId}/employees/${caller.uid}`, caller.token).catch(() => null);
+        const allowed = Boolean(
+          empDoc?.isActive === true &&
+            (empDoc?.canManageFollowUps === true || empDoc?.canManageCustomers === true)
+        );
+        if (!allowed) {
+          res.status(403).json({
+            success: false,
+            errorCode: 'FORBIDDEN',
+            error: 'Not authorized to dispatch patient dosage reminders for this shop.',
+          });
+          return;
+        }
+      }
+
+      const settingsDoc = await fetchFirestoreDocAsUser(`tenants/${tenantId}/settings/default`, caller.token).catch(() => null);
+      if (settingsDoc?.dosageReminderMode !== 'automatic') {
+        res.status(409).json({
+          success: false,
+          errorCode: 'MODE_ADMIN_APPROVAL_ACTIVE',
+          error: 'Automatic sending is disabled (Mode B: Admin Approval Queue is active).',
+        });
+        return;
+      }
+
+      const creds = await resolveShopSmsCredentials(tenantId, caller.token);
+      if (!creds.config.sendingEnabled) {
+        res.status(400).json({
+          success: false,
+          errorCode: 'SMS_DISABLED',
+          error: 'NextSMS sending is disabled in My SMS API Settings. Enable sending first.',
+        });
+        return;
+      }
+
+      const results: Array<{
+        dosageId: string;
+        eventKey: string;
+        sent: boolean;
+        duplicatePrevented?: boolean;
+        messageId?: string;
+        error?: string;
+        skippedReason?: string;
+      }> = [];
+
+      let sentCount = 0;
+      let skippedCount = 0;
+      let failedCount = 0;
+
+      for (const item of items) {
+        const dosageId = typeof item.dosageId === 'string' ? item.dosageId.trim() : '';
+        const eventKey = typeof item.eventKey === 'string' ? item.eventKey.trim() : '';
+        if (!dosageId || !eventKey) {
+          skippedCount += 1;
+          results.push({ dosageId, eventKey, sent: false, skippedReason: 'Missing dosageId or eventKey.' });
+          continue;
+        }
+        if (item.consentGiven !== true) {
+          skippedCount += 1;
+          results.push({ dosageId, eventKey, sent: false, skippedReason: 'Patient consent not active.' });
+          continue;
+        }
+        if (item.scheduleApproved !== true) {
+          skippedCount += 1;
+          results.push({ dosageId, eventKey, sent: false, skippedReason: 'Schedule not approved by authorized staff.' });
+          continue;
+        }
+
+        const normPhone = typeof item.phone === 'string' ? normalizeTzPhone(item.phone) : null;
+        const text = typeof item.messageBody === 'string' ? item.messageBody.trim().slice(0, 1200) : '';
+        if (!normPhone || !text) {
+          failedCount += 1;
+          results.push({ dosageId, eventKey, sent: false, error: 'Invalid phone number or empty message.' });
+          continue;
+        }
+
+        const idemKey = `dosage_auto:${tenantId}:${dosageId}:${eventKey}`;
+        const cached = getIdempotentSmsResponse(idemKey);
+        if (cached && cached.body && cached.body.success === true) {
+          skippedCount += 1;
+          results.push({
+            dosageId,
+            eventKey,
+            sent: true,
+            duplicatePrevented: true,
+            messageId: typeof cached.body.messageId === 'string' ? cached.body.messageId : undefined,
+          });
+          continue;
+        }
+
+        const sendRes = await callNextSmsSendSingle(creds.token, creds.senderId, normPhone, text, idemKey);
+        if (sendRes.ok) {
+          sentCount += 1;
+          setIdempotentSmsResponse(idemKey, 200, {
+            success: true,
+            messageId: sendRes.messageId || '',
+          });
+          results.push({
+            dosageId,
+            eventKey,
+            sent: true,
+            messageId: sendRes.messageId || undefined,
+          });
+        } else {
+          failedCount += 1;
+          results.push({
+            dosageId,
+            eventKey,
+            sent: false,
+            error: sendRes.error || 'NextSMS delivery failed.',
+          });
+        }
+      }
+
+      res.json({
+        success: sentCount > 0 || (failedCount === 0 && skippedCount > 0),
+        sentCount,
+        skippedCount,
+        failedCount,
+        senderId: creds.senderId,
+        results,
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Automatic dosage dispatch failed.';
+      if (msg === 'UNAUTHENTICATED') {
+        res.status(401).json({ success: false, errorCode: 'UNAUTHENTICATED', error: 'Authentication required.' });
+        return;
+      }
+      if (msg === 'FORBIDDEN') {
+        res.status(403).json({ success: false, errorCode: 'FORBIDDEN', error: 'Not authorized to send SMS for this shop.' });
+        return;
+      }
+      res.status(400).json({ success: false, errorCode: 'AUTO_DISPATCH_ERROR', error: msg });
+    }
+  });
+
   // API 404 JSON catch-all: NEVER allow unmatched /api/* routes to fall through to Vite/index.html!
   app.all('/api/*', (req: Request, res: Response) => {
     res.status(404).json({

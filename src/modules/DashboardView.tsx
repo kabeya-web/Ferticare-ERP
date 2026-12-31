@@ -64,6 +64,8 @@ import {
   sortFollowUpRowsByPriority,
   type FollowUpPriorityBucket,
 } from '../lib/followUpEngine';
+import { isSupplementShopTenant } from '../lib/industryModules';
+import { computeSupplementCapitalSummary } from '../lib/supplementCapitalEngine';
 import { daysUntil, formatDate, formatDateTime, formatMoney, todayIsoDate } from '../lib/format';
 import type {
   AuditLog,
@@ -1733,6 +1735,141 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
         )}
       </div>
       )}
+
+      {/* SUPPLEMENT SHOP CAPITAL & BUYING COST SUMMARY (Owner & System Admin Only — Strictly Supplement Shops) */}
+      {canViewAdminFinancials && isSupplementShopTenant(tenant) && (() => {
+        const cap = computeSupplementCapitalSummary({
+          sales,
+          saleFinancials,
+          expenses,
+          products,
+          productCosts,
+          periodFrom: dateBounds.from,
+          periodTo: dateBounds.to,
+        });
+        return (
+          <div className="bg-white dark:bg-slate-900 border border-slate-200/90 dark:border-slate-800 rounded-2xl p-5 sm:p-6 shadow-xs space-y-4">
+            <div className="flex flex-wrap items-start justify-between gap-3">
+              <div>
+                <div className="text-[11px] font-bold uppercase tracking-[0.1em] text-[#132B67] dark:text-sky-400">
+                  Supplement Shop Financial Summary ({dateBounds.from} to {dateBounds.to})
+                </div>
+                <h3 className="text-base font-bold text-slate-900 dark:text-white mt-0.5">
+                  Buying Cost &amp; Capital Tracking
+                </h3>
+                <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+                  Auto-recalculated from actual product purchase costs × quantities sold, accounting for discounts, returns, and cancelled sales.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => onNavigate('sales')}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-[#132B67] dark:text-sky-300 bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 rounded-xl"
+              >
+                Review &amp; Edit Buying Costs
+                <ArrowUpRight className="w-3.5 h-3.5" />
+              </button>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-6 gap-3">
+              {/* Primary Highlighted Metric: TOTAL BUYING COSTS (CAPITAL) */}
+              <div className="sm:col-span-2 lg:col-span-2 rounded-xl bg-slate-900 dark:bg-slate-950 text-white p-4 border border-slate-800">
+                <div className="text-[10px] font-bold uppercase tracking-[0.1em] text-sky-300">
+                  TOTAL BUYING COSTS (CAPITAL)
+                </div>
+                <div className="mt-1.5 text-2xl font-kpi-num font-extrabold tracking-tight text-white">
+                  {formatMoney(cap.totalBuyingCostsCapital, cur)}
+                </div>
+                <div className="mt-1.5 text-[11px] text-slate-300">
+                  {cap.verifiedCostSalesCount} of {cap.activeSalesCount} active sales have verified purchase cost
+                </div>
+              </div>
+
+              <div className="rounded-xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200/80 dark:border-slate-700/80 p-3.5">
+                <div className="text-[10px] font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400">
+                  Total Sales Revenue
+                </div>
+                <div className="mt-1 text-base font-kpi-num font-bold text-slate-900 dark:text-white">
+                  {formatMoney(cap.totalSalesRevenue, cur)}
+                </div>
+                <div className="mt-1 text-[11px] text-slate-500 dark:text-slate-400">
+                  {cap.activeSalesCount} active sales
+                </div>
+              </div>
+
+              <div className="rounded-xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200/80 dark:border-slate-700/80 p-3.5">
+                <div className="text-[10px] font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400">
+                  Gross Profit
+                </div>
+                <div
+                  className={`mt-1 text-base font-kpi-num font-bold ${
+                    cap.grossProfit >= 0
+                      ? 'text-emerald-700 dark:text-emerald-400'
+                      : 'text-rose-600 dark:text-rose-400'
+                  }`}
+                >
+                  {formatMoney(cap.grossProfit, cur)}
+                </div>
+                <div className="mt-1 text-[11px] text-slate-500 dark:text-slate-400">
+                  Margin {cap.grossMarginPct.toFixed(1)}%
+                </div>
+              </div>
+
+              <div className="rounded-xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200/80 dark:border-slate-700/80 p-3.5">
+                <div className="text-[10px] font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400">
+                  Operating Expenses
+                </div>
+                <div className="mt-1 text-base font-kpi-num font-bold text-slate-900 dark:text-white">
+                  {formatMoney(cap.operatingExpenses, cur)}
+                </div>
+                <div className="mt-1 text-[11px] text-slate-500 dark:text-slate-400">
+                  Net after expenses below
+                </div>
+              </div>
+
+              <div className="rounded-xl bg-emerald-50/70 dark:bg-emerald-950/30 border border-emerald-200/80 dark:border-emerald-800/70 p-3.5">
+                <div className="text-[10px] font-bold uppercase tracking-wider text-emerald-800 dark:text-emerald-300">
+                  Net Profit &amp; Margin
+                </div>
+                <div
+                  className={`mt-1 text-base font-kpi-num font-bold ${
+                    cap.netProfit >= 0
+                      ? 'text-emerald-800 dark:text-emerald-300'
+                      : 'text-rose-600 dark:text-rose-400'
+                  }`}
+                >
+                  {formatMoney(cap.netProfit, cur)}
+                </div>
+                <div className="mt-1 text-[11px] font-mono-num font-semibold text-emerald-700 dark:text-emerald-400">
+                  Net Margin: {cap.profitMarginPct.toFixed(1)}%
+                </div>
+              </div>
+            </div>
+
+            {cap.missingCostSalesCount > 0 && (
+              <div className="flex flex-wrap items-center justify-between gap-3 p-3.5 rounded-xl bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800 text-xs">
+                <div className="flex items-start gap-2.5 text-amber-900 dark:text-amber-200">
+                  <AlertCircle className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0 mt-0.5" />
+                  <div>
+                    <strong>{cap.missingCostSalesCount} sale record(s)</strong> in this period (worth{' '}
+                    <span className="font-mono-num font-semibold">
+                      {formatMoney(cap.missingCostRevenue, cur)}
+                    </span>
+                    ) are missing verified buying cost data. They are explicitly flagged rather than counted as zero cost.
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => onNavigate('sales')}
+                  className="px-3 py-1.5 text-xs font-bold text-amber-950 dark:text-amber-100 bg-amber-200/80 dark:bg-amber-800/70 hover:bg-amber-300/80 rounded-lg shrink-0"
+                >
+                  Fix Missing Costs in Sales
+                </button>
+              </div>
+            )}
+          </div>
+        );
+      })()}
 
       {/* Follow-Up Command Center in its standard position below KPI summary cards */}
       {followUpCommandCenterSection}

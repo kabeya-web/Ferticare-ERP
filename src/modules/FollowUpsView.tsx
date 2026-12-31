@@ -1,19 +1,24 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
+  Ban,
   BellRing,
   Calendar,
+  CalendarClock,
   CheckCircle2,
   ChevronLeft,
   ChevronRight,
   Clock,
   Eye,
+  Languages,
   Link2,
   MessageSquare,
+  Pause,
   Phone,
   Pill,
   Play,
   Plus,
+  RefreshCw,
   Search,
   Send,
   ShieldAlert,
@@ -59,7 +64,11 @@ import {
   findCustomerByNormalizedPhone,
   listDosageFollowUps,
   listNoPurchaseFollowUps,
+  logCommunication,
   logFollowUpContact,
+  saveDosageReminderSettings,
+  updateDosageFollowUpPlan,
+  updateDosageReminderEvent,
   updateFollowUpStatus,
   upsertNoPurchaseFollowUp,
 } from '../lib/firestoreService';
@@ -67,8 +76,11 @@ import {
   computeDosageMilestones,
   computeFollowUpCategoryStats,
   detectNonPurchasingCustomers72h,
+  generateDosageRemindersFromStartDate,
+  getActionableDosageReminders,
   getDueDosageReminders,
   getFollowUpEffectivePriorityWeight,
+  getNormalizedDosageReminders,
   matchesFollowUpCategory,
   resolveFollowUpEffectiveStatus,
   type FollowUpCategoryKey,
@@ -78,24 +90,30 @@ import {
   formatDateTime,
   todayIsoDate,
 } from '../lib/format';
+import { isSupplementShopTenant } from '../lib/industryModules';
 import type {
   Customer,
   Debt,
   DosageFollowUp,
   DosageMilestoneKey,
+  DosageReminderEvent,
+  DosageScheduleType,
   Employee,
   FollowUpActionCode,
   FollowUpItem,
+  FollowUpLanguage,
   FollowUpStatus,
   NoPurchaseFollowUp,
   Product,
   Sale,
   SmsConfig,
   Tenant,
+  TenantSettings,
 } from '../types/erp';
 
 interface FollowUpsViewProps {
   tenant: Tenant;
+  settings?: TenantSettings | null;
   customers: Customer[];
   sales: Sale[];
   debts?: Debt[];
@@ -127,6 +145,7 @@ type FollowUpSortKey = 'priority' | 'due_asc' | 'due_desc' | 'name_asc';
 
 export function FollowUpsView({
   tenant,
+  settings = null,
   customers,
   sales,
   debts = [],
@@ -143,6 +162,7 @@ export function FollowUpsView({
   onOpenCustomers,
 }: FollowUpsViewProps) {
   const { language, pick } = useLanguage();
+  const isSupplementShop = isSupplementShopTenant(tenant);
   const recordsTopRef = useRef<HTMLDivElement | null>(null);
   const [activeSection, setActiveSection] = useState<'general' | 'dosage' | 'no_purchase_72h'>('general');
   const [statusFilter, setStatusFilter] = useState<StatusFilter>('pending');
@@ -215,8 +235,39 @@ export function FollowUpsView({
   const [dosageDate, setDosageDate] = useState(todayIsoDate());
   const [dosageNotes, setDosageNotes] = useState('');
   const [dosageStaff, setDosageStaff] = useState(auth.currentUser?.displayName || auth.currentUser?.email || '');
-  const [dosageChannel, setDosageChannel] = useState<'whatsapp' | 'sms' | 'call'>('whatsapp');
+  const [dosageChannel, setDosageChannel] = useState<'whatsapp' | 'sms' | 'call'>('sms');
   const [dosageConsent, setDosageConsent] = useState(true);
+  const [dosageLang, setDosageLang] = useState<FollowUpLanguage>(
+    settings?.dosageDefaultLanguage || (language === 'en' ? 'en' : 'sw')
+  );
+  const [dosageScheduleType, setDosageScheduleType] = useState<DosageScheduleType>('milestones_10_20_30');
+  const [dosageIntervalDays, setDosageIntervalDays] = useState('10');
+  const [dosageCustomDaysInput, setDosageCustomDaysInput] = useState('10, 20, 30');
+  const [dosageRecurring, setDosageRecurring] = useState(false);
+  const [dosageMaxCycles, setDosageMaxCycles] = useState('3');
+  const [dosageScheduleApproved, setDosageScheduleApproved] = useState(true);
+
+  // Supplement Shop Mode A (Automatic) vs Mode B (Admin Approval) + Reschedule modal
+  const [dosageMode, setDosageMode] = useState<'admin_approval' | 'automatic'>(
+    settings?.dosageReminderMode || 'admin_approval'
+  );
+  const [dosageDefaultLangSetting, setDosageDefaultLangSetting] = useState<FollowUpLanguage>(
+    settings?.dosageDefaultLanguage || 'sw'
+  );
+  const [savingMode, setSavingMode] = useState(false);
+  const [autoDispatching, setAutoDispatching] = useState(false);
+  const autoDispatchKeyRef = useRef<string>('');
+  const [rescheduleDosageTarget, setRescheduleDosageTarget] = useState<DosageFollowUp | null>(null);
+  const [rescheduleStartDate, setRescheduleStartDate] = useState(todayIsoDate());
+
+  useEffect(() => {
+    if (settings?.dosageReminderMode) {
+      setDosageMode(settings.dosageReminderMode);
+    }
+    if (settings?.dosageDefaultLanguage) {
+      setDosageDefaultLangSetting(settings.dosageDefaultLanguage);
+    }
+  }, [settings?.dosageReminderMode, settings?.dosageDefaultLanguage]);
 
   // New general follow-up form
   const [selectedCustomerId, setSelectedCustomerId] = useState('');
@@ -246,11 +297,233 @@ export function FollowUpsView({
 
   const today = todayIsoDate();
 
-  // Due dosage reminders (Day 10, 20, 30)
+  // Due dosage reminders (supports both legacy 10/20/30 milestones and Supplement Shop configurable schedules)
   const dueDosageReminders = useMemo(
     () => getDueDosageReminders(dosageFollowUps, today),
     [dosageFollowUps, today]
   );
+
+  const actionableSupplementReminders = useMemo(
+    () =>
+      isSupplementShop
+        ? getActionableDosageReminders(dosageFollowUps, tenant.name, today)
+        : [],
+    [isSupplementShop, dosageFollowUps, tenant.name, today]
+  );
+
+  const autoEligibleReminders = useMemo(
+    () =>
+      actionableSupplementReminders.filter(
+        (r) =>
+          r.dosage.consentGiven !== false &&
+          r.dosage.scheduleApproved !== false &&
+          Boolean(r.dosage.phone?.trim()) &&
+          r.reminder.status !== 'approved_sent' &&
+          r.reminder.status !== 'completed' &&
+          r.reminder.status !== 'cancelled' &&
+          r.reminder.status !== 'paused'
+      ),
+    [actionableSupplementReminders]
+  );
+
+  const parseCustomDays = (raw: string): number[] =>
+    Array.from(
+      new Set(
+        raw
+          .split(/[,\s]+/)
+          .map((s) => Math.round(Number(s.trim())))
+          .filter((n) => Number.isFinite(n) && n >= 1 && n <= 365)
+      )
+    )
+      .sort((a, b) => a - b)
+      .slice(0, 12);
+
+  const dosageSchedulePreview = useMemo(() => {
+    if (!isSupplementShop || !dosageDate) return [];
+    const parsedInterval = Math.max(1, Math.min(180, Math.round(Number(dosageIntervalDays) || 10)));
+    const parsedCustom = parseCustomDays(dosageCustomDaysInput);
+    return generateDosageRemindersFromStartDate({
+      firstMedicineDate: dosageDate,
+      patientName: dosagePatientName.trim() || 'Mteja / Patient',
+      productName: dosageProductName.trim() || 'Supplement',
+      shopName: tenant.name,
+      lang: dosageLang,
+      scheduleType: dosageScheduleType,
+      intervalDays: parsedInterval,
+      customMilestoneDays: parsedCustom.length > 0 ? parsedCustom : [10, 20, 30],
+      recurring: dosageRecurring,
+      maxCycles: Math.max(1, Math.min(12, Math.round(Number(dosageMaxCycles) || 3))),
+      currentCycle: 1,
+      planStatus: 'active',
+      todayIso: today,
+    });
+  }, [
+    isSupplementShop,
+    dosageDate,
+    dosagePatientName,
+    dosageProductName,
+    tenant.name,
+    dosageLang,
+    dosageScheduleType,
+    dosageIntervalDays,
+    dosageCustomDaysInput,
+    dosageRecurring,
+    dosageMaxCycles,
+    today,
+  ]);
+
+  const handleSaveDosageMode = async (
+    nextMode: 'admin_approval' | 'automatic',
+    nextDefaultLang: FollowUpLanguage = dosageDefaultLangSetting
+  ) => {
+    if (!isSupplementShop || !isOwner) return;
+    setSavingMode(true);
+    try {
+      await saveDosageReminderSettings(tenant.id, settings, nextMode, nextDefaultLang);
+      setDosageMode(nextMode);
+      setDosageDefaultLangSetting(nextDefaultLang);
+      setBanner({
+        type: 'success',
+        text:
+          nextMode === 'automatic'
+            ? 'Mode A enabled: Approved & consented due dosage reminders will be dispatched automatically via NextSMS.'
+            : 'Mode B enabled: All due dosage reminders will queue for human review and approval before sending.',
+      });
+      await refreshAll();
+    } catch (err) {
+      setBanner({
+        type: 'error',
+        text: formatUserError(err, 'Failed to update dosage reminder mode.'),
+      });
+    } finally {
+      setSavingMode(false);
+    }
+  };
+
+  const runAutomaticDosageDispatch = async (silentIfEmpty = false) => {
+    if (!isSupplementShop || dosageMode !== 'automatic' || !canWrite || autoDispatching) return;
+    if (autoEligibleReminders.length === 0) {
+      if (!silentIfEmpty) {
+        setBanner({
+          type: 'success',
+          text: 'No due consented & approved dosage reminders pending automatic dispatch.',
+        });
+      }
+      return;
+    }
+    const token = await auth.currentUser?.getIdToken().catch(() => null);
+    if (!token) return;
+    setAutoDispatching(true);
+    try {
+      const payloadItems = autoEligibleReminders.map((entry) => ({
+        dosageId: entry.dosage.id,
+        eventKey: entry.reminder.eventKey,
+        customerId: entry.dosage.customerId || '',
+        patientName: entry.dosage.patientName,
+        phone: entry.dosage.phone,
+        productName: entry.dosage.productName,
+        dueDate: entry.reminder.dueDate,
+        language: entry.reminder.language || entry.dosage.preferredLanguage || dosageDefaultLangSetting,
+        message: entry.reminder.messageBody,
+        consentGiven: entry.dosage.consentGiven !== false,
+        scheduleApproved: entry.dosage.scheduleApproved !== false,
+      }));
+
+      const res = await safeFetchJson<{
+        ok?: boolean;
+        sentCount?: number;
+        failedCount?: number;
+        skippedCount?: number;
+        results?: Array<{
+          dosageId: string;
+          eventKey: string;
+          status: 'sent' | 'failed' | 'skipped';
+          reason?: string;
+        }>;
+      }>('/api/dosage/auto-dispatch', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({
+          tenantId: tenant.id,
+          items: payloadItems,
+        }),
+      });
+
+      const results = res.data?.results || [];
+      let updatedCount = 0;
+      const nowIso = new Date().toISOString();
+      for (const r of results) {
+        const match = autoEligibleReminders.find(
+          (e) => e.dosage.id === r.dosageId && e.reminder.eventKey === r.eventKey
+        );
+        if (!match) continue;
+        if (r.status === 'sent') {
+          await updateDosageReminderEvent(tenant.id, tenant.name, match.dosage, r.eventKey, {
+            status: 'approved_sent',
+            channel: 'sms',
+            autoSent: true,
+            approvedByUid: match.dosage.scheduleApprovedByUid || auth.currentUser?.uid || '',
+            approvedByName: match.dosage.scheduleApprovedByName || 'Auto-Dispatch (Approved Schedule)',
+            approvedAt: match.dosage.scheduleApprovedAtIso || nowIso,
+            sentAt: nowIso,
+            deliveryStatus: 'sent',
+          });
+          await logCommunication(tenant.id, {
+            customerId: match.dosage.customerId || '',
+            customerName: match.dosage.patientName,
+            customerPhone: match.dosage.phone,
+            channel: 'sms',
+            category: 'follow_up',
+            message: match.reminder.messageBody,
+            status: 'sent',
+          }).catch(() => {});
+          updatedCount += 1;
+        } else if (r.status === 'failed') {
+          await updateDosageReminderEvent(tenant.id, tenant.name, match.dosage, r.eventKey, {
+            deliveryStatus: 'failed',
+            deliveryError: r.reason || 'NextSMS send failed',
+          }).catch(() => {});
+        }
+      }
+
+      if (updatedCount > 0 || !silentIfEmpty) {
+        setBanner({
+          type: (res.data?.failedCount || 0) > 0 && updatedCount === 0 ? 'error' : 'success',
+          text: `Automatic NextSMS dispatch finished: ${updatedCount} sent, ${res.data?.failedCount || 0} failed, ${res.data?.skippedCount || 0} skipped.`,
+        });
+      }
+      if (updatedCount > 0) {
+        await refreshAll();
+      }
+    } catch (err) {
+      if (!silentIfEmpty) {
+        setBanner({
+          type: 'error',
+          text: formatUserError(err, 'Automatic NextSMS dosage dispatch failed.'),
+        });
+      }
+    } finally {
+      setAutoDispatching(false);
+    }
+  };
+
+  // Trigger idempotent automatic dispatch once per unique due-item set when Mode A is active
+  useEffect(() => {
+    if (!isSupplementShop || dosageMode !== 'automatic' || !canWrite) return;
+    if (!smsConfig?.sendingEnabled || (!smsConfig?.hasToken && !smsConfig?.usePlatformService)) return;
+    if (autoEligibleReminders.length === 0) return;
+    const signature = autoEligibleReminders
+      .map((r) => `${r.dosage.id}:${r.reminder.eventKey}`)
+      .sort()
+      .join('|');
+    if (!signature || autoDispatchKeyRef.current === signature) return;
+    autoDispatchKeyRef.current = signature;
+    void runAutomaticDosageDispatch(true);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isSupplementShop, dosageMode, canWrite, smsConfig?.sendingEnabled, smsConfig?.hasToken, smsConfig?.usePlatformService, autoEligibleReminders]);
 
   // Separate 72-hour non-purchasing registered customers
   const nonPurchasing72h = useMemo(
@@ -271,12 +544,16 @@ export function FollowUpsView({
   ) => {
     const m = dosage.milestones?.[milestoneKey];
     if (!m) return;
+    const dayNum = milestoneKey === 'day_10' ? 10 : milestoneKey === 'day_20' ? 20 : 30;
     setApprovalQueue([
       {
         kind: 'dosage',
         id: `${dosage.id}_${milestoneKey}`,
         dosage,
         milestoneKey,
+        eventKey: `cycle1_day${dayNum}`,
+        dayOffset: dayNum,
+        cycleNumber: 1,
         customerId: dosage.customerId,
         recipientName: dosage.patientName,
         phone: dosage.phone,
@@ -284,26 +561,87 @@ export function FollowUpsView({
         dueDate: m.dueDate,
         consentGiven: dosage.consentGiven !== false,
         preferredChannel: dosage.preferredChannel || 'whatsapp',
+        preferredLanguage: m.language || dosage.preferredLanguage || dosageDefaultLangSetting,
         defaultMessage: m.messageBody,
       },
     ]);
   };
 
+  const openDosageReminderApproval = (
+    dosage: DosageFollowUp,
+    reminder: DosageReminderEvent
+  ) => {
+    const legacyKey: DosageMilestoneKey | undefined =
+      reminder.eventKey === 'cycle1_day10'
+        ? 'day_10'
+        : reminder.eventKey === 'cycle1_day20'
+          ? 'day_20'
+          : reminder.eventKey === 'cycle1_day30'
+            ? 'day_30'
+            : undefined;
+    setApprovalQueue([
+      {
+        kind: 'dosage',
+        id: `${dosage.id}_${reminder.eventKey}`,
+        dosage,
+        milestoneKey: legacyKey,
+        eventKey: reminder.eventKey,
+        dayOffset: reminder.dayOffset,
+        cycleNumber: reminder.cycleNumber,
+        customerId: dosage.customerId,
+        recipientName: dosage.patientName,
+        phone: dosage.phone,
+        productName: dosage.productName,
+        dueDate: reminder.dueDate,
+        consentGiven: dosage.consentGiven !== false,
+        preferredChannel: dosage.preferredChannel || 'sms',
+        preferredLanguage: reminder.language || dosage.preferredLanguage || dosageDefaultLangSetting,
+        defaultMessage: reminder.messageBody,
+      },
+    ]);
+  };
+
   const openAllDueApprovals = () => {
-    const dosageItems: ApprovalQueueItem[] = dueDosageReminders.map((r) => ({
-      kind: 'dosage',
-      id: `${r.dosageId}_${r.milestoneKey}`,
-      dosage: r.dosage,
-      milestoneKey: r.milestoneKey,
-      customerId: r.dosage.customerId,
-      recipientName: r.dosage.patientName,
-      phone: r.dosage.phone,
-      productName: r.dosage.productName,
-      dueDate: r.dueDate,
-      consentGiven: r.dosage.consentGiven !== false,
-      preferredChannel: r.dosage.preferredChannel || 'whatsapp',
-      defaultMessage: r.milestone.messageBody,
-    }));
+    const dosageItems: ApprovalQueueItem[] = isSupplementShop
+      ? actionableSupplementReminders.map((r) => ({
+          kind: 'dosage',
+          id: `${r.dosage.id}_${r.reminder.eventKey}`,
+          dosage: r.dosage,
+          milestoneKey:
+            r.reminder.eventKey === 'cycle1_day10'
+              ? 'day_10'
+              : r.reminder.eventKey === 'cycle1_day20'
+                ? 'day_20'
+                : r.reminder.eventKey === 'cycle1_day30'
+                  ? 'day_30'
+                  : undefined,
+          eventKey: r.reminder.eventKey,
+          dayOffset: r.reminder.dayOffset,
+          cycleNumber: r.reminder.cycleNumber,
+          customerId: r.dosage.customerId,
+          recipientName: r.dosage.patientName,
+          phone: r.dosage.phone,
+          productName: r.dosage.productName,
+          dueDate: r.reminder.dueDate,
+          consentGiven: r.dosage.consentGiven !== false,
+          preferredChannel: r.dosage.preferredChannel || 'sms',
+          preferredLanguage: r.reminder.language || r.dosage.preferredLanguage || dosageDefaultLangSetting,
+          defaultMessage: r.reminder.messageBody,
+        }))
+      : dueDosageReminders.map((r) => ({
+          kind: 'dosage',
+          id: `${r.dosageId}_${r.milestoneKey}`,
+          dosage: r.dosage,
+          milestoneKey: r.milestoneKey,
+          customerId: r.dosage.customerId,
+          recipientName: r.dosage.patientName,
+          phone: r.dosage.phone,
+          productName: r.dosage.productName,
+          dueDate: r.dueDate,
+          consentGiven: r.dosage.consentGiven !== false,
+          preferredChannel: r.dosage.preferredChannel || 'whatsapp',
+          defaultMessage: r.milestone.messageBody,
+        }));
     const npItems: ApprovalQueueItem[] = nonPurchasing72h.map((c) => ({
       kind: 'no_purchase_72h',
       id: `np_${c.customer.id}`,
@@ -319,6 +657,27 @@ export function FollowUpsView({
     setApprovalQueue([...dosageItems, ...npItems]);
   };
 
+  const handlePlanAction = async (
+    dosage: DosageFollowUp,
+    updates: Parameters<typeof updateDosageFollowUpPlan>[3],
+    successText: string
+  ) => {
+    if (!canWrite) return;
+    setSaving(true);
+    try {
+      await updateDosageFollowUpPlan(tenant.id, tenant.name, dosage, updates);
+      setBanner({ type: 'success', text: successText });
+      await refreshAll();
+    } catch (err) {
+      setBanner({
+        type: 'error',
+        text: formatUserError(err, 'Failed to update dosage plan.'),
+      });
+    } finally {
+      setSaving(false);
+    }
+  };
+
   const handleCreateDosage = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!canWrite) return;
@@ -330,19 +689,27 @@ export function FollowUpsView({
     if (!patientName || !phone || !productName || !dosageDate) {
       setBanner({
         type: 'error',
-        text: 'Patient name, phone number, product/dosage name, and dosage date are required.',
+        text: 'Patient name, phone number, product/dosage name, and start date are required.',
       });
       return;
     }
 
     setSaving(true);
     try {
+      const chosenLang: FollowUpLanguage = isSupplementShop
+        ? dosageLang
+        : language === 'en'
+          ? 'en'
+          : 'sw';
+      const parsedInterval = Math.max(1, Math.min(180, Math.round(Number(dosageIntervalDays) || 10)));
+      const parsedCustomDays = parseCustomDays(dosageCustomDaysInput);
+      const parsedCycles = Math.max(1, Math.min(12, Math.round(Number(dosageMaxCycles) || 3)));
       const milestones = computeDosageMilestones(
         dosageDate,
         patientName,
         productName,
         tenant.name,
-        language
+        chosenLang
       );
       await createDosageFollowUp(tenant.id, tenant.name, {
         customerId: cust?.id || '',
@@ -351,11 +718,22 @@ export function FollowUpsView({
         productId: prod?.id || '',
         productName,
         dosageDate,
+        firstMedicineDate: dosageDate,
         notes: dosageNotes.trim(),
         responsibleStaffName: dosageStaff.trim() || auth.currentUser?.email || 'Staff',
         preferredChannel: dosageChannel,
         consentGiven: dosageConsent,
-        lang: language,
+        lang: chosenLang,
+        preferredLanguage: chosenLang,
+        scheduleType: isSupplementShop ? dosageScheduleType : 'milestones_10_20_30',
+        intervalDays: isSupplementShop && dosageScheduleType === 'custom_interval' ? parsedInterval : undefined,
+        customMilestoneDays:
+          isSupplementShop && dosageScheduleType === 'custom_days' && parsedCustomDays.length > 0
+            ? parsedCustomDays
+            : undefined,
+        recurring: isSupplementShop ? dosageRecurring : false,
+        maxCycles: isSupplementShop && dosageRecurring ? parsedCycles : 1,
+        scheduleApproved: isSupplementShop ? dosageScheduleApproved : true,
       });
       setShowNewDosageModal(false);
       setDosageCustomerId('');
@@ -365,9 +743,13 @@ export function FollowUpsView({
       setDosageProductName('');
       setDosageNotes('');
       setDosageConsent(true);
+      setDosageRecurring(false);
+      setDosageScheduleType('milestones_10_20_30');
       setBanner({
         type: 'success',
-        text: `Scheduled Day 10 (${milestones.day_10.dueDate}), Day 20 (${milestones.day_20.dueDate}), and Day 30 (${milestones.day_30.dueDate}) dosage reminders for ${patientName}. Messages require human approval before sending.`,
+        text: isSupplementShop
+          ? `Scheduled ${chosenLang === 'sw' ? 'Swahili' : 'English'} dosage reminders for ${patientName} starting ${dosageDate} (${dosageMode === 'automatic' ? 'Mode A: Automatic NextSMS' : 'Mode B: Admin Approval Queue'}).`
+          : `Scheduled Day 10 (${milestones.day_10.dueDate}), Day 20 (${milestones.day_20.dueDate}), and Day 30 (${milestones.day_30.dueDate}) dosage reminders for ${patientName}. Messages require human approval before sending.`,
       });
       await refreshAll();
     } catch (err) {
@@ -1045,44 +1427,135 @@ export function FollowUpsView({
       {/* ================================================================ */}
       {activeSection === 'dosage' && (
         <div className="space-y-4">
-          {dueDosageReminders.length > 0 && (
+          {/* Supplement Shop Automation Mode Bar (Mode A Automatic NextSMS vs Mode B Admin Approval) */}
+          {isSupplementShop && (
+            <div className="p-4 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200/90 dark:border-slate-800 shadow-xs space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div>
+                  <div className="flex items-center gap-2 text-xs font-extrabold text-slate-900 dark:text-white">
+                    <Sparkles className="w-4 h-4 text-[#132B67] dark:text-sky-400" />
+                    Supplement Shop Dosage Reminder Automation &amp; Language
+                  </div>
+                  <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
+                    Reminders are calculated automatically from each customer&apos;s first medicine date. Choose automatic NextSMS sending or manual admin approval, and send in Swahili or English.
+                  </p>
+                </div>
+                {canWrite && (
+                  <button
+                    type="button"
+                    onClick={() => setShowNewDosageModal(true)}
+                    className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-bold text-white bg-[#132B67] hover:bg-[#0F2557] rounded-xl"
+                  >
+                    <Plus className="w-4 h-4" />
+                    New Dosage Schedule
+                  </button>
+                )}
+              </div>
+
+              <div className="flex flex-wrap items-center justify-between gap-3 pt-2 border-t border-slate-100 dark:border-slate-800">
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="text-[11px] font-bold text-slate-600 dark:text-slate-300">Delivery Mode:</span>
+                  <button
+                    type="button"
+                    disabled={!isOwner || savingMode}
+                    onClick={() => handleSaveDosageMode('admin_approval', dosageDefaultLangSetting)}
+                    className={`px-3 py-1.5 text-[11px] font-bold rounded-lg border transition-colors ${
+                      dosageMode === 'admin_approval'
+                        ? 'bg-[#132B67] text-white border-[#132B67]'
+                        : 'bg-slate-50 dark:bg-slate-800 text-slate-700 dark:text-slate-300 border-slate-200 dark:border-slate-700 hover:bg-slate-100'
+                    } disabled:opacity-60`}
+                  >
+                    Mode B: Admin Approval Queue
+                  </button>
+                  <button
+                    type="button"
+                    disabled={!isOwner || savingMode}
+                    onClick={() => handleSaveDosageMode('automatic', dosageDefaultLangSetting)}
+                    className={`px-3 py-1.5 text-[11px] font-bold rounded-lg border transition-colors ${
+                      dosageMode === 'automatic'
+                        ? 'bg-emerald-600 text-white border-emerald-600'
+                        : 'bg-slate-50 dark:bg-slate-800 text-slate-700 dark:text-slate-300 border-slate-200 dark:border-slate-700 hover:bg-slate-100'
+                    } disabled:opacity-60`}
+                  >
+                    Mode A: Automatic Sending (NextSMS)
+                  </button>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="text-[11px] font-bold text-slate-600 dark:text-slate-300 flex items-center gap-1">
+                    <Languages className="w-3.5 h-3.5" /> Default Language:
+                  </span>
+                  <button
+                    type="button"
+                    disabled={!isOwner || savingMode}
+                    onClick={() => handleSaveDosageMode(dosageMode, 'sw')}
+                    className={`px-2.5 py-1 text-[11px] font-bold rounded-lg border ${
+                      dosageDefaultLangSetting === 'sw'
+                        ? 'bg-sky-600 text-white border-sky-600'
+                        : 'bg-slate-50 dark:bg-slate-800 text-slate-600 dark:text-slate-300 border-slate-200 dark:border-slate-700'
+                    }`}
+                  >
+                    Kiswahili (SW)
+                  </button>
+                  <button
+                    type="button"
+                    disabled={!isOwner || savingMode}
+                    onClick={() => handleSaveDosageMode(dosageMode, 'en')}
+                    className={`px-2.5 py-1 text-[11px] font-bold rounded-lg border ${
+                      dosageDefaultLangSetting === 'en'
+                        ? 'bg-sky-600 text-white border-sky-600'
+                        : 'bg-slate-50 dark:bg-slate-800 text-slate-600 dark:text-slate-300 border-slate-200 dark:border-slate-700'
+                    }`}
+                  >
+                    English (EN)
+                  </button>
+                  {dosageMode === 'automatic' && canWrite && (
+                    <button
+                      type="button"
+                      disabled={autoDispatching || !smsConfig?.sendingEnabled || (!smsConfig?.hasToken && !smsConfig?.usePlatformService)}
+                      onClick={() => runAutomaticDosageDispatch(false)}
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 text-[11px] font-bold text-white bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 rounded-lg"
+                    >
+                      <RefreshCw className={`w-3.5 h-3.5 ${autoDispatching ? 'animate-spin' : ''}`} />
+                      {autoDispatching
+                        ? 'Sending via NextSMS...'
+                        : `Auto-Send Due Now (${autoEligibleReminders.length})`}
+                    </button>
+                  )}
+                </div>
+              </div>
+
+              {dosageMode === 'automatic' && (!smsConfig?.sendingEnabled || (!smsConfig?.hasToken && !smsConfig?.usePlatformService)) && (
+                <div className="p-2.5 rounded-xl bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-800 text-[11px] text-amber-900 dark:text-amber-200">
+                  <strong>NextSMS not configured yet:</strong> Automatic SMS sending requires an active NextSMS configuration in Settings. Until then, use the Approval Queue or WhatsApp.
+                </div>
+              )}
+            </div>
+          )}
+
+          {(isSupplementShop ? actionableSupplementReminders.length > 0 : dueDosageReminders.length > 0) && (
             <div className="p-4 rounded-2xl bg-amber-50 dark:bg-amber-950/40 border border-amber-300 dark:border-amber-700 flex flex-wrap items-center justify-between gap-3">
               <div className="flex items-start gap-2.5">
                 <BellRing className="w-5 h-5 text-amber-600 shrink-0 mt-0.5" />
                 <div>
                   <div className="text-xs font-extrabold text-amber-950 dark:text-amber-200">
-                    {dueDosageReminders.length} Dosage Check-In Reminder{dueDosageReminders.length === 1 ? '' : 's'} Ready for Human Approval
+                    {isSupplementShop ? actionableSupplementReminders.length : dueDosageReminders.length} Dosage Check-In Reminder{(isSupplementShop ? actionableSupplementReminders.length : dueDosageReminders.length) === 1 ? '' : 's'} Due / Overdue
                   </div>
                   <div className="text-[11px] text-amber-800 dark:text-amber-300">
-                    Review, customize if necessary, and explicitly click &ldquo;Approve &amp; Send&rdquo; to dispatch via WhatsApp or NextSMS.
+                    {isSupplementShop && dosageMode === 'automatic'
+                      ? 'Mode A is active for consented & approved schedules via NextSMS. You can also review, switch language (SW/EN), or send manually below.'
+                      : 'Review, switch between Swahili & English, customize if needed, and click "Approve & Send" to dispatch via WhatsApp or NextSMS.'}
                   </div>
                 </div>
               </div>
               {canWrite && (
                 <button
                   type="button"
-                  onClick={() =>
-                    setApprovalQueue(
-                      dueDosageReminders.map((r) => ({
-                        kind: 'dosage',
-                        id: `${r.dosageId}_${r.milestoneKey}`,
-                        dosage: r.dosage,
-                        milestoneKey: r.milestoneKey,
-                        customerId: r.dosage.customerId,
-                        recipientName: r.dosage.patientName,
-                        phone: r.dosage.phone,
-                        productName: r.dosage.productName,
-                        dueDate: r.dueDate,
-                        consentGiven: r.dosage.consentGiven !== false,
-                        preferredChannel: r.dosage.preferredChannel || 'whatsapp',
-                        defaultMessage: r.milestone.messageBody,
-                      }))
-                    )
-                  }
+                  onClick={openAllDueApprovals}
                   className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-bold bg-[#132B67] hover:bg-[#0F2557] text-white rounded-xl"
                 >
                   <Send className="w-3.5 h-3.5" />
-                  Open Approval Queue ({dueDosageReminders.length})
+                  Open Approval Queue ({isSupplementShop ? actionableSupplementReminders.length : dueDosageReminders.length})
                 </button>
               )}
             </div>
@@ -1097,7 +1570,11 @@ export function FollowUpsView({
                     ? 'No patient dosage plans recorded yet'
                     : 'No dosage plans match your search'
                 }
-                description="Record when a patient receives a dosage or supplement course to automatically track Day 10, Day 20, and Day 30 follow-up milestones."
+                description={
+                  isSupplementShop
+                    ? 'Record when a customer starts their supplement/medicine course to automatically schedule Swahili or English follow-up reminders.'
+                    : 'Record when a patient receives a dosage or supplement course to automatically track Day 10, Day 20, and Day 30 follow-up milestones.'
+                }
                 action={
                   canWrite && dosageFollowUps.length === 0 ? (
                     <button
@@ -1119,6 +1596,11 @@ export function FollowUpsView({
                   (d.customerId ? customers.find((c) => c.id === d.customerId) : null) ||
                   findCustomerByNormalizedPhone(customers, d.phone);
                 const isMoved = Boolean(d.movedToCustomerAt || matchedCust);
+                const planStatus = d.planStatus || 'active';
+                const planLang: FollowUpLanguage = d.preferredLanguage || matchedCust?.preferredLanguage || 'sw';
+                const normalizedReminders = isSupplementShop
+                  ? getNormalizedDosageReminders(d, tenant.name, today)
+                  : [];
                 const milestoneList: Array<{ key: DosageMilestoneKey; label: string; subtitle: string }> = [
                   { key: 'day_10', label: 'Day 10 Check-In', subtitle: '20 days remaining' },
                   { key: 'day_20', label: 'Day 20 Check-In', subtitle: '10 days remaining' },
@@ -1127,7 +1609,13 @@ export function FollowUpsView({
                 return (
                   <div
                     key={d.id}
-                    className="bg-white dark:bg-slate-900 border border-slate-200/90 dark:border-slate-800 rounded-2xl p-5 shadow-xs space-y-4"
+                    className={`bg-white dark:bg-slate-900 border rounded-2xl p-5 shadow-xs space-y-4 ${
+                      planStatus === 'paused'
+                        ? 'border-amber-300 dark:border-amber-800/80'
+                        : planStatus === 'cancelled'
+                          ? 'border-slate-200 dark:border-slate-800 opacity-80'
+                          : 'border-slate-200/90 dark:border-slate-800'
+                    }`}
                   >
                     <div className="flex flex-wrap items-start justify-between gap-3">
                       <div>
@@ -1139,6 +1627,31 @@ export function FollowUpsView({
                           <span className="px-2 py-0.5 text-[10px] font-bold uppercase rounded-md bg-sky-50 dark:bg-sky-950/60 text-[#132B67] dark:text-sky-300 border border-sky-200 dark:border-sky-800">
                             {d.productName}
                           </span>
+                          {isSupplementShop && (
+                            <>
+                              <span className="px-2 py-0.5 text-[10px] font-bold uppercase rounded-md bg-indigo-50 dark:bg-indigo-950/50 text-indigo-700 dark:text-indigo-300 border border-indigo-200 dark:border-indigo-800">
+                                {planLang === 'sw' ? 'Kiswahili (SW)' : 'English (EN)'}
+                              </span>
+                              <span
+                                className={`px-2 py-0.5 text-[10px] font-bold uppercase rounded-md border ${
+                                  planStatus === 'active'
+                                    ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                                    : planStatus === 'paused'
+                                      ? 'bg-amber-50 text-amber-800 border-amber-200'
+                                      : planStatus === 'completed'
+                                        ? 'bg-sky-50 text-sky-700 border-sky-200'
+                                        : 'bg-slate-100 text-slate-600 border-slate-200'
+                                }`}
+                              >
+                                {planStatus}
+                              </span>
+                              {d.recurring && (
+                                <span className="px-2 py-0.5 text-[10px] font-bold rounded-md bg-purple-50 text-purple-700 border border-purple-200">
+                                  Cycle {d.currentCycle || 1}/{d.maxCycles || 3}
+                                </span>
+                              )}
+                            </>
+                          )}
                           <span
                             className={`px-2 py-0.5 text-[10px] font-bold rounded-md ${
                               d.consentGiven !== false
@@ -1156,7 +1669,7 @@ export function FollowUpsView({
                           )}
                         </div>
                         <div className="text-[11px] text-slate-500 mt-1 flex flex-wrap items-center gap-3">
-                          <span>Dosage Start: <strong>{formatDate(d.dosageDate)}</strong></span>
+                          <span>First Medicine Date: <strong>{formatDate(d.firstMedicineDate || d.dosageDate)}</strong></span>
                           <span>Staff: <strong>{d.responsibleStaffName || '—'}</strong></span>
                           <span>Channel: <strong className="uppercase">{d.preferredChannel || 'whatsapp'}</strong></span>
                         </div>
@@ -1166,7 +1679,72 @@ export function FollowUpsView({
                           </p>
                         )}
                       </div>
-                      <div className="flex flex-wrap items-center gap-2">
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        {canWrite && isSupplementShop && planStatus !== 'cancelled' && (
+                          <>
+                            <button
+                              type="button"
+                              disabled={saving}
+                              onClick={() =>
+                                handlePlanAction(
+                                  d,
+                                  { preferredLanguage: planLang === 'sw' ? 'en' : 'sw' },
+                                  `Switched ${d.patientName}'s future reminders to ${planLang === 'sw' ? 'English (EN)' : 'Kiswahili (SW)'}.`
+                                )
+                              }
+                              title="Switch customer preferred reminder language"
+                              className="inline-flex items-center gap-1 px-2.5 py-1.5 text-[11px] font-bold text-indigo-700 dark:text-indigo-300 bg-indigo-50 dark:bg-indigo-950/40 border border-indigo-200 dark:border-indigo-800 hover:bg-indigo-100 rounded-lg"
+                            >
+                              <Languages className="w-3.5 h-3.5" />
+                              {planLang === 'sw' ? 'Switch to EN' : 'Switch to SW'}
+                            </button>
+                            <button
+                              type="button"
+                              disabled={saving}
+                              onClick={() => {
+                                setRescheduleDosageTarget(d);
+                                setRescheduleStartDate(d.firstMedicineDate || d.dosageDate);
+                              }}
+                              title="Reschedule first medicine start date"
+                              className="inline-flex items-center gap-1 px-2.5 py-1.5 text-[11px] font-bold text-slate-700 dark:text-slate-200 bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 rounded-lg"
+                            >
+                              <CalendarClock className="w-3.5 h-3.5" />
+                              Reschedule
+                            </button>
+                            <button
+                              type="button"
+                              disabled={saving}
+                              onClick={() =>
+                                handlePlanAction(
+                                  d,
+                                  { planStatus: planStatus === 'paused' ? 'active' : 'paused' },
+                                  planStatus === 'paused'
+                                    ? `Resumed dosage reminders for ${d.patientName}.`
+                                    : `Paused dosage reminders for ${d.patientName} (history preserved).`
+                                )
+                              }
+                              className="inline-flex items-center gap-1 px-2.5 py-1.5 text-[11px] font-bold text-amber-800 dark:text-amber-200 bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800 hover:bg-amber-100 rounded-lg"
+                            >
+                              {planStatus === 'paused' ? <Play className="w-3.5 h-3.5" /> : <Pause className="w-3.5 h-3.5" />}
+                              {planStatus === 'paused' ? 'Resume' : 'Pause'}
+                            </button>
+                            <button
+                              type="button"
+                              disabled={saving}
+                              onClick={() =>
+                                handlePlanAction(
+                                  d,
+                                  { planStatus: 'cancelled' },
+                                  `Cancelled upcoming reminders for ${d.patientName} while preserving sent history.`
+                                )
+                              }
+                              className="inline-flex items-center gap-1 px-2.5 py-1.5 text-[11px] font-bold text-rose-700 dark:text-rose-300 bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-800 hover:bg-rose-100 rounded-lg"
+                            >
+                              <Ban className="w-3.5 h-3.5" />
+                              Cancel
+                            </button>
+                          </>
+                        )}
                         {canWrite && (
                           <>
                             <button
@@ -1226,92 +1804,191 @@ export function FollowUpsView({
                       </div>
                     </div>
 
-                    <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
-                      {milestoneList.map(({ key, label, subtitle }) => {
-                        const m = d.milestones?.[key];
-                        if (!m) return null;
-                        const isDue = m.status === 'pending' && m.dueDate <= today;
-                        return (
-                          <div
-                            key={key}
-                            className={`p-3.5 rounded-xl border text-xs space-y-2 ${
-                              m.status === 'approved_sent'
-                                ? 'bg-emerald-50/60 dark:bg-emerald-950/20 border-emerald-200 dark:border-emerald-800'
-                                : m.status === 'cancelled'
-                                  ? 'bg-slate-50 dark:bg-slate-800/40 border-slate-200 dark:border-slate-700 opacity-75'
-                                  : isDue
-                                    ? 'bg-amber-50/80 dark:bg-amber-950/30 border-amber-300 dark:border-amber-700'
-                                    : 'bg-slate-50/70 dark:bg-slate-800/50 border-slate-200 dark:border-slate-700'
-                            }`}
-                          >
-                            <div className="flex items-center justify-between gap-2">
-                              <div>
-                                <div className="font-bold text-slate-900 dark:text-white">{label}</div>
-                                <div className="text-[10px] text-slate-500">{subtitle}</div>
+                    {isSupplementShop ? (
+                      <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+                        {normalizedReminders.map((rem) => {
+                          const isOverdue = rem.status === 'overdue';
+                          const isDueToday = rem.status === 'due_today';
+                          const isSent = rem.status === 'approved_sent' || rem.status === 'completed';
+                          const isCancelled = rem.status === 'cancelled';
+                          const isPaused = rem.status === 'paused';
+                          return (
+                            <div
+                              key={rem.eventKey}
+                              className={`p-3.5 rounded-xl border text-xs space-y-2 ${
+                                isSent
+                                  ? 'bg-emerald-50/60 dark:bg-emerald-950/20 border-emerald-200 dark:border-emerald-800'
+                                  : isCancelled
+                                    ? 'bg-slate-50 dark:bg-slate-800/40 border-slate-200 dark:border-slate-700 opacity-75'
+                                    : isPaused
+                                      ? 'bg-amber-50/40 dark:bg-amber-950/20 border-amber-200 dark:border-amber-800'
+                                      : isOverdue
+                                        ? 'bg-rose-50/80 dark:bg-rose-950/30 border-rose-300 dark:border-rose-700'
+                                        : isDueToday
+                                          ? 'bg-amber-50/80 dark:bg-amber-950/30 border-amber-300 dark:border-amber-700'
+                                          : 'bg-slate-50/70 dark:bg-slate-800/50 border-slate-200 dark:border-slate-700'
+                              }`}
+                            >
+                              <div className="flex items-center justify-between gap-2">
+                                <div>
+                                  <div className="font-bold text-slate-900 dark:text-white">{rem.label}</div>
+                                  <div className="text-[10px] text-slate-500">
+                                    Cycle {rem.cycleNumber} · Day {rem.dayOffset} · {(rem.language || planLang).toUpperCase()}
+                                  </div>
+                                </div>
+                                <span
+                                  className={`px-2 py-0.5 text-[10px] font-bold uppercase rounded-md ${
+                                    isSent
+                                      ? 'bg-emerald-100 text-emerald-800'
+                                      : isCancelled
+                                        ? 'bg-slate-200 text-slate-600'
+                                        : isPaused
+                                          ? 'bg-amber-100 text-amber-800'
+                                          : isOverdue
+                                            ? 'bg-rose-200 text-rose-950'
+                                            : isDueToday
+                                              ? 'bg-amber-200 text-amber-950'
+                                              : 'bg-sky-100 text-sky-800'
+                                  }`}
+                                >
+                                  {isSent
+                                    ? rem.autoSent
+                                      ? 'Auto-Sent'
+                                      : rem.deliveryStatus === 'sent'
+                                        ? 'Sent'
+                                        : 'Completed'
+                                    : isCancelled
+                                      ? 'Cancelled'
+                                      : isPaused
+                                        ? 'Paused'
+                                        : isOverdue
+                                          ? 'Overdue'
+                                          : isDueToday
+                                            ? 'Due Today'
+                                            : 'Upcoming'}
+                                </span>
                               </div>
-                              <span
-                                className={`px-2 py-0.5 text-[10px] font-bold uppercase rounded-md ${
-                                  m.status === 'approved_sent'
-                                    ? 'bg-emerald-100 text-emerald-800'
-                                    : m.status === 'cancelled'
-                                      ? 'bg-slate-200 text-slate-600'
-                                      : isDue
-                                        ? 'bg-amber-200 text-amber-950'
-                                        : 'bg-sky-100 text-sky-800'
-                                }`}
-                              >
-                                {m.status === 'approved_sent'
-                                  ? m.deliveryStatus === 'sent'
-                                    ? 'Sent'
-                                    : 'Approved'
+                              <div className="text-[11px] font-mono-num text-slate-600 dark:text-slate-300">
+                                Scheduled: {formatDate(rem.dueDate)}
+                              </div>
+                              {rem.deliveryStatus === 'failed' && rem.deliveryError && (
+                                <div className="text-[10px] text-rose-700 font-semibold">
+                                  Delivery failed: {rem.deliveryError}
+                                </div>
+                              )}
+                              {rem.approvedByName && (
+                                <div className="text-[10px] text-slate-500">
+                                  By {rem.approvedByName} {rem.sentAt ? `· ${formatDateTime(rem.sentAt)}` : rem.approvedAt ? `· ${formatDateTime(rem.approvedAt)}` : ''}
+                                </div>
+                              )}
+                              {!isSent && !isCancelled && !isPaused && canWrite && (
+                                <button
+                                  type="button"
+                                  onClick={() => openDosageReminderApproval(d, rem)}
+                                  className={`w-full inline-flex items-center justify-center gap-1.5 px-3 py-1.5 text-[11px] font-bold rounded-lg transition-colors ${
+                                    isOverdue || isDueToday
+                                      ? 'bg-[#132B67] hover:bg-[#0F2557] text-white'
+                                      : 'bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-600 text-slate-700 dark:text-slate-200 hover:bg-slate-100'
+                                  }`}
+                                >
+                                  <Send className="w-3 h-3" />
+                                  Preview ({(rem.language || planLang).toUpperCase()}) &amp; Approve
+                                </button>
+                              )}
+                            </div>
+                          );
+                        })}
+                      </div>
+                    ) : (
+                      <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+                        {milestoneList.map(({ key, label, subtitle }) => {
+                          const m = d.milestones?.[key];
+                          if (!m) return null;
+                          const isDue = m.status === 'pending' && m.dueDate <= today;
+                          return (
+                            <div
+                              key={key}
+                              className={`p-3.5 rounded-xl border text-xs space-y-2 ${
+                                m.status === 'approved_sent'
+                                  ? 'bg-emerald-50/60 dark:bg-emerald-950/20 border-emerald-200 dark:border-emerald-800'
                                   : m.status === 'cancelled'
-                                    ? 'Cancelled'
+                                    ? 'bg-slate-50 dark:bg-slate-800/40 border-slate-200 dark:border-slate-700 opacity-75'
                                     : isDue
-                                      ? 'Due Now'
-                                      : 'Scheduled'}
-                              </span>
-                            </div>
-                            <div className="text-[11px] font-mono-num text-slate-600 dark:text-slate-300">
-                              Due: {formatDate(m.dueDate)}
-                            </div>
-                            {m.approvedByName && (
-                              <div className="text-[10px] text-slate-500">
-                                By {m.approvedByName} {m.approvedAt ? `· ${formatDateTime(m.approvedAt)}` : ''}
+                                      ? 'bg-amber-50/80 dark:bg-amber-950/30 border-amber-300 dark:border-amber-700'
+                                      : 'bg-slate-50/70 dark:bg-slate-800/50 border-slate-200 dark:border-slate-700'
+                              }`}
+                            >
+                              <div className="flex items-center justify-between gap-2">
+                                <div>
+                                  <div className="font-bold text-slate-900 dark:text-white">{label}</div>
+                                  <div className="text-[10px] text-slate-500">{subtitle}</div>
+                                </div>
+                                <span
+                                  className={`px-2 py-0.5 text-[10px] font-bold uppercase rounded-md ${
+                                    m.status === 'approved_sent'
+                                      ? 'bg-emerald-100 text-emerald-800'
+                                      : m.status === 'cancelled'
+                                        ? 'bg-slate-200 text-slate-600'
+                                        : isDue
+                                          ? 'bg-amber-200 text-amber-950'
+                                          : 'bg-sky-100 text-sky-800'
+                                  }`}
+                                >
+                                  {m.status === 'approved_sent'
+                                    ? m.deliveryStatus === 'sent'
+                                      ? 'Sent'
+                                      : 'Approved'
+                                    : m.status === 'cancelled'
+                                      ? 'Cancelled'
+                                      : isDue
+                                        ? 'Due Now'
+                                        : 'Scheduled'}
+                                </span>
                               </div>
-                            )}
-                            {m.status === 'pending' && canWrite && (
-                              <button
-                                type="button"
-                                onClick={() => openDosageMilestoneApproval(d, key)}
-                                className={`w-full inline-flex items-center justify-center gap-1.5 px-3 py-1.5 text-[11px] font-bold rounded-lg transition-colors ${
-                                  isDue
-                                    ? 'bg-[#132B67] hover:bg-[#0F2557] text-white'
-                                    : 'bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-600 text-slate-700 dark:text-slate-200 hover:bg-slate-100'
-                                }`}
-                              >
-                                <Send className="w-3 h-3" />
-                                Review &amp; Approve Send
-                              </button>
-                            )}
-                          </div>
-                        );
-                      })}
-                    </div>
+                              <div className="text-[11px] font-mono-num text-slate-600 dark:text-slate-300">
+                                Due: {formatDate(m.dueDate)}
+                              </div>
+                              {m.approvedByName && (
+                                <div className="text-[10px] text-slate-500">
+                                  By {m.approvedByName} {m.approvedAt ? `· ${formatDateTime(m.approvedAt)}` : ''}
+                                </div>
+                              )}
+                              {m.status === 'pending' && canWrite && (
+                                <button
+                                  type="button"
+                                  onClick={() => openDosageMilestoneApproval(d, key)}
+                                  className={`w-full inline-flex items-center justify-center gap-1.5 px-3 py-1.5 text-[11px] font-bold rounded-lg transition-colors ${
+                                    isDue
+                                      ? 'bg-[#132B67] hover:bg-[#0F2557] text-white'
+                                      : 'bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-600 text-slate-700 dark:text-slate-200 hover:bg-slate-100'
+                                  }`}
+                                >
+                                  <Send className="w-3 h-3" />
+                                  Review &amp; Approve Send
+                                </button>
+                              )}
+                            </div>
+                          );
+                        })}
+                      </div>
+                    )}
                   </div>
                 );
               })}
             </div>
           )}
 
-          {/* Medical Safety Policy Footer (Placed below list so patient records stay immediately visible) */}
+          {/* Medical Safety Policy Footer */}
           <div className="p-4 rounded-2xl bg-sky-50/80 dark:bg-sky-950/30 border border-sky-200 dark:border-sky-800/70 flex flex-wrap items-center justify-between gap-3">
             <div className="space-y-1 text-xs text-sky-950 dark:text-sky-100">
               <div className="font-bold flex items-center gap-1.5">
                 <ShieldCheck className="w-4 h-4 text-[#132B67] dark:text-sky-300" />
-                Strict Human Approval &amp; Medical Safety Policy
+                Medical Safety &amp; Consent Policy
               </div>
               <p className="text-[11px] text-sky-800 dark:text-sky-300">
-                Every dosage automatically schedules Day 10 (20 days left), Day 20 (10 days left), and Day 30 (advising consultation with a qualified healthcare professional before starting another cycle). <strong>FertiCare ERP never auto-sends patient messages</strong> — authorized staff must review and approve each popup.
+                {isSupplementShop
+                  ? 'FertiCare ERP never independently prescribes, calculates, or modifies patient dosages — it strictly follows staff-approved schedules and advises patients to consult a qualified healthcare professional before starting another cycle. Mode A automatic NextSMS sending runs only for consented, approved schedules.'
+                  : 'Every dosage automatically schedules Day 10 (20 days left), Day 20 (10 days left), and Day 30 (advising consultation with a qualified healthcare professional before starting another cycle). FertiCare ERP never auto-sends patient messages — authorized staff must review and approve each popup.'}
               </p>
             </div>
             {canWrite && (
@@ -2260,7 +2937,7 @@ export function FollowUpsView({
                 <X className="w-5 h-5" />
               </button>
             </div>
-            <form onSubmit={handleCreateDosage} className="space-y-3.5">
+            <form onSubmit={handleCreateDosage} className="space-y-3.5 max-h-[78vh] overflow-y-auto pr-1">
               <div>
                 <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
                   Select Saved Patient / Customer (optional)
@@ -2274,6 +2951,9 @@ export function FollowUpsView({
                       setDosagePatientName(found.fullName);
                       setDosagePhone(found.phone);
                       setDosageConsent(!found.optOutMarketing);
+                      if (found.preferredLanguage === 'sw' || found.preferredLanguage === 'en') {
+                        setDosageLang(found.preferredLanguage);
+                      }
                     }
                   }}
                   className="w-full px-3 py-2 text-sm bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl"
@@ -2283,7 +2963,7 @@ export function FollowUpsView({
                     .filter((c) => !c.archived)
                     .map((c) => (
                       <option key={c.id} value={c.id}>
-                        {c.fullName} ({c.phone})
+                        {c.fullName} ({c.phone}){c.preferredLanguage ? ` · ${c.preferredLanguage.toUpperCase()}` : ''}
                       </option>
                     ))}
                 </select>
@@ -2326,7 +3006,24 @@ export function FollowUpsView({
                     onChange={(e) => {
                       setDosageProductId(e.target.value);
                       const p = products.find((x) => x.id === e.target.value);
-                      if (p) setDosageProductName(p.name);
+                      if (p) {
+                        setDosageProductName(p.name);
+                        if (isSupplementShop) {
+                          if (Array.isArray(p.defaultFollowUpDays) && p.defaultFollowUpDays.length > 0) {
+                            setDosageScheduleType('custom_days');
+                            setDosageCustomDaysInput(p.defaultFollowUpDays.join(', '));
+                          } else if (p.defaultFollowUpIntervalDays && p.defaultFollowUpIntervalDays > 0) {
+                            setDosageScheduleType('custom_interval');
+                            setDosageIntervalDays(String(p.defaultFollowUpIntervalDays));
+                          }
+                          if (p.defaultFollowUpRecurring !== undefined) {
+                            setDosageRecurring(Boolean(p.defaultFollowUpRecurring));
+                          }
+                          if (p.followUpInstructions && !dosageNotes.trim()) {
+                            setDosageNotes(p.followUpInstructions);
+                          }
+                        }
+                      }
                     }}
                     className="w-full px-3 py-2 text-sm bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl"
                   >
@@ -2355,7 +3052,7 @@ export function FollowUpsView({
               <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
                 <div>
                   <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
-                    Date Received *
+                    {isSupplementShop ? 'First Medicine Date *' : 'Date Received *'}
                   </label>
                   <input
                     type="date"
@@ -2374,8 +3071,8 @@ export function FollowUpsView({
                     onChange={(e) => setDosageChannel(e.target.value as 'whatsapp' | 'sms' | 'call')}
                     className="w-full px-3 py-2 text-sm bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl"
                   >
-                    <option value="whatsapp">WhatsApp</option>
                     <option value="sms">SMS (NextSMS)</option>
+                    <option value="whatsapp">WhatsApp</option>
                     <option value="call">Phone Call</option>
                   </select>
                 </div>
@@ -2391,6 +3088,140 @@ export function FollowUpsView({
                   />
                 </div>
               </div>
+
+              {isSupplementShop && (
+                <div className="p-3.5 rounded-xl bg-sky-50/70 dark:bg-sky-950/30 border border-sky-200 dark:border-sky-800 space-y-3">
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    <div>
+                      <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                        Message Language (Saved to Customer)
+                      </label>
+                      <div className="flex gap-2">
+                        <button
+                          type="button"
+                          onClick={() => setDosageLang('sw')}
+                          className={`flex-1 py-1.5 text-xs font-bold rounded-lg border ${
+                            dosageLang === 'sw'
+                              ? 'bg-[#132B67] text-white border-[#132B67]'
+                              : 'bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-300 border-slate-200 dark:border-slate-700'
+                          }`}
+                        >
+                          Kiswahili (SW)
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setDosageLang('en')}
+                          className={`flex-1 py-1.5 text-xs font-bold rounded-lg border ${
+                            dosageLang === 'en'
+                              ? 'bg-[#132B67] text-white border-[#132B67]'
+                              : 'bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-300 border-slate-200 dark:border-slate-700'
+                          }`}
+                        >
+                          English (EN)
+                        </button>
+                      </div>
+                    </div>
+                    <div>
+                      <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                        Follow-Up Schedule Type
+                      </label>
+                      <select
+                        value={dosageScheduleType}
+                        onChange={(e) => setDosageScheduleType(e.target.value as DosageScheduleType)}
+                        className="w-full px-3 py-1.5 text-xs bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-lg"
+                      >
+                        <option value="milestones_10_20_30">Standard 10 / 20 / 30 Days</option>
+                        <option value="custom_interval">Every N Days (3 checkpoints)</option>
+                        <option value="custom_days">Custom Day Offsets</option>
+                      </select>
+                    </div>
+                  </div>
+
+                  {dosageScheduleType === 'custom_interval' && (
+                    <div>
+                      <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                        Interval Between Follow-Ups (days)
+                      </label>
+                      <input
+                        type="number"
+                        min={1}
+                        max={180}
+                        value={dosageIntervalDays}
+                        onChange={(e) => setDosageIntervalDays(e.target.value)}
+                        className="w-full px-3 py-1.5 text-xs font-mono-num bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-lg"
+                      />
+                    </div>
+                  )}
+
+                  {dosageScheduleType === 'custom_days' && (
+                    <div>
+                      <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                        Custom Day Offsets (comma-separated, e.g. 7, 14, 28)
+                      </label>
+                      <input
+                        type="text"
+                        value={dosageCustomDaysInput}
+                        onChange={(e) => setDosageCustomDaysInput(e.target.value)}
+                        placeholder="7, 14, 28"
+                        className="w-full px-3 py-1.5 text-xs font-mono-num bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-lg"
+                      />
+                    </div>
+                  )}
+
+                  <div className="flex flex-wrap items-center gap-4">
+                    <label className="inline-flex items-center gap-2 text-xs text-slate-700 dark:text-slate-300 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={dosageRecurring}
+                        onChange={(e) => setDosageRecurring(e.target.checked)}
+                        className="rounded text-[#132B67]"
+                      />
+                      <span>Recurring cycles</span>
+                    </label>
+                    {dosageRecurring && (
+                      <div className="inline-flex items-center gap-1.5 text-xs">
+                        <span className="text-slate-600 dark:text-slate-300">Max cycles:</span>
+                        <input
+                          type="number"
+                          min={2}
+                          max={12}
+                          value={dosageMaxCycles}
+                          onChange={(e) => setDosageMaxCycles(e.target.value)}
+                          className="w-16 px-2 py-1 text-xs font-mono-num bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-lg"
+                        />
+                      </div>
+                    )}
+                    <label className="inline-flex items-center gap-2 text-xs text-slate-700 dark:text-slate-300 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={dosageScheduleApproved}
+                        onChange={(e) => setDosageScheduleApproved(e.target.checked)}
+                        className="rounded text-[#132B67]"
+                      />
+                      <span>Schedule approved by authorized staff</span>
+                    </label>
+                  </div>
+
+                  {dosageSchedulePreview.length > 0 && (
+                    <div className="pt-2 border-t border-sky-200/70 dark:border-sky-800/70">
+                      <div className="text-[11px] font-bold text-[#132B67] dark:text-sky-300 mb-1.5">
+                        Auto-Calculated Reminder Dates ({dosageLang.toUpperCase()}):
+                      </div>
+                      <div className="flex flex-wrap gap-1.5">
+                        {dosageSchedulePreview.map((r) => (
+                          <span
+                            key={r.eventKey}
+                            className="px-2 py-1 text-[10px] font-mono-num font-bold rounded-md bg-white dark:bg-slate-900 border border-sky-200 dark:border-sky-700 text-slate-700 dark:text-slate-200"
+                          >
+                            Day {r.dayOffset}: {r.dueDate}
+                          </span>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+                </div>
+              )}
+
               <div>
                 <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
                   Relevant Care Notes
@@ -2411,7 +3242,7 @@ export function FollowUpsView({
                   className="mt-0.5 rounded text-[#132B67]"
                 />
                 <span>
-                  Patient/customer consented to receive Day 10, Day 20, and Day 30 follow-up check-in reminders.
+                  Patient/customer consented to receive scheduled follow-up check-in reminders.
                 </span>
               </label>
               <div className="flex justify-end gap-2 pt-2">
@@ -2431,6 +3262,65 @@ export function FollowUpsView({
                 </button>
               </div>
             </form>
+          </div>
+        </div>
+      )}
+
+      {/* Reschedule Dosage Plan Start Date Modal (Supplement Shop) */}
+      {rescheduleDosageTarget && (
+        <div className="fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-4">
+          <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-2xl w-full max-w-md p-6 shadow-2xl space-y-4">
+            <div className="flex items-center justify-between">
+              <h3 className="text-sm font-bold text-slate-900 dark:text-white">
+                Reschedule Dosage Plan — {rescheduleDosageTarget.patientName}
+              </h3>
+              <button
+                type="button"
+                onClick={() => setRescheduleDosageTarget(null)}
+                className="text-slate-400 hover:text-slate-700"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+            <p className="text-xs text-slate-500">
+              Update the first medicine start date to recalculate all upcoming unsent reminders. Already-sent reminder history is strictly preserved.
+            </p>
+            <div>
+              <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                New First Medicine Start Date
+              </label>
+              <input
+                type="date"
+                value={rescheduleStartDate}
+                onChange={(e) => setRescheduleStartDate(e.target.value)}
+                className="w-full px-3 py-2 text-sm bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl"
+              />
+            </div>
+            <div className="flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setRescheduleDosageTarget(null)}
+                className="px-4 py-2 text-xs font-semibold text-slate-600 dark:text-slate-300 rounded-xl"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={saving || !rescheduleStartDate}
+                onClick={async () => {
+                  const target = rescheduleDosageTarget;
+                  setRescheduleDosageTarget(null);
+                  await handlePlanAction(
+                    target,
+                    { firstMedicineDate: rescheduleStartDate },
+                    `Rescheduled ${target.patientName}'s dosage plan to start ${rescheduleStartDate}.`
+                  );
+                }}
+                className="px-4 py-2 text-xs font-bold text-white bg-[#132B67] hover:bg-[#0F2557] disabled:opacity-50 rounded-xl"
+              >
+                Save New Schedule
+              </button>
+            </div>
           </div>
         </div>
       )}
