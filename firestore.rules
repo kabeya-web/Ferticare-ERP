@@ -142,6 +142,21 @@ service cloud.firestore {
                 && empHasAny(get(/databases/$(database)/documents/tenants/$(tenantId)/employees/$(request.auth.uid)).data, p1, p2, p3, p4)));
     }
 
+    function tenantDocCanWrite1(t, tenantId, p1) {
+      return tenantSubActive(t)
+        && (t.get('ownerId', '') == request.auth.uid
+            || (exists(/databases/$(database)/documents/tenants/$(tenantId)/employees/$(request.auth.uid))
+                && empHasPerm(get(/databases/$(database)/documents/tenants/$(tenantId)/employees/$(request.auth.uid)).data, p1)));
+    }
+
+    function tenantDocCanWrite2(t, tenantId, p1, p2) {
+      return tenantSubActive(t)
+        && (t.get('ownerId', '') == request.auth.uid
+            || (exists(/databases/$(database)/documents/tenants/$(tenantId)/employees/$(request.auth.uid))
+                && (empHasPerm(get(/databases/$(database)/documents/tenants/$(tenantId)/employees/$(request.auth.uid)).data, p1)
+                    || empHasPerm(get(/databases/$(database)/documents/tenants/$(tenantId)/employees/$(request.auth.uid)).data, p2))));
+    }
+
     function canTenantWriteAny(tenantId, p1, p2, p3, p4) {
       return isVerified() && (
         (exists(/databases/$(database)/documents/tenants/$(tenantId))
@@ -150,21 +165,26 @@ service cloud.firestore {
       );
     }
 
-    function canTenantWrite1(tenantId, permField) {
-      return canTenantWriteAny(tenantId, permField, '', '', '');
+    function canTenantWrite2(tenantId, p1, p2) {
+      return isVerified() && (
+        (exists(/databases/$(database)/documents/tenants/$(tenantId))
+          && tenantDocCanWrite2(get(/databases/$(database)/documents/tenants/$(tenantId)).data, tenantId, p1, p2))
+        || isAdminUid()
+      );
     }
 
-    function tenantDocCanManageProducts(t, tenantId) {
-      return tenantSubActive(t)
-        && (t.get('ownerId', '') == request.auth.uid
-            || (exists(/databases/$(database)/documents/tenants/$(tenantId)/employees/$(request.auth.uid))
-                && empHasPerm(get(/databases/$(database)/documents/tenants/$(tenantId)/employees/$(request.auth.uid)).data, 'canManageInventory')));
+    function canTenantWrite1(tenantId, permField) {
+      return isVerified() && (
+        (exists(/databases/$(database)/documents/tenants/$(tenantId))
+          && tenantDocCanWrite1(get(/databases/$(database)/documents/tenants/$(tenantId)).data, tenantId, permField))
+        || isAdminUid()
+      );
     }
 
     function canManageProducts(tenantId) {
       return isAdminUid()
         || (exists(/databases/$(database)/documents/tenants/$(tenantId))
-            && tenantDocCanManageProducts(get(/databases/$(database)/documents/tenants/$(tenantId)).data, tenantId));
+            && tenantDocCanWrite1(get(/databases/$(database)/documents/tenants/$(tenantId)).data, tenantId, 'canManageInventory'));
     }
 
     function canReadDoc(tenantId, docId) {
@@ -185,6 +205,356 @@ service cloud.firestore {
       return k.hasAll(req) && k.hasOnly(req.concat(opt));
     }
 
+    function unchangedIfPresent(key) {
+      return !(key in existing()) || ((key in incoming()) && incoming()[key] == existing()[key]);
+    }
+
+    function okNum(chg, k) {
+      return !(k in chg) || isNonNegNumber(incoming()[k]);
+    }
+
+    function okStr(chg, k, mn, mx) {
+      return !(k in chg) || isValidString(incoming()[k], mn, mx);
+    }
+
+    function okEnum(chg, k, vals) {
+      return !(k in chg) || incoming()[k] in vals;
+    }
+
+    function okBool(chg, k) {
+      return !(k in chg) || incoming()[k] is bool;
+    }
+
+    function validTenantUpdateBase(tenantId, docId, creatorField) {
+      return isVerified()
+        && isValidId(tenantId)
+        && isValidId(docId)
+        && incoming().updatedAt == request.time
+        && (!('tenantId' in incoming()) || incoming().tenantId == tenantId)
+        && unchangedIfPresent('tenantId')
+        && (creatorField == '' || unchangedIfPresent(creatorField))
+        && unchangedIfPresent('createdAt');
+    }
+
+    function canUpdateOrderDoc(tenantId, customerUid, orderId) {
+      let chg = incoming().diff(existing()).affectedKeys();
+      return isVerified()
+        && isValidId(tenantId)
+        && isValidId(orderId)
+        && incoming().updatedAt == request.time
+        && unchangedIfPresent('tenantId')
+        && unchangedIfPresent('customerUid')
+        && unchangedIfPresent('createdAt')
+        && okNum(chg, 'amountPaid')
+        && okEnum(chg, 'paymentStatus', ['paid', 'partial', 'unpaid'])
+        && okEnum(chg, 'status', ['pending', 'prescription_review', 'confirmed', 'preparing', 'ready_pickup', 'ready_delivery', 'completed', 'cancelled'])
+        && okStr(chg, 'notes', 0, 400)
+        && (
+          isAdmin()
+          || (
+            !(existing().status in ['completed', 'cancelled'])
+            && (
+              ((hasStaffPermission(tenantId, 'canManageOrders') || hasStaffPermission(tenantId, 'canManageSales'))
+                && hasActiveSubscription(tenantId)
+                && (!(incoming().status in ['ready_pickup', 'ready_delivery', 'completed']) || canDispenseOrder(incoming()))
+                && chg.hasOnly([
+                  'status', 'amountPaid', 'paymentStatus', 'prescriptionStatus',
+                  'prescriptionReviewedBy', 'prescriptionReviewedAt',
+                  'completedSaleId', 'completedReceiptNumber', 'notes', 'updatedAt'
+                ]))
+              ||
+              (customerUid == request.auth.uid
+                && existing().status in ['pending', 'prescription_review']
+                && incoming().status == 'cancelled'
+                && chg.hasOnly(['status', 'notes', 'updatedAt']))
+            )
+          )
+        );
+    }
+
+    function canUpdateUserDoc(userId) {
+      let chg = incoming().diff(existing()).affectedKeys();
+      return isVerified()
+        && isValidId(userId)
+        && incoming().updatedAt == request.time
+        && unchangedIfPresent('uid')
+        && unchangedIfPresent('createdAt')
+        && okStr(chg, 'displayName', 0, 120)
+        && okStr(chg, 'phone', 0, 40)
+        && (!('authorizedTenantIds' in chg) || isOptStringList(incoming(), 'authorizedTenantIds', 20))
+        && (
+          (
+            isAdmin()
+            && chg.hasOnly(['role', 'tenantId', 'authorizedTenantIds', 'displayName', 'phone', 'updatedAt'])
+            && okEnum(chg, 'role', ['super_admin', 'shop_owner', 'shop_staff', 'customer'])
+            && (!('tenantId' in chg) || incoming().tenantId == '' || isValidId(incoming().tenantId))
+          )
+          || (isOwnerUid(userId) && chg.hasOnly(['displayName', 'phone', 'updatedAt']))
+          || (
+            isOwnerUid(userId)
+            && isValidId(incoming().tenantId)
+            && (
+              (incoming().role == 'shop_owner' && isTenantOwner(incoming().tenantId))
+              || (incoming().role == 'shop_staff' && (isActiveEmployee(incoming().tenantId) || isActiveEmployeeAfter(incoming().tenantId)))
+            )
+            && chg.hasOnly(['role', 'tenantId', 'authorizedTenantIds', 'updatedAt'])
+          )
+        );
+    }
+
+    function canUpdateTenantDoc(tenantId) {
+      let chg = incoming().diff(existing()).affectedKeys();
+      return isVerified()
+        && isValidId(tenantId)
+        && incoming().updatedAt == request.time
+        && unchangedIfPresent('createdAt')
+        && okStr(chg, 'name', 2, 120)
+        && okStr(chg, 'ownerName', 1, 120)
+        && (!('ownerId' in chg) || isValidId(incoming().ownerId))
+        && (!('enabledModules' in chg) || isOptStringList(incoming(), 'enabledModules', 32))
+        && okEnum(chg, 'subscriptionStatus', ['trial', 'active', 'expired', 'suspended'])
+        && (
+          isAdmin()
+          || (
+            existing().ownerId == request.auth.uid
+            && unchangedIfPresent('ownerId')
+            && unchangedIfPresent('subscriptionStatus')
+            && unchangedIfPresent('subscriptionExpiresAt')
+            && unchangedIfPresent('subscriptionStartAt')
+            && unchangedIfPresent('nextPaymentDueAt')
+            && unchangedIfPresent('subscriptionPlanId')
+            && unchangedIfPresent('subscriptionPlanName')
+            && (!('isVerified' in chg) || incoming().isVerified == false)
+            && chg.hasOnly([
+              'name', 'tagline', 'businessType', 'ownerName', 'phone', 'whatsappPhone',
+              'email', 'website', 'address', 'region', 'district', 'openingHours',
+              'fulfilmentMethod', 'showContactPublicly', 'servicesOffered',
+              'enabledModules', 'departments', 'branches', 'registrationNumber',
+              'currency', 'logoUrl', 'isPublicStorefront', 'updatedAt'
+            ])
+          )
+        );
+    }
+
+    function canUpdateEmployeeDoc(tenantId, employeeId) {
+      let chg = incoming().diff(existing()).affectedKeys();
+      return validTenantUpdateBase(tenantId, employeeId, '')
+        && unchangedIfPresent('userId')
+        && okStr(chg, 'fullName', 1, 120)
+        && (!('role' in chg) || isValidStaffRole(incoming().role))
+        && okBool(chg, 'isActive')
+        && okEnum(chg, 'status', ['active', 'inactive', 'suspended'])
+        && (
+          isAdmin()
+          || (
+            isActiveTenantOwner(tenantId)
+            && unchangedIfPresent('inviteId')
+            && chg.hasOnly([
+              'fullName', 'role', 'branchName', 'canViewDashboard', 'canManageSales', 'canManageOrders',
+              'canManageMarketplace', 'canManageInventory', 'canManageExpenses',
+              'canManageCustomers', 'canManageSms', 'canManageFollowUps',
+              'canManageDebts', 'canManageSavings', 'canManageSuppliers', 'canViewReports',
+              'canManageTeam', 'canViewAuditTrail', 'canManageSettings',
+              'canManagePatients', 'canManageTriage', 'canManageConsultations', 'canManageLab',
+              'canManageDental', 'canManageRadiology', 'canManagePrescriptions', 'canManageInpatient',
+              'canManageInsurance', 'canManageMedicalCatalogue',
+              'pharmacyPermissions', 'customRoleId', 'customRoleName', 'autoApproveSales',
+              'phone', 'username', 'status', 'suspendedReason',
+              'isActive', 'updatedAt'
+            ])
+          )
+          || (
+            isOwnerUid(employeeId)
+            && isValidEmployee(incoming(), tenantId)
+            && request.auth.token.email is string
+            && incoming().email.lower() == request.auth.token.email.lower()
+            && matchesPendingInvite(incoming(), tenantId)
+            && hasActiveSubscription(tenantId)
+          )
+        );
+    }
+
+    function canUpdateProductDoc(tenantId, productId) {
+      let chg = incoming().diff(existing()).affectedKeys();
+      return validTenantUpdateBase(tenantId, productId, 'createdBy')
+        && okStr(chg, 'name', 1, 160)
+        && okStr(chg, 'sku', 1, 64)
+        && okStr(chg, 'category', 1, 80)
+        && okNum(chg, 'purchasePrice')
+        && okNum(chg, 'sellingPrice')
+        && okNum(chg, 'stockQuantity')
+        && okNum(chg, 'lowStockThreshold')
+        && okBool(chg, 'isPublic')
+        && (
+          isAdminUid()
+          || (
+            canManageProducts(tenantId)
+            && (!('purchasePrice' in chg) || isTenantOwner(tenantId))
+            && chg.hasOnly([
+              'sku', 'name', 'brandName', 'genericName', 'strength', 'dosageForm', 'packaging',
+              'batchNumber', 'manufacturer', 'barcode', 'storageRequirements', 'supplierName',
+              'category', 'description', 'intendedUse', 'dosageInfo', 'precautions', 'imageUrl',
+              'purchasePrice', 'sellingPrice',
+              'stockQuantity', 'lowStockThreshold', 'expiryDate', 'unit', 'isPublic',
+              'isVisible', 'isMapped', 'mappedCatalogCode',
+              'requiresPrescription', 'hideWhenOutOfStock', 'showOutOfStock', 'updatedAt'
+            ])
+          )
+          || (
+            (canTenantWriteAny(tenantId, 'canManageSales', 'canManageOrders', 'canManagePrescriptions', '')
+              || (hasActiveSubscription(tenantId) && hasPharmacyStaffPerm(tenantId, 'approveSales', 'processReturnsRefunds')))
+            && chg.hasOnly(['stockQuantity', 'updatedAt'])
+          )
+        );
+    }
+
+    function canUpdateCustomerDoc(tenantId, customerId) {
+      let chg = incoming().diff(existing()).affectedKeys();
+      return validTenantUpdateBase(tenantId, customerId, 'createdBy')
+        && okStr(chg, 'fullName', 1, 120)
+        && okStr(chg, 'phone', 0, 40)
+        && okNum(chg, 'totalPurchases')
+        && okNum(chg, 'totalDebt')
+        && okEnum(chg, 'customerType', ['existing', 'potential', 'inactive'])
+        && (
+          isAdmin()
+          || (
+            canTenantWrite1(tenantId, 'canManageCustomers')
+            && chg.hasOnly([
+              'fullName', 'phone', 'altPhone', 'email', 'address', 'region', 'district',
+              'customerType', 'optOutMarketing', 'assignedStaffName', 'archived', 'notes',
+              'totalPurchases', 'totalDebt', 'lastFollowUpDate', 'updatedAt'
+            ])
+          )
+          || (
+            canTenantWrite1(tenantId, 'canManageFollowUps')
+            && chg.hasOnly([
+              'altPhone', 'email', 'address', 'region', 'district', 'customerType',
+              'assignedStaffName', 'notes', 'lastFollowUpDate', 'updatedAt'
+            ])
+          )
+          || (
+            (canTenantWriteAny(tenantId, 'canManageSales', 'canManageDebts', 'canManageOrders', '')
+              || (hasActiveSubscription(tenantId) && hasPharmacyStaffPerm(tenantId, 'approveSales', 'processReturnsRefunds')))
+            && chg.hasOnly(['totalPurchases', 'totalDebt', 'lastFollowUpDate', 'customerType', 'updatedAt'])
+          )
+        );
+    }
+
+    function canUpdateSaleDoc(tenantId, saleId) {
+      let chg = incoming().diff(existing()).affectedKeys();
+      return validTenantUpdateBase(tenantId, saleId, 'soldByUid')
+        && okNum(chg, 'subtotal')
+        && okNum(chg, 'discount')
+        && okNum(chg, 'totalAmount')
+        && okNum(chg, 'amountPaid')
+        && okNum(chg, 'balanceDue')
+        && okNum(chg, 'costOfGoods')
+        && okNum(chg, 'directCost')
+        && okNum(chg, 'refundAmount')
+        && okEnum(chg, 'status', ['pending', 'confirmed', 'purchased', 'ready_pickup', 'ready_delivery', 'delivered', 'collected', 'completed', 'cancelled', 'unspecified'])
+        && okEnum(chg, 'paymentStatus', ['paid', 'partial', 'unpaid'])
+        && okEnum(chg, 'paymentMethod', ['cash', 'mobile_money', 'bank_transfer', 'card', 'credit', 'insurance', 'other'])
+        && okEnum(chg, 'approvalStatus', ['pending_approval', 'approved', 'rejected', 'cancelled'])
+        && (!('items' in chg) || isValidLineItemsList(incoming().items))
+        && (!('payments' in chg) || isValidPaymentsList(incoming().payments))
+        && (!('receiptVersions' in chg) || (incoming().receiptVersions is list && incoming().receiptVersions.size() <= 30 && (incoming().receiptVersions.size() == 0 || incoming().receiptVersions[0] is map)))
+        && okStr(chg, 'receiptNumber', 1, 64)
+        && okStr(chg, 'originalReceiptNumber', 1, 64)
+        && (!('receiptVersion' in chg) || (incoming().receiptVersion is int && incoming().receiptVersion >= 1 && incoming().receiptVersion <= 100))
+        && okStr(chg, 'notes', 0, 400)
+        && unchangedIfPresent('originalReceiptNumber')
+        && (
+          isAdmin()
+          || (
+            isActiveTenantOwner(tenantId)
+            && !(existing().get('approvalStatus', '') == 'approved' && incoming().get('approvalStatus', '') == 'pending_approval')
+            && chg.hasOnly([
+              'receiptNumber', 'originalReceiptNumber', 'receiptVersion', 'receiptVersions',
+              'status', 'amountPaid', 'balanceDue', 'paymentStatus', 'payments',
+              'paymentMethod', 'items', 'subtotal', 'discount',
+              'vatEnabled', 'vatMode', 'vatRate', 'vatAmount', 'directCost',
+              'totalAmount', 'costOfGoods', 'notes', 'saleDate', 'invoiceId',
+              'customerId', 'customerName', 'customerPhone', 'customerLocation',
+              'itemsDescription', 'fulfilmentType', 'deliveryInfo', 'reviewFlags',
+              'approvalStatus', 'approvalRequired', 'stockDeducted',
+              'approvedByUid', 'approvedByName', 'approvedAtIso',
+              'rejectedByUid', 'rejectedByName', 'rejectedAtIso', 'rejectionReason',
+              'correctionNote', 'reviewNotes',
+              'refundAmount', 'refundReason', 'refundedAtIso', 'refundedByUid', 'returnedItems',
+              'posOperatorId', 'posOperatorName', 'officePosMode',
+              'lastEditedBy', 'lastEditedByUid', 'lastEditedAtIso', 'lastEditedReason', 'updatedAt'
+            ])
+          )
+          || (
+            existing().get('status', '') != 'cancelled'
+            && !(existing().get('approvalStatus', '') == 'approved' && incoming().get('approvalStatus', '') == 'pending_approval')
+            && (
+              (hasActiveSubscription(tenantId)
+                && hasPharmacyStaffPerm(tenantId, 'approveSales', '')
+                && existing().get('approvalStatus', '') == 'pending_approval'
+                && existing().get('soldByUid', '') != request.auth.uid
+                && incoming().get('approvalStatus', '') in ['pending_approval', 'approved', 'rejected']
+                && chg.hasOnly([
+                  'status', 'approvalStatus', 'stockDeducted',
+                  'approvedByUid', 'approvedByName', 'approvedAtIso',
+                  'rejectedByUid', 'rejectedByName', 'rejectedAtIso', 'rejectionReason',
+                  'correctionNote', 'reviewNotes', 'costOfGoods', 'updatedAt'
+                ]))
+              ||
+              (hasActiveSubscription(tenantId)
+                && hasPharmacyStaffPerm(tenantId, 'processReturnsRefunds', '')
+                && existing().get('approvalStatus', 'approved') == 'approved'
+                && chg.hasOnly([
+                  'status', 'refundAmount', 'refundReason', 'refundedAtIso', 'refundedByUid', 'returnedItems', 'notes', 'updatedAt'
+                ]))
+              ||
+              (canTenantWrite1(tenantId, 'canManageSales')
+                && (
+                  (existing().get('approvalStatus', '') == 'pending_approval'
+                    && incoming().get('approvalStatus', 'pending_approval') in ['pending_approval', 'cancelled']
+                    && incoming().get('stockDeducted', false) == false
+                    && chg.hasOnly([
+                      'status', 'approvalStatus', 'items', 'subtotal', 'discount', 'totalAmount',
+                      'amountPaid', 'balanceDue', 'paymentStatus', 'payments', 'paymentMethod',
+                      'customerId', 'customerName', 'customerPhone', 'notes', 'correctionNote', 'updatedAt'
+                    ]))
+                  ||
+                  (existing().get('approvalStatus', 'approved') == 'approved'
+                    && incoming().get('status', '') != 'cancelled'
+                    && chg.hasOnly([
+                      'status', 'amountPaid', 'balanceDue', 'paymentStatus', 'payments',
+                      'fulfilmentType', 'deliveryInfo', 'notes', 'updatedAt'
+                    ]))
+                ))
+            )
+          )
+        );
+    }
+
+    function canUpdateDebtDoc(tenantId, debtId) {
+      let chg = incoming().diff(existing()).affectedKeys();
+      return validTenantUpdateBase(tenantId, debtId, 'createdBy')
+        && okNum(chg, 'originalAmount')
+        && okNum(chg, 'amountPaid')
+        && okNum(chg, 'balance')
+        && okEnum(chg, 'status', ['open', 'partial', 'settled'])
+        && (
+          isAdmin()
+          || (
+            isActiveTenantOwner(tenantId)
+            && chg.hasOnly([
+              'customerName', 'customerPhone', 'originalAmount', 'amountPaid', 'balance', 'dueDate', 'status', 'notes', 'updatedAt'
+            ])
+          )
+          || (
+            existing().get('status', 'open') != 'settled'
+            && canTenantWrite2(tenantId, 'canManageDebts', 'canManageSales')
+            && chg.hasOnly(['amountPaid', 'balance', 'dueDate', 'status', 'notes', 'updatedAt'])
+          )
+        );
+    }
+
     function isValidTenantMutation(tenantId, docId, creatorField) {
       return isVerified()
         && isValidId(tenantId)
@@ -192,7 +562,7 @@ service cloud.firestore {
         && incoming().updatedAt == request.time
         && (
           (resource == null && incoming()[creatorField] == request.auth.uid && incoming().createdAt == request.time)
-          || (resource != null && incoming().tenantId == existing().tenantId && incoming()[creatorField] == existing()[creatorField] && incoming().createdAt == existing().createdAt)
+          || (resource != null && (!('tenantId' in incoming()) || incoming().tenantId == tenantId) && unchangedIfPresent('tenantId') && unchangedIfPresent(creatorField) && unchangedIfPresent('createdAt'))
         );
     }
 
@@ -213,28 +583,32 @@ service cloud.firestore {
     }
 
     function isOptString(data, key, maxLen) {
-      return !(key in data) || (data[key] is string && data[key].size() <= maxLen);
+      let v = data.get(key, '');
+      return v is string && v.size() <= maxLen;
     }
 
     function isOptBool(data, key) {
-      return !(key in data) || data[key] is bool;
+      return data.get(key, false) is bool;
     }
 
     function isOptIntRange(data, key, minV, maxV) {
-      return !(key in data) || (data[key] is int && data[key] >= minV && data[key] <= maxV);
+      let v = data.get(key, minV);
+      return v is int && v >= minV && v <= maxV;
     }
 
     function isOptStringList(data, key, maxItems) {
-      return !(key in data)
-        || (data[key] is list && data[key].size() <= maxItems && (data[key].size() == 0 || data[key][0] is string));
+      let v = data.get(key, []);
+      return v is list && v.size() <= maxItems && (v.size() == 0 || v[0] is string);
     }
 
     function isOptNonNeg(data, key) {
-      return !(key in data) || ((data[key] is int || data[key] is float) && data[key] >= 0);
+      let v = data.get(key, 0);
+      return (v is int || v is float) && v >= 0;
     }
 
     function isOptId(data, key) {
-      return !(key in data) || data[key] == '' || isValidId(data[key]);
+      let v = data.get(key, '');
+      return v == '' || isValidId(v);
     }
 
     function isValidStaffRole(role) {
@@ -288,21 +662,8 @@ service cloud.firestore {
         && isValidString(data.platformName, 1, 120)
         && isOptString(data, 'platformLogoUrl', 200000)
         && isOptString(data, 'platformDescription', 500)
-        && isOptString(data, 'primaryColor', 32)
-        && isOptString(data, 'supportPhone', 40)
-        && isOptString(data, 'supportEmail', 200)
-        && isOptString(data, 'website', 200)
-        && isOptString(data, 'mobileMoneyNumber', 60)
-        && isOptString(data, 'mobileMoneyAccountName', 120)
-        && isOptString(data, 'bankAccountNumber', 80)
-        && isOptString(data, 'bankName', 100)
-        && isOptString(data, 'bankAccountName', 120)
-        && isOptString(data, 'defaultReceiptBranding', 200)
         && isOptBool(data, 'platformSmsEnabled')
-        && isOptString(data, 'platformSmsSenderId', 40)
         && isOptBool(data, 'platformSmsHasToken')
-        && isOptString(data, 'platformSmsBalance', 80)
-        && isOptString(data, 'platformSmsLastCheckedAt', 60)
         && data.updatedAt is timestamp;
     }
 
@@ -337,37 +698,9 @@ service cloud.firestore {
 
     function isValidPublicSiteContent(data) {
       return hasKeys(data, ['heroHeadingSw', 'heroHeadingEn', 'updatedAt'], ['brandTaglineSw', 'brandTaglineEn', 'heroEyebrowSw', 'heroEyebrowEn', 'heroSubheadingSw', 'heroSubheadingEn', 'heroTrustStatementSw', 'heroTrustStatementEn', 'heroImageUrl', 'aboutHeadingSw', 'aboutHeadingEn', 'aboutIntroSw', 'aboutIntroEn', 'visionSw', 'visionEn', 'missionSw', 'missionEn', 'commitmentSw', 'commitmentEn', 'contactPhone', 'contactWhatsapp', 'contactEmail', 'officeLocation', 'workingHours', 'facebookUrl', 'instagramUrl', 'linkedinUrl', 'twitterUrl', 'youtubeUrl', 'customServices', 'customFaqs'])
-        && isOptString(data, 'brandTaglineSw', 160)
-        && isOptString(data, 'brandTaglineEn', 160)
-        && isOptString(data, 'heroEyebrowSw', 200)
-        && isOptString(data, 'heroEyebrowEn', 200)
         && isValidString(data.heroHeadingSw, 1, 200)
         && isValidString(data.heroHeadingEn, 1, 200)
-        && isOptString(data, 'heroSubheadingSw', 600)
-        && isOptString(data, 'heroSubheadingEn', 600)
-        && isOptString(data, 'heroTrustStatementSw', 200)
-        && isOptString(data, 'heroTrustStatementEn', 200)
         && isOptString(data, 'heroImageUrl', 200000)
-        && isOptString(data, 'aboutHeadingSw', 160)
-        && isOptString(data, 'aboutHeadingEn', 160)
-        && isOptString(data, 'aboutIntroSw', 1000)
-        && isOptString(data, 'aboutIntroEn', 1000)
-        && isOptString(data, 'visionSw', 600)
-        && isOptString(data, 'visionEn', 600)
-        && isOptString(data, 'missionSw', 600)
-        && isOptString(data, 'missionEn', 600)
-        && isOptString(data, 'commitmentSw', 600)
-        && isOptString(data, 'commitmentEn', 600)
-        && isOptString(data, 'contactPhone', 60)
-        && isOptString(data, 'contactWhatsapp', 60)
-        && isOptString(data, 'contactEmail', 200)
-        && isOptString(data, 'officeLocation', 240)
-        && isOptString(data, 'workingHours', 120)
-        && isOptString(data, 'facebookUrl', 300)
-        && isOptString(data, 'instagramUrl', 300)
-        && isOptString(data, 'linkedinUrl', 300)
-        && isOptString(data, 'twitterUrl', 300)
-        && isOptString(data, 'youtubeUrl', 300)
         && (!('customServices' in data) || (data.customServices is list && data.customServices.size() <= 20 && (data.customServices.size() == 0 || data.customServices[0] is map)))
         && (!('customFaqs' in data) || (data.customFaqs is list && data.customFaqs.size() <= 30 && (data.customFaqs.size() == 0 || data.customFaqs[0] is map)))
         && data.updatedAt is timestamp;
@@ -430,7 +763,6 @@ service cloud.firestore {
     function isValidTenant(data) {
       return hasKeys(data, ['name', 'businessType', 'ownerId', 'ownerName', 'phone', 'address', 'currency', 'logoUrl', 'isPublicStorefront', 'subscriptionPlanId', 'subscriptionPlanName', 'subscriptionStatus', 'subscriptionStartAt', 'subscriptionExpiresAt', 'createdAt', 'updatedAt'], ['tagline', 'ownerEmail', 'whatsappPhone', 'email', 'website', 'region', 'district', 'openingHours', 'fulfilmentMethod', 'showContactPublicly', 'servicesOffered', 'isVerified', 'maxStaffAccounts', 'enabledModules', 'departments', 'branches', 'registrationNumber', 'nextPaymentDueAt'])
         && isValidString(data.name, 2, 120)
-        && isOptString(data, 'tagline', 180)
         && data.businessType in [
           'fertility_care', 'pharmacy', 'supplement_shop', 'agro_input', 'general_retail',
           'dispensary', 'clinic', 'dental_clinic', 'hospital',
@@ -438,24 +770,12 @@ service cloud.firestore {
         ]
         && isValidId(data.ownerId)
         && isValidString(data.ownerName, 1, 120)
-        && isOptString(data, 'ownerEmail', 200)
         && isValidString(data.phone, 0, 40)
-        && isOptString(data, 'whatsappPhone', 40)
-        && isOptString(data, 'email', 200)
-        && isOptString(data, 'website', 200)
         && isValidString(data.address, 0, 240)
-        && isOptString(data, 'region', 80)
-        && isOptString(data, 'district', 80)
-        && isOptString(data, 'openingHours', 120)
         && (!('fulfilmentMethod' in data) || data.fulfilmentMethod in ['collection', 'delivery', 'both'])
-        && isOptBool(data, 'showContactPublicly')
-        && isOptStringList(data, 'servicesOffered', 20)
         && isOptBool(data, 'isVerified')
         && isOptIntRange(data, 'maxStaffAccounts', 1, 10000)
-        && isOptStringList(data, 'enabledModules', 24)
-        && isOptStringList(data, 'departments', 30)
-        && isOptStringList(data, 'branches', 20)
-        && isOptString(data, 'registrationNumber', 80)
+        && isOptStringList(data, 'enabledModules', 32)
         && isValidString(data.currency, 3, 10)
         && isValidString(data.logoUrl, 0, 200000)
         && data.isPublicStorefront is bool
@@ -709,27 +1029,9 @@ service cloud.firestore {
         && isValidId(data.createdBy)
         && data.createdAt is timestamp
         && data.updatedAt is timestamp
-        && optStr(data.get('brandName', ''), 120)
-        && optStr(data.get('genericName', ''), 120)
-        && optStr(data.get('strength', ''), 80)
-        && optStr(data.get('dosageForm', ''), 80)
-        && optStr(data.get('packaging', ''), 100)
-        && optStr(data.get('batchNumber', ''), 80)
-        && optStr(data.get('manufacturer', ''), 140)
-        && optStr(data.get('barcode', ''), 80)
-        && optStr(data.get('storageRequirements', ''), 160)
-        && optStr(data.get('supplierName', ''), 140)
-        && optStr(data.get('intendedUse', ''), 500)
-        && optStr(data.get('dosageInfo', ''), 400)
-        && optStr(data.get('precautions', ''), 500)
-        && optStr(data.get('imageUrl', ''), 200000)
-        && optStr(data.get('mappedCatalogCode', ''), 80)
-        && optStr(data.get('sourceRecordId', ''), 128)
-        && data.get('isVisible', true) is bool
-        && data.get('isMapped', false) is bool
-        && data.get('requiresPrescription', false) is bool
-        && data.get('hideWhenOutOfStock', false) is bool
-        && data.get('showOutOfStock', false) is bool;
+        && isOptString(data, 'imageUrl', 200000)
+        && isOptBool(data, 'isVisible')
+        && isOptBool(data, 'requiresPrescription');
     }
 
     function isValidProductCost(data, tenantId, productId) {
@@ -753,15 +1055,8 @@ service cloud.firestore {
         && data.productId == productId
         && data.tenantId == tenantId
         && isValidString(data.tenantName, 1, 120)
-        && optStr(data.sku, 64)
         && isValidString(data.name, 1, 160)
-        && optStr(data.brandName, 120)
-        && optStr(data.genericName, 120)
-        && optStr(data.strength, 80)
-        && optStr(data.dosageForm, 80)
-        && optStr(data.packaging, 100)
         && isValidString(data.category, 1, 80)
-        && optStr(data.description, 800)
         && optStr(data.imageUrl, 200000)
         && isNonNegNumber(data.sellingPrice)
         && isValidString(data.currency, 3, 10)
@@ -769,9 +1064,6 @@ service cloud.firestore {
         && data.requiresPrescription is bool
         && isValidString(data.unit, 1, 32)
         && data.updatedAt is timestamp
-        && optStr(data.get('intendedUse', ''), 500)
-        && optStr(data.get('dosageInfo', ''), 400)
-        && optStr(data.get('precautions', ''), 500)
         && isOptNonNeg(data, 'availableStock');
     }
 
@@ -787,7 +1079,7 @@ service cloud.firestore {
         && isAnyNumber(data.quantityChange)
         && isNonNegNumber(data.previousStock)
         && isNonNegNumber(data.newStock)
-        && optStr(data.reason, 240)
+        && optStr(data.reason, 300)
         && optStr(data.get('batchNumber', ''), 80)
         && optStr(data.get('expiryDate', ''), 32)
         && isOptNonNeg(data, 'unitCost')
@@ -933,32 +1225,25 @@ service cloud.firestore {
           'notes', 'saleDate', 'createdAt', 'updatedAt'
         ], [
           'orderId', 'invoiceId', 'customerPhone', 'customerLocation', 'itemsDescription',
+          'originalReceiptNumber', 'receiptVersion', 'receiptVersions',
           'vatEnabled', 'vatMode', 'vatRate', 'vatAmount', 'directCost', 'payments',
-          'fulfilmentType', 'deliveryInfo', 'lastEditedBy', 'lastEditedReason', 'sourceRecordId', 'reviewFlags',
+          'fulfilmentType', 'deliveryInfo', 'lastEditedBy', 'lastEditedByUid', 'lastEditedAtIso', 'lastEditedReason', 'sourceRecordId', 'reviewFlags',
           'approvalStatus', 'approvalRequired', 'stockDeducted',
           'approvedByUid', 'approvedByName', 'approvedAtIso',
           'rejectedByUid', 'rejectedByName', 'rejectedAtIso', 'rejectionReason',
           'correctionNote', 'reviewNotes',
-          'refundAmount', 'refundReason', 'refundedAtIso', 'refundedByUid',
+          'refundAmount', 'refundReason', 'refundedAtIso', 'refundedByUid', 'returnedItems',
           'posOperatorId', 'posOperatorName', 'officePosMode'
         ])
         && data.tenantId == tenantId
         && isValidString(data.receiptNumber, 1, 64)
-        && (!('orderId' in data) || data.orderId == '' || isValidId(data.orderId))
-        && (!('invoiceId' in data) || data.invoiceId == '' || isValidId(data.invoiceId))
         && (data.customerId == '' || isValidId(data.customerId))
         && isValidString(data.customerName, 1, 120)
-        && isOptString(data, 'customerPhone', 40)
-        && isOptString(data, 'customerLocation', 240)
         && isValidLineItemsList(data.items)
-        && isOptString(data, 'itemsDescription', 600)
         && isNonNegNumber(data.subtotal)
         && isNonNegNumber(data.discount)
-        && isOptBool(data, 'vatEnabled')
-        && (!('vatMode' in data) || data.vatMode in ['none', 'exclusive', 'inclusive'])
-        && (!('vatRate' in data) || (isNonNegNumber(data.vatRate) && data.vatRate <= 100))
-        && (!('vatAmount' in data) || isNonNegNumber(data.vatAmount))
-        && (!('directCost' in data) || isNonNegNumber(data.directCost))
+        && isOptNonNeg(data, 'vatAmount')
+        && isOptNonNeg(data, 'directCost')
         && isNonNegNumber(data.totalAmount)
         && isNonNegNumber(data.amountPaid)
         && isNonNegNumber(data.balanceDue)
@@ -967,35 +1252,16 @@ service cloud.firestore {
         && (!('payments' in data) || isValidPaymentsList(data.payments))
         && data.paymentStatus in ['paid', 'partial', 'unpaid']
         && data.status in ['pending', 'confirmed', 'purchased', 'ready_pickup', 'ready_delivery', 'delivered', 'collected', 'completed', 'cancelled', 'unspecified']
-        && (!('fulfilmentType' in data) || data.fulfilmentType in ['collection', 'delivery'])
-        && isOptString(data, 'deliveryInfo', 240)
         && isValidId(data.soldByUid)
         && isValidString(data.soldByName, 1, 120)
         && isValidString(data.notes, 0, 400)
         && isValidString(data.saleDate, 4, 32)
-        && isOptString(data, 'lastEditedBy', 120)
-        && isOptString(data, 'lastEditedReason', 300)
-        && isOptString(data, 'sourceRecordId', 128)
-        && (!('reviewFlags' in data) || (data.reviewFlags is list && data.reviewFlags.size() <= 10))
+        && isOptIntRange(data, 'receiptVersion', 1, 100)
+        && (!('receiptVersions' in data) || (data.receiptVersions is list && data.receiptVersions.size() <= 30 && (data.receiptVersions.size() == 0 || data.receiptVersions[0] is map)))
         && (!('approvalStatus' in data) || data.approvalStatus in ['pending_approval', 'approved', 'rejected', 'cancelled'])
         && isOptBool(data, 'approvalRequired')
         && isOptBool(data, 'stockDeducted')
-        && isOptString(data, 'approvedByUid', 128)
-        && isOptString(data, 'approvedByName', 120)
-        && isOptString(data, 'approvedAtIso', 60)
-        && isOptString(data, 'rejectedByUid', 128)
-        && isOptString(data, 'rejectedByName', 120)
-        && isOptString(data, 'rejectedAtIso', 60)
-        && isOptString(data, 'rejectionReason', 400)
-        && isOptString(data, 'correctionNote', 400)
-        && isOptString(data, 'reviewNotes', 400)
-        && (!('refundAmount' in data) || isNonNegNumber(data.refundAmount))
-        && isOptString(data, 'refundReason', 400)
-        && isOptString(data, 'refundedAtIso', 60)
-        && isOptString(data, 'refundedByUid', 128)
-        && isOptString(data, 'posOperatorId', 128)
-        && isOptString(data, 'posOperatorName', 120)
-        && isOptBool(data, 'officePosMode')
+        && isOptNonNeg(data, 'refundAmount')
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
     }
@@ -2210,43 +2476,7 @@ service cloud.firestore {
           || (isOwnerUid(userId) && incoming().role == 'shop_staff' && isValidId(incoming().tenantId) && isActiveEmployeeAfter(incoming().tenantId))
           || isAdmin()
         );
-      allow update: if isVerified()
-        && isValidId(userId)
-        && incoming().updatedAt == request.time
-        && (
-          (
-            isAdmin()
-            && (!('uid' in existing()) || incoming().uid == existing().uid)
-            && (!('createdAt' in existing()) || incoming().createdAt == existing().createdAt)
-            && incoming().diff(existing()).affectedKeys().hasOnly(['role', 'tenantId', 'authorizedTenantIds', 'displayName', 'phone', 'updatedAt'])
-            && incoming().role in ['super_admin', 'shop_owner', 'shop_staff', 'customer']
-            && (incoming().tenantId == '' || isValidId(incoming().tenantId))
-            && isOptStringList(incoming(), 'authorizedTenantIds', 20)
-          )
-          || (
-            isValidUserProfile(incoming())
-            && incoming().uid == existing().uid
-            && incoming().createdAt == existing().createdAt
-            && (
-              isAdmin()
-              || (
-                isOwnerUid(userId)
-                && incoming().role == existing().role
-                && incoming().tenantId == existing().tenantId
-                && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'phone', 'updatedAt'])
-              )
-              || (
-                isOwnerUid(userId)
-                && isValidId(incoming().tenantId)
-                && (
-                  (incoming().role == 'shop_owner' && isTenantOwner(incoming().tenantId))
-                  || (incoming().role == 'shop_staff' && (isActiveEmployee(incoming().tenantId) || isActiveEmployeeAfter(incoming().tenantId)))
-                )
-                && incoming().diff(existing()).affectedKeys().hasOnly(['role', 'tenantId', 'authorizedTenantIds', 'updatedAt'])
-              )
-            )
-          )
-        );
+      allow update: if canUpdateUserDoc(userId);
       allow delete: if isAdmin() && isValidId(userId);
 
       // 2a. Customer Order History Mirror (atomically paired with /tenants/{tenantId}/orders/{orderId})
@@ -2254,48 +2484,17 @@ service cloud.firestore {
         allow get: if isValidId(userId) && isValidId(orderId)
           && (isOwnerUid(userId) || isAdmin() || isTenantMember(existing().tenantId));
         allow list: if isValidId(userId) && (isOwnerUid(userId) || isAdmin());
-        allow create, update: if isVerified()
+        allow create: if isVerified()
           && isValidId(userId)
           && isValidId(orderId)
           && isValidOrder(incoming())
+          && isOwnerUid(userId)
+          && incoming().customerUid == userId
+          && incoming().status in ['pending', 'prescription_review']
+          && incoming().createdAt == request.time
           && incoming().updatedAt == request.time
-          && (
-            (
-              resource == null
-              && isOwnerUid(userId)
-              && incoming().customerUid == userId
-              && incoming().status in ['pending', 'prescription_review']
-              && incoming().createdAt == request.time
-              && existsAfter(/databases/$(database)/documents/tenants/$(incoming().tenantId)/orders/$(orderId))
-            )
-            || (
-              resource != null
-              && incoming().tenantId == existing().tenantId
-              && incoming().customerUid == existing().customerUid
-              && incoming().createdAt == existing().createdAt
-              && (
-                isAdmin()
-                || (
-                  !(existing().status in ['completed', 'cancelled'])
-                  && (
-                    ((hasStaffPermission(existing().tenantId, 'canManageOrders') || hasStaffPermission(existing().tenantId, 'canManageSales'))
-                      && hasActiveSubscription(existing().tenantId)
-                      && (!(incoming().status in ['ready_pickup', 'ready_delivery', 'completed']) || canDispenseOrder(incoming()))
-                      && incoming().diff(existing()).affectedKeys().hasOnly([
-                        'status', 'amountPaid', 'paymentStatus', 'prescriptionStatus',
-                        'prescriptionReviewedBy', 'prescriptionReviewedAt',
-                        'completedSaleId', 'completedReceiptNumber', 'notes', 'updatedAt'
-                      ]))
-                    ||
-                    (isOwnerUid(userId)
-                      && existing().status in ['pending', 'prescription_review']
-                      && incoming().status == 'cancelled'
-                      && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'notes', 'updatedAt']))
-                  )
-                )
-              )
-            )
-          );
+          && existsAfter(/databases/$(database)/documents/tenants/$(incoming().tenantId)/orders/$(orderId));
+        allow update: if canUpdateOrderDoc(existing().tenantId, userId, orderId);
         allow delete: if isAdmin() && isValidId(userId) && isValidId(orderId);
       }
     }
@@ -2444,44 +2643,7 @@ service cloud.firestore {
             && incoming().subscriptionExpiresAt <= request.time + duration.value(15, 'd')
           )
         );
-      allow update: if isVerified()
-        && isValidId(tenantId)
-        && incoming().updatedAt == request.time
-        && (
-          (
-            isAdmin()
-            && (!('createdAt' in existing()) || incoming().createdAt == existing().createdAt)
-            && incoming().diff(existing()).affectedKeys().hasOnly(['ownerId', 'ownerName', 'ownerEmail', 'updatedAt'])
-            && isValidId(incoming().ownerId)
-            && isValidString(incoming().ownerName, 1, 120)
-            && isOptString(incoming(), 'ownerEmail', 200)
-          )
-          || (
-            isValidTenant(incoming())
-            && incoming().createdAt == existing().createdAt
-            && (
-              isAdmin()
-              || (
-                existing().ownerId == request.auth.uid
-                && incoming().ownerId == existing().ownerId
-                && incoming().subscriptionStatus == existing().subscriptionStatus
-                && incoming().subscriptionExpiresAt == existing().subscriptionExpiresAt
-                && incoming().subscriptionStartAt == existing().subscriptionStartAt
-                && (!('nextPaymentDueAt' in incoming()) || ('nextPaymentDueAt' in existing() && incoming().nextPaymentDueAt == existing().nextPaymentDueAt))
-                && incoming().subscriptionPlanId == existing().subscriptionPlanId
-                && incoming().subscriptionPlanName == existing().subscriptionPlanName
-                && (!('isVerified' in incoming()) || ('isVerified' in existing() && incoming().isVerified == existing().isVerified) || (!('isVerified' in existing()) && incoming().isVerified == false))
-                && incoming().diff(existing()).affectedKeys().hasOnly([
-                  'name', 'tagline', 'businessType', 'ownerName', 'phone', 'whatsappPhone',
-                  'email', 'website', 'address', 'region', 'district', 'openingHours',
-                  'fulfilmentMethod', 'showContactPublicly', 'servicesOffered',
-                  'enabledModules', 'departments', 'branches', 'registrationNumber',
-                  'currency', 'logoUrl', 'isPublicStorefront', 'updatedAt'
-                ])
-              )
-            )
-          )
-        );
+      allow update: if canUpdateTenantDoc(tenantId);
       allow delete: if isAdmin() && isValidId(tenantId);
 
       // 5a. Employees
@@ -2489,67 +2651,32 @@ service cloud.firestore {
         allow get: if isValidId(tenantId) && isValidId(employeeId)
           && (isOwnerUid(employeeId) || hasPharmacyPermAny(tenantId, 'viewEmployees', '', ''));
         allow list: if isValidId(tenantId) && hasPharmacyPermAny(tenantId, 'viewEmployees', '', '');
-        allow create, update: if isVerified()
+        allow create: if isVerified()
           && isValidId(tenantId)
           && isValidId(employeeId)
+          && isValidEmployee(incoming(), tenantId)
+          && incoming().userId == employeeId
+          && incoming().createdAt == request.time
           && incoming().updatedAt == request.time
           && (
-            (
-              resource != null
-              && isAdmin()
-              && incoming().diff(existing()).affectedKeys().hasOnly(['isActive', 'updatedAt'])
-              && incoming().isActive is bool
-            )
+            isAdmin()
+            || (isTenantOwner(tenantId) && hasActiveSubscription(tenantId))
             || (
-              isValidEmployee(incoming(), tenantId)
-              && incoming().userId == employeeId
-              && (
-                (resource == null && incoming().createdAt == request.time)
-                || (resource != null && incoming().tenantId == existing().tenantId && incoming().userId == existing().userId && incoming().createdAt == existing().createdAt)
-              )
-              && (
-                isAdmin()
-                || (
-                  isTenantOwner(tenantId)
-                  && hasActiveSubscription(tenantId)
-                  && (
-                    resource == null
-                    || (
-                      incoming().inviteId == existing().inviteId
-                      && incoming().diff(existing()).affectedKeys().hasOnly([
-                        'fullName', 'role', 'branchName', 'canViewDashboard', 'canManageSales', 'canManageOrders',
-                        'canManageMarketplace', 'canManageInventory', 'canManageExpenses',
-                        'canManageCustomers', 'canManageSms', 'canManageFollowUps',
-                        'canManageDebts', 'canManageSavings', 'canManageSuppliers', 'canViewReports',
-                        'canManageTeam', 'canViewAuditTrail', 'canManageSettings',
-                        'canManagePatients', 'canManageTriage', 'canManageConsultations', 'canManageLab',
-                        'canManageDental', 'canManageRadiology', 'canManagePrescriptions', 'canManageInpatient',
-                        'canManageInsurance', 'canManageMedicalCatalogue',
-                        'pharmacyPermissions', 'customRoleId', 'customRoleName', 'autoApproveSales',
-                        'phone', 'username', 'status', 'suspendedReason',
-                        'isActive', 'updatedAt'
-                      ])
-                    )
-                  )
-                )
-                || (
-                  isOwnerUid(employeeId)
-                  && request.auth.token.email is string
-                  && incoming().email.lower() == request.auth.token.email.lower()
-                  && matchesPendingInvite(incoming(), tenantId)
-                  && hasActiveSubscription(tenantId)
-                )
-              )
+              isOwnerUid(employeeId)
+              && request.auth.token.email is string
+              && incoming().email.lower() == request.auth.token.email.lower()
+              && matchesPendingInvite(incoming(), tenantId)
+              && hasActiveSubscription(tenantId)
             )
           );
+        allow update: if canUpdateEmployeeDoc(tenantId, employeeId);
         allow delete: if isValidId(tenantId) && isValidId(employeeId)
           && (isAdmin() || (isTenantOwner(tenantId) && hasActiveSubscription(tenantId)));
       }
 
       // 5b. Internal Products (STRICTLY tenant members & Super Admin — NEVER public customers!)
       match /products/{productId} {
-        allow get: if canReadDoc(tenantId, productId);
-        allow list: if isValidId(tenantId) && canTenantRead(tenantId);
+        allow read: if isValidId(tenantId) && canTenantRead(tenantId);
         allow create: if isVerified()
           && isValidId(tenantId)
           && isValidId(productId)
@@ -2560,34 +2687,7 @@ service cloud.firestore {
           && (incoming().purchasePrice == 0 || isTenantOwner(tenantId) || isAdminUid())
           && canManageProducts(tenantId)
           && isValidProduct(incoming(), tenantId);
-        allow update: if isVerified()
-          && isValidId(tenantId)
-          && isValidId(productId)
-          && incoming().updatedAt == request.time
-          && incoming().tenantId == existing().tenantId
-          && (!('createdBy' in existing()) || incoming().createdBy == existing().createdBy)
-          && (!('createdAt' in existing()) || incoming().createdAt == existing().createdAt)
-          && (
-            isAdminUid()
-            || (
-              canManageProducts(tenantId)
-              && (!('purchasePrice' in existing()) || incoming().purchasePrice == existing().purchasePrice || isTenantOwner(tenantId))
-              && incoming().diff(existing()).affectedKeys().hasOnly([
-                'sku', 'name', 'brandName', 'genericName', 'strength', 'dosageForm', 'packaging',
-                'batchNumber', 'manufacturer', 'barcode', 'storageRequirements', 'supplierName',
-                'category', 'description', 'intendedUse', 'dosageInfo', 'precautions', 'imageUrl',
-                'purchasePrice', 'sellingPrice',
-                'stockQuantity', 'lowStockThreshold', 'expiryDate', 'unit', 'isPublic',
-                'isVisible', 'isMapped', 'mappedCatalogCode',
-                'requiresPrescription', 'hideWhenOutOfStock', 'showOutOfStock', 'updatedAt'
-              ])
-            )
-            || (
-              canTenantWriteAny(tenantId, 'canManageSales', 'canManageOrders', 'canManagePrescriptions', '')
-              && incoming().diff(existing()).affectedKeys().hasOnly(['stockQuantity', 'updatedAt'])
-            )
-          )
-          && isValidProduct(incoming(), tenantId);
+        allow update: if canUpdateProductDoc(tenantId, productId);
         allow delete: if isVerified()
           && isValidId(tenantId)
           && isValidId(productId)
@@ -2596,9 +2696,7 @@ service cloud.firestore {
 
       // 5b-ii. Product Buying Costs (Owner, Super Admin, or explicitly authorized Pharmacy staff)
       match /productCosts/{productId} {
-        allow get: if isValidId(tenantId) && isValidId(productId)
-          && hasPharmacyPermAny(tenantId, 'viewPurchaseCosts', 'viewFinancialPurchaseCosts', '');
-        allow list: if isValidId(tenantId)
+        allow read: if isValidId(tenantId)
           && hasPharmacyPermAny(tenantId, 'viewPurchaseCosts', 'viewFinancialPurchaseCosts', '');
         allow create, update: if isVerified()
           && isValidId(tenantId)
@@ -2612,12 +2710,7 @@ service cloud.firestore {
 
       // 5b-iii. Public Marketplace Products Projection (Customer-safe — ZERO buying prices or internal stock counts)
       match /publicProducts/{productId} {
-        allow get: if isSignedIn() && isValidId(tenantId) && isValidId(productId)
-          && (
-            canTenantRead(tenantId)
-            || get(/databases/$(database)/documents/tenants/$(tenantId)).data.isPublicStorefront == true
-          );
-        allow list: if isSignedIn() && isValidId(tenantId)
+        allow read: if isSignedIn() && isValidId(tenantId)
           && (
             canTenantRead(tenantId)
             || get(/databases/$(database)/documents/tenants/$(tenantId)).data.isPublicStorefront == true
@@ -2634,8 +2727,7 @@ service cloud.firestore {
 
       // 5c. Stock Movements (Append-only)
       match /stockMovements/{movementId} {
-        allow get: if canReadDoc(tenantId, movementId);
-        allow list: if isValidId(tenantId) && canTenantRead(tenantId);
+        allow read: if isValidId(tenantId) && canTenantRead(tenantId);
         allow create: if isVerified()
           && isValidId(tenantId)
           && isValidId(movementId)
@@ -2645,222 +2737,127 @@ service cloud.firestore {
             exists(/databases/$(database)/documents/tenants/$(tenantId)/products/$(incoming().productId))
             || existsAfter(/databases/$(database)/documents/tenants/$(tenantId)/products/$(incoming().productId))
           )
-          && canTenantWriteAny(tenantId, 'canManageInventory', 'canManageSales', 'canManageOrders', 'canManagePrescriptions');
+          && (
+            canTenantWriteAny(tenantId, 'canManageInventory', 'canManageSales', 'canManageOrders', 'canManagePrescriptions')
+            || (hasActiveSubscription(tenantId) && hasPharmacyStaffPerm(tenantId, 'approveSales', 'processReturnsRefunds'))
+          );
         allow update, delete: if false;
       }
 
       // 5d. Customers (Strict Tenant PII)
       match /customers/{customerId} {
-        allow get: if canReadDoc(tenantId, customerId);
-        allow list: if isValidId(tenantId) && canTenantRead(tenantId);
-        allow create, update: if isVerified()
+        allow read: if isValidId(tenantId) && canTenantRead(tenantId);
+        allow create: if isVerified()
           && isValidId(tenantId)
           && isValidId(customerId)
           && isValidCustomer(incoming(), tenantId)
+          && incoming().createdBy == request.auth.uid
+          && incoming().createdAt == request.time
           && incoming().updatedAt == request.time
-          && (
-            (
-              resource == null
-              && incoming().createdBy == request.auth.uid
-              && incoming().createdAt == request.time
-              && canTenantWriteAny(tenantId, 'canManageCustomers', 'canManageSales', 'canManageFollowUps', '')
-            )
-            || (
-              resource != null
-              && incoming().tenantId == existing().tenantId
-              && incoming().createdBy == existing().createdBy
-              && incoming().createdAt == existing().createdAt
-              && (
-                isAdmin()
-                || (
-                  canTenantWrite1(tenantId, 'canManageCustomers')
-                  && incoming().diff(existing()).affectedKeys().hasOnly([
-                    'fullName', 'phone', 'altPhone', 'email', 'address', 'region', 'district',
-                    'customerType', 'optOutMarketing', 'assignedStaffName', 'archived', 'notes',
-                    'totalPurchases', 'totalDebt', 'lastFollowUpDate', 'updatedAt'
-                  ])
-                )
-                || (
-                  canTenantWrite1(tenantId, 'canManageFollowUps')
-                  && incoming().diff(existing()).affectedKeys().hasOnly([
-                    'altPhone', 'email', 'address', 'region', 'district', 'customerType',
-                    'assignedStaffName', 'notes', 'lastFollowUpDate', 'updatedAt'
-                  ])
-                )
-                || (
-                  canTenantWriteAny(tenantId, 'canManageSales', 'canManageDebts', '', '')
-                  && incoming().diff(existing()).affectedKeys().hasOnly(['totalPurchases', 'totalDebt', 'lastFollowUpDate', 'customerType', 'updatedAt'])
-                )
-              )
-            )
-          );
+          && canTenantWriteAny(tenantId, 'canManageCustomers', 'canManageSales', 'canManageFollowUps', 'canManageOrders');
+        allow update: if canUpdateCustomerDoc(tenantId, customerId);
         allow delete: if canOwnerDelete(tenantId, customerId)
-          && existing().totalPurchases == 0 && existing().totalDebt == 0;
+          && existing().get('totalPurchases', 0) == 0 && existing().get('totalDebt', 0) == 0;
       }
 
       // 5e. Sales (Supports Pharmacy Approval Workflow, Anti-Self-Approval & Anti-Double-Approval)
       match /sales/{saleId} {
-        allow get: if canReadDoc(tenantId, saleId);
-        allow list: if isValidId(tenantId) && canTenantRead(tenantId);
-        allow create, update: if isVerified()
+        allow read: if isValidId(tenantId) && canTenantRead(tenantId);
+        allow create: if isVerified()
           && isValidId(tenantId)
           && isValidId(saleId)
           && isValidSale(incoming(), tenantId)
+          && incoming().createdAt == request.time
           && incoming().updatedAt == request.time
-          && (
-            (
-              resource == null
-              && incoming().createdAt == request.time
-              && incoming().soldByUid == request.auth.uid
-              && (incoming().status != 'cancelled' || isTenantOwner(tenantId) || isAdmin())
-              && (!(incoming().get('approvalRequired', false) == true && incoming().get('approvalStatus', '') == 'approved')
-                  || isTenantOwner(tenantId) || isAdmin() || hasPharmacyStaffPerm(tenantId, 'approveSales', ''))
-              && canTenantWriteAny(tenantId, 'canManageSales', 'canManageOrders', '', '')
-            )
-            || (
-              resource != null
-              && incoming().tenantId == existing().tenantId
-              && incoming().soldByUid == existing().soldByUid
-              && incoming().createdAt == existing().createdAt
-              && (
-                isAdmin()
-                || (
-                  existing().status != 'cancelled'
-                  && !(existing().get('approvalStatus', '') == 'approved' && incoming().get('approvalStatus', '') == 'pending_approval')
-                  && (
-                    (canOwnerDelete(tenantId, saleId)
-                      && incoming().diff(existing()).affectedKeys().hasOnly([
-                        'status', 'amountPaid', 'balanceDue', 'paymentStatus', 'payments',
-                        'paymentMethod', 'items', 'subtotal', 'discount',
-                        'vatEnabled', 'vatMode', 'vatRate', 'vatAmount', 'directCost',
-                        'totalAmount', 'costOfGoods', 'notes', 'saleDate', 'invoiceId',
-                        'customerId', 'customerName', 'customerPhone', 'customerLocation',
-                        'itemsDescription', 'fulfilmentType', 'deliveryInfo', 'reviewFlags',
-                        'approvalStatus', 'stockDeducted', 'approvedByUid', 'approvedByName', 'approvedAtIso',
-                        'rejectedByUid', 'rejectedByName', 'rejectedAtIso', 'rejectionReason',
-                        'correctionNote', 'reviewNotes', 'refundAmount', 'refundReason', 'refundedAtIso', 'refundedByUid',
-                        'lastEditedBy', 'lastEditedReason', 'updatedAt'
-                      ]))
-                    ||
-                    (hasActiveSubscription(tenantId)
-                      && hasPharmacyStaffPerm(tenantId, 'approveSales', '')
-                      && existing().get('approvalStatus', '') == 'pending_approval'
-                      && existing().soldByUid != request.auth.uid
-                      && incoming().get('approvalStatus', '') in ['pending_approval', 'approved', 'rejected']
-                      && incoming().diff(existing()).affectedKeys().hasOnly([
-                        'status', 'approvalStatus', 'stockDeducted',
-                        'approvedByUid', 'approvedByName', 'approvedAtIso',
-                        'rejectedByUid', 'rejectedByName', 'rejectedAtIso', 'rejectionReason',
-                        'correctionNote', 'reviewNotes', 'costOfGoods', 'updatedAt'
-                      ]))
-                    ||
-                    (hasActiveSubscription(tenantId)
-                      && hasPharmacyStaffPerm(tenantId, 'processReturnsRefunds', '')
-                      && existing().get('approvalStatus', 'approved') == 'approved'
-                      && incoming().diff(existing()).affectedKeys().hasOnly([
-                        'status', 'refundAmount', 'refundReason', 'refundedAtIso', 'refundedByUid', 'notes', 'updatedAt'
-                      ]))
-                    ||
-                    (canTenantWrite1(tenantId, 'canManageSales')
-                      && (
-                        (existing().get('approvalStatus', '') == 'pending_approval'
-                          && incoming().get('approvalStatus', 'pending_approval') in ['pending_approval', 'cancelled']
-                          && incoming().get('stockDeducted', false) == false
-                          && incoming().diff(existing()).affectedKeys().hasOnly([
-                            'status', 'approvalStatus', 'items', 'subtotal', 'discount', 'totalAmount',
-                            'amountPaid', 'balanceDue', 'paymentStatus', 'payments', 'paymentMethod',
-                            'customerId', 'customerName', 'customerPhone', 'notes', 'correctionNote', 'updatedAt'
-                          ]))
-                        ||
-                        (!('approvalStatus' in existing())
-                          && incoming().status != 'cancelled'
-                          && incoming().diff(existing()).affectedKeys().hasOnly([
-                            'status', 'amountPaid', 'balanceDue', 'paymentStatus', 'payments',
-                            'fulfilmentType', 'deliveryInfo', 'notes', 'updatedAt'
-                          ]))
-                      ))
-                  )
-                )
-              )
-            )
-          );
+          && incoming().soldByUid == request.auth.uid
+          && (incoming().status != 'cancelled' || isTenantOwner(tenantId) || isAdmin())
+          && (!(incoming().get('approvalRequired', false) == true && incoming().get('approvalStatus', '') == 'approved')
+              || isTenantOwner(tenantId) || isAdmin() || hasPharmacyStaffPerm(tenantId, 'approveSales', ''))
+          && canTenantWrite2(tenantId, 'canManageSales', 'canManageOrders');
+        allow update: if canUpdateSaleDoc(tenantId, saleId);
         allow delete: if canAdminDelete(tenantId, saleId);
       }
 
       // 5e-ii. Sale Cost & Profit Snapshots (Owner, Super Admin, or explicitly authorized Pharmacy staff)
       match /saleFinancials/{saleId} {
-        allow get: if isValidId(tenantId) && isValidId(saleId)
-          && hasPharmacyPermAny(tenantId, 'viewProfit', 'viewProfitReports', 'viewFinancialPurchaseCosts');
-        allow list: if isValidId(tenantId)
+        allow read: if isValidId(tenantId)
           && hasPharmacyPermAny(tenantId, 'viewProfit', 'viewProfitReports', 'viewFinancialPurchaseCosts');
         allow create, update: if isVerified()
           && isValidId(tenantId)
           && isValidId(saleId)
-          && isValidSaleFinancial(incoming(), tenantId, saleId)
           && incoming().updatedAt == request.time
-          && ((resource == null && incoming().createdAt == request.time) || (resource != null && incoming().createdAt == existing().createdAt))
-          && (isAdmin() || (hasActiveSubscription(tenantId) && (isTenantOwner(tenantId) || hasPharmacyStaffPerm(tenantId, 'approveSales', 'processReturnsRefunds'))));
+          && (isAdmin() || (hasActiveSubscription(tenantId) && (isTenantOwner(tenantId) || hasPharmacyStaffPerm(tenantId, 'approveSales', 'processReturnsRefunds'))))
+          && (
+            (resource == null && isValidSaleFinancial(incoming(), tenantId, saleId) && incoming().createdAt == request.time)
+            || (resource != null
+              && (!('tenantId' in incoming()) || incoming().tenantId == tenantId)
+              && unchangedIfPresent('tenantId') && unchangedIfPresent('createdAt')
+              && isOptNonNeg(incoming(), 'totalCost')
+              && isOptNonNeg(incoming(), 'directCost')
+              && isOptNonNeg(incoming(), 'totalSales')
+              && (!('profit' in incoming()) || isAnyNumber(incoming().profit))
+              && incoming().diff(existing()).affectedKeys().hasOnly(['receiptNumber', 'totalCost', 'directCost', 'totalSales', 'profit', 'itemCosts', 'updatedAt']))
+          );
         allow delete: if isAdmin() && isValidId(tenantId) && isValidId(saleId);
       }
 
       // 5f. Operating Expenses
       match /expenses/{expenseId} {
-        allow get: if canReadDoc(tenantId, expenseId);
-        allow list: if isValidId(tenantId) && canTenantRead(tenantId);
+        allow read: if isValidId(tenantId) && canTenantRead(tenantId);
         allow create, update: if isValidTenantMutation(tenantId, expenseId, 'recordedByUid')
-          && isValidExpense(incoming(), tenantId)
+          && canTenantWrite1(tenantId, 'canManageExpenses')
           && (
-            (resource == null && canTenantWrite1(tenantId, 'canManageExpenses'))
-            || (resource != null && canOwnerDelete(tenantId, expenseId) && incoming().diff(existing()).affectedKeys().hasOnly(['title', 'category', 'description', 'amount', 'paymentMethod', 'expenseDate', 'receiptUrl', 'status', 'updatedAt']))
+            (resource == null && isValidExpense(incoming(), tenantId))
+            || (resource != null
+              && isOptNonNeg(incoming(), 'amount')
+              && incoming().diff(existing()).affectedKeys().hasOnly(['title', 'category', 'description', 'amount', 'paymentMethod', 'expenseDate', 'receiptUrl', 'status', 'updatedAt']))
           );
         allow delete: if canOwnerDelete(tenantId, expenseId);
       }
 
       // 5g. Debts
       match /debts/{debtId} {
-        allow get: if canReadDoc(tenantId, debtId);
-        allow list: if isValidId(tenantId) && canTenantRead(tenantId);
-        allow create, update: if isValidTenantMutation(tenantId, debtId, 'createdBy')
+        allow read: if isValidId(tenantId) && canTenantRead(tenantId);
+        allow create: if isValidTenantMutation(tenantId, debtId, 'createdBy')
           && isValidDebt(incoming(), tenantId)
-          && (
-            (resource == null && canTenantWriteAny(tenantId, 'canManageDebts', 'canManageSales', '', ''))
-            || (resource != null && (isAdmin() || (existing().status != 'settled' && canTenantWriteAny(tenantId, 'canManageDebts', 'canManageSales', '', '') && incoming().diff(existing()).affectedKeys().hasOnly(['amountPaid', 'balance', 'dueDate', 'status', 'notes', 'updatedAt']))))
-          );
+          && canTenantWrite2(tenantId, 'canManageDebts', 'canManageSales');
+        allow update: if canUpdateDebtDoc(tenantId, debtId);
         allow delete: if canAdminDelete(tenantId, debtId);
       }
 
       // 5h. Debt Payments & Customer Advance Payments (Append-only)
       match /debtPayments/{paymentId} {
-        allow get: if canReadDoc(tenantId, paymentId);
-        allow list: if isValidId(tenantId) && canTenantRead(tenantId);
+        allow read: if isValidId(tenantId) && canTenantRead(tenantId);
         allow create: if isVerified()
           && isValidId(tenantId)
           && isValidId(paymentId)
           && isValidDebtPayment(incoming(), tenantId)
           && incoming().createdAt == request.time
           && (incoming().debtId == '' || exists(/databases/$(database)/documents/tenants/$(tenantId)/debts/$(incoming().debtId)))
-          && canTenantWriteAny(tenantId, 'canManageDebts', 'canManageSales', '', '');
+          && canTenantWrite2(tenantId, 'canManageDebts', 'canManageSales');
         allow update, delete: if false;
       }
 
       // 5h-ii. Suppliers (Owner, Super Admin, or staff with canManageSuppliers ONLY — confidential cost/supplier ledger)
       match /suppliers/{supplierId} {
-        allow get: if isValidId(tenantId) && isValidId(supplierId)
-          && (isAdmin() || hasStaffPermission(tenantId, 'canManageSuppliers'));
-        allow list: if isValidId(tenantId)
+        allow read: if isValidId(tenantId)
           && (isAdmin() || hasStaffPermission(tenantId, 'canManageSuppliers'));
         allow create, update: if isValidTenantMutation(tenantId, supplierId, 'createdBy')
-          && isValidSupplier(incoming(), tenantId)
           && canTenantWrite1(tenantId, 'canManageSuppliers')
-          && (resource == null || incoming().diff(existing()).affectedKeys().hasOnly(['name', 'contactPerson', 'phone', 'email', 'address', 'productsSupplied', 'totalPurchased', 'totalPaid', 'outstandingBalance', 'notes', 'isActive', 'updatedAt']));
-        allow delete: if canOwnerDelete(tenantId, supplierId) && existing().outstandingBalance == 0;
+          && (
+            (resource == null && isValidSupplier(incoming(), tenantId))
+            || (resource != null
+              && isOptNonNeg(incoming(), 'totalPurchased')
+              && isOptNonNeg(incoming(), 'totalPaid')
+              && isOptNonNeg(incoming(), 'outstandingBalance')
+              && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'contactPerson', 'phone', 'email', 'address', 'productsSupplied', 'totalPurchased', 'totalPaid', 'outstandingBalance', 'notes', 'isActive', 'updatedAt']))
+          );
+        allow delete: if canOwnerDelete(tenantId, supplierId) && existing().get('outstandingBalance', 0) == 0;
       }
 
       // 5h-iii. Supplier Purchase & Payment Ledger (Append-only)
       match /supplierTransactions/{txId} {
-        allow get: if isValidId(tenantId) && isValidId(txId)
-          && (isAdmin() || hasStaffPermission(tenantId, 'canManageSuppliers'));
-        allow list: if isValidId(tenantId)
+        allow read: if isValidId(tenantId)
           && (isAdmin() || hasStaffPermission(tenantId, 'canManageSuppliers'));
         allow create: if isVerified()
           && isValidId(tenantId)
@@ -2874,30 +2871,37 @@ service cloud.firestore {
 
       // 5i. Legacy Finance Entries (Preserved for migration & history)
       match /financeEntries/{entryId} {
-        allow get: if isValidId(tenantId) && isValidId(entryId) && (isAdmin() || hasStaffPermission(tenantId, 'canManageSavings'));
-        allow list: if isValidId(tenantId) && (isAdmin() || hasStaffPermission(tenantId, 'canManageSavings'));
+        allow read: if isValidId(tenantId) && (isAdmin() || hasStaffPermission(tenantId, 'canManageSavings'));
         allow create, update: if isValidTenantMutation(tenantId, entryId, 'recordedByUid')
-          && isValidFinanceEntry(incoming(), tenantId)
           && canOwnerDelete(tenantId, entryId)
-          && (resource == null || incoming().diff(existing()).affectedKeys().hasOnly(['type', 'title', 'amount', 'entryDate', 'notes', 'updatedAt']));
+          && (
+            (resource == null && isValidFinanceEntry(incoming(), tenantId))
+            || (resource != null
+              && isOptNonNeg(incoming(), 'amount')
+              && incoming().diff(existing()).affectedKeys().hasOnly(['type', 'title', 'amount', 'entryDate', 'notes', 'updatedAt']))
+          );
         allow delete: if canOwnerDelete(tenantId, entryId);
       }
 
       // 5i-ii. Akiba na Uwekezaji — Savings & Investment Activities
       match /savingsActivities/{activityId} {
-        allow get: if isValidId(tenantId) && isValidId(activityId) && (isAdmin() || hasStaffPermission(tenantId, 'canManageSavings'));
-        allow list: if isValidId(tenantId) && (isAdmin() || hasStaffPermission(tenantId, 'canManageSavings'));
+        allow read: if isValidId(tenantId) && (isAdmin() || hasStaffPermission(tenantId, 'canManageSavings'));
         allow create, update: if isValidTenantMutation(tenantId, activityId, 'createdBy')
-          && isValidSavingsActivity(incoming(), tenantId)
           && canTenantWrite1(tenantId, 'canManageSavings')
-          && (resource == null || incoming().diff(existing()).affectedKeys().hasOnly(['savingsAccountId', 'savingsAccountName', 'name', 'description', 'account', 'contributionAmount', 'dateContributed', 'expectedReturnDate', 'amountExpected', 'principalReturned', 'profitReceived', 'outstandingBalance', 'status', 'notes', 'documentUrl', 'updatedAt']));
+          && (
+            (resource == null && isValidSavingsActivity(incoming(), tenantId))
+            || (resource != null
+              && isOptNonNeg(incoming(), 'contributionAmount')
+              && isOptNonNeg(incoming(), 'outstandingBalance')
+              && (!('status' in incoming()) || incoming().status in ['active', 'matured', 'completed', 'overdue'])
+              && incoming().diff(existing()).affectedKeys().hasOnly(['savingsAccountId', 'savingsAccountName', 'name', 'description', 'account', 'contributionAmount', 'dateContributed', 'expectedReturnDate', 'amountExpected', 'principalReturned', 'profitReceived', 'outstandingBalance', 'status', 'notes', 'documentUrl', 'updatedAt']))
+          );
         allow delete: if canAdminDelete(tenantId, activityId);
       }
 
       // 5i-iii. Savings Transactions (Append-only reconciliation ledger)
       match /savingsTransactions/{txId} {
-        allow get: if isValidId(tenantId) && isValidId(txId) && (isAdmin() || hasStaffPermission(tenantId, 'canManageSavings'));
-        allow list: if isValidId(tenantId) && (isAdmin() || hasStaffPermission(tenantId, 'canManageSavings'));
+        allow read: if isValidId(tenantId) && (isAdmin() || hasStaffPermission(tenantId, 'canManageSavings'));
         allow create: if isVerified()
           && isValidId(tenantId)
           && isValidId(txId)
@@ -2909,25 +2913,27 @@ service cloud.firestore {
 
       // 5j. Customer Care Follow-ups
       match /followUps/{followUpId} {
-        allow get: if canReadDoc(tenantId, followUpId);
-        allow list: if isValidId(tenantId) && canTenantRead(tenantId);
+        allow read: if isValidId(tenantId) && canTenantRead(tenantId);
         allow create, update: if isValidTenantMutation(tenantId, followUpId, 'createdBy')
-          && isValidFollowUp(incoming(), tenantId)
-          && canTenantWriteAny(tenantId, 'canManageFollowUps', 'canManageCustomers', '', '')
-          && (resource == null || incoming().diff(existing()).affectedKeys().hasOnly(['customerId', 'customerName', 'customerPhone', 'dueDate', 'scheduledTime', 'status', 'reason', 'recommendedAction', 'recommendedActionCode', 'legacyRecommendedAction', 'customerNotes', 'conversations', 'assignedToUid', 'assignedToName', 'completedByUid', 'completedByName', 'completedAtIso', 'escalatedToOwnerAt', 'escalatedByName', 'escalationNotes', 'closedReason', 'movedToCustomerAt', 'movedToCustomerByName', 'updatedAt']));
+          && canTenantWrite2(tenantId, 'canManageFollowUps', 'canManageCustomers')
+          && (
+            (resource == null && isValidFollowUp(incoming(), tenantId))
+            || (resource != null
+              && (!('status' in incoming()) || incoming().status in ['overdue', 'due_today', 'upcoming', 'interested', 'contacted', 'completed', 'no_further_action', 'moved_to_customers'])
+              && incoming().diff(existing()).affectedKeys().hasOnly(['customerId', 'customerName', 'customerPhone', 'dueDate', 'scheduledTime', 'status', 'reason', 'recommendedAction', 'recommendedActionCode', 'legacyRecommendedAction', 'customerNotes', 'conversations', 'assignedToUid', 'assignedToName', 'completedByUid', 'completedByName', 'completedAtIso', 'escalatedToOwnerAt', 'escalatedByName', 'escalationNotes', 'closedReason', 'movedToCustomerAt', 'movedToCustomerByName', 'updatedAt']))
+          );
         allow delete: if canAdminDelete(tenantId, followUpId);
       }
 
       // 5k. SMS Campaigns
       match /smsCampaigns/{campaignId} {
-        allow get: if canReadDoc(tenantId, campaignId);
-        allow list: if isValidId(tenantId) && canTenantRead(tenantId);
+        allow read: if isValidId(tenantId) && canTenantRead(tenantId);
         allow create: if isVerified()
           && isValidId(tenantId)
           && isValidId(campaignId)
           && isValidSmsCampaign(incoming(), tenantId)
           && incoming().createdAt == request.time
-          && canTenantWriteAny(tenantId, 'canManageSms', 'canManageCustomers', '', '');
+          && canTenantWrite2(tenantId, 'canManageSms', 'canManageCustomers');
         allow update, delete: if false;
       }
 
@@ -2963,8 +2969,7 @@ service cloud.firestore {
 
       // 5l. Communications Log (Append-only)
       match /communications/{commId} {
-        allow get: if canReadDoc(tenantId, commId);
-        allow list: if isValidId(tenantId) && canTenantRead(tenantId);
+        allow read: if isValidId(tenantId) && canTenantRead(tenantId);
         allow create: if isVerified()
           && isValidId(tenantId)
           && isValidId(commId)
@@ -2976,12 +2981,16 @@ service cloud.firestore {
 
       // 5m. Message Templates
       match /messageTemplates/{templateId} {
-        allow get: if canReadDoc(tenantId, templateId);
-        allow list: if isValidId(tenantId) && canTenantRead(tenantId);
+        allow read: if isValidId(tenantId) && canTenantRead(tenantId);
         allow create, update: if isValidTenantMutation(tenantId, templateId, 'createdBy')
-          && isValidMessageTemplate(incoming(), tenantId)
-          && canTenantWriteAny(tenantId, 'canManageCustomers', 'canManageSms', '', '')
-          && (resource == null || incoming().diff(existing()).affectedKeys().hasOnly(['name', 'category', 'body', 'bodySw', 'bodyEn', 'isActive', 'updatedAt']));
+          && canTenantWrite2(tenantId, 'canManageCustomers', 'canManageSms')
+          && (
+            (resource == null && isValidMessageTemplate(incoming(), tenantId))
+            || (resource != null
+              && isOptString(incoming(), 'name', 100)
+              && isOptString(incoming(), 'body', 1200)
+              && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'category', 'body', 'bodySw', 'bodyEn', 'isActive', 'updatedAt']))
+          );
         allow delete: if isValidId(tenantId) && isValidId(templateId) && canTenantWrite1(tenantId, 'canManageSms');
       }
 
@@ -2994,7 +3003,7 @@ service cloud.firestore {
           && isValidId(settingId)
           && isValidTenantSettings(incoming(), tenantId)
           && incoming().updatedAt == request.time
-          && (isAdmin() || isTenantOwner(tenantId));
+          && (isAdmin() || isTenantOwner(tenantId) || canTenantWrite1(tenantId, 'canManageSettings'));
         allow delete: if false;
       }
 
@@ -3003,57 +3012,25 @@ service cloud.firestore {
         allow get: if isValidId(tenantId) && isValidId(orderId)
           && (isTenantMember(tenantId) || isAdmin() || existing().customerUid == request.auth.uid);
         allow list: if isValidId(tenantId) && canTenantRead(tenantId);
-        allow create, update: if isVerified()
+        allow create: if isVerified()
           && isValidId(tenantId)
           && isValidId(orderId)
           && isValidOrder(incoming())
+          && incoming().tenantId == tenantId
+          && incoming().customerUid == request.auth.uid
+          && incoming().status in ['pending', 'prescription_review']
+          && incoming().createdAt == request.time
           && incoming().updatedAt == request.time
-          && (
-            (
-              resource == null
-              && incoming().tenantId == tenantId
-              && incoming().customerUid == request.auth.uid
-              && incoming().status in ['pending', 'prescription_review']
-              && incoming().createdAt == request.time
-              && exists(/databases/$(database)/documents/tenants/$(tenantId))
-              && get(/databases/$(database)/documents/tenants/$(tenantId)).data.isPublicStorefront == true
-              && existsAfter(/databases/$(database)/documents/users/$(request.auth.uid)/orders/$(orderId))
-            )
-            || (
-              resource != null
-              && incoming().tenantId == existing().tenantId
-              && incoming().customerUid == existing().customerUid
-              && incoming().createdAt == existing().createdAt
-              && (
-                isAdmin()
-                || (
-                  !(existing().status in ['completed', 'cancelled'])
-                  && (
-                    ((hasStaffPermission(tenantId, 'canManageOrders') || hasStaffPermission(tenantId, 'canManageSales'))
-                      && hasActiveSubscription(tenantId)
-                      && (!(incoming().status in ['ready_pickup', 'ready_delivery', 'completed']) || canDispenseOrder(incoming()))
-                      && incoming().diff(existing()).affectedKeys().hasOnly([
-                        'status', 'amountPaid', 'paymentStatus', 'prescriptionStatus',
-                        'prescriptionReviewedBy', 'prescriptionReviewedAt',
-                        'completedSaleId', 'completedReceiptNumber', 'notes', 'updatedAt'
-                      ]))
-                    ||
-                    (existing().customerUid == request.auth.uid
-                      && existing().status in ['pending', 'prescription_review']
-                      && incoming().status == 'cancelled'
-                      && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'notes', 'updatedAt']))
-                  )
-                )
-              )
-            )
-          );
+          && exists(/databases/$(database)/documents/tenants/$(tenantId))
+          && get(/databases/$(database)/documents/tenants/$(tenantId)).data.isPublicStorefront == true
+          && existsAfter(/databases/$(database)/documents/users/$(request.auth.uid)/orders/$(orderId));
+        allow update: if canUpdateOrderDoc(tenantId, existing().customerUid, orderId);
         allow delete: if isAdmin() && isValidId(tenantId) && isValidId(orderId);
       }
 
       // 5p. Tenant Audit Logs (Append-only — staff cannot modify or erase audit history)
       match /auditLogs/{logId} {
-        allow get: if isValidId(tenantId) && isValidId(logId) && (isTenantOwner(tenantId) || isAdmin() || hasStaffPermission(tenantId, 'canViewAuditTrail'));
-        allow list: if isValidId(tenantId) && (isTenantOwner(tenantId) || isAdmin() || hasStaffPermission(tenantId, 'canViewAuditTrail'));
+        allow read: if isValidId(tenantId) && (isTenantOwner(tenantId) || isAdmin() || hasStaffPermission(tenantId, 'canViewAuditTrail'));
         allow create: if isVerified()
           && isValidId(tenantId)
           && isValidId(logId)
@@ -3066,74 +3043,90 @@ service cloud.firestore {
 
       // 5q. Tenant Excel Import Batches (Owner & Super Admin ONLY — supports batch tracking & safe rollback)
       match /importBatches/{batchId} {
-        allow get: if isValidId(tenantId) && isValidId(batchId) && (isTenantOwner(tenantId) || isAdmin());
-        allow list: if isValidId(tenantId) && (isTenantOwner(tenantId) || isAdmin());
-        allow create, update: if isVerified()
+        allow read: if isValidId(tenantId) && (isTenantOwner(tenantId) || isAdmin());
+        allow create: if isVerified()
           && isValidId(tenantId)
           && isValidId(batchId)
           && isValidImportBatch(incoming(), tenantId)
+          && incoming().importedByUid == request.auth.uid
+          && incoming().status == 'completed'
+          && incoming().createdAt == request.time
           && incoming().updatedAt == request.time
+          && (isAdmin() || (isTenantOwner(tenantId) && hasActiveSubscription(tenantId)));
+        allow update: if validTenantUpdateBase(tenantId, batchId, 'importedByUid')
           && (isAdmin() || (isTenantOwner(tenantId) && hasActiveSubscription(tenantId)))
-          && (
-            (resource == null && incoming().importedByUid == request.auth.uid && incoming().status == 'completed' && incoming().createdAt == request.time)
-            || (resource != null && incoming().tenantId == existing().tenantId && incoming().importedByUid == existing().importedByUid && incoming().createdAt == existing().createdAt && existing().status == 'completed' && incoming().status == 'rolled_back' && incoming().rolledBackByUid == request.auth.uid && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'rolledBackAt', 'rolledBackByUid', 'rolledBackByName', 'updatedAt']))
-          );
+          && existing().get('status', '') == 'completed'
+          && incoming().status == 'rolled_back'
+          && incoming().rolledBackByUid == request.auth.uid
+          && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'rolledBackAt', 'rolledBackByUid', 'rolledBackByName', 'updatedAt']);
         allow delete: if false;
       }
 
       // 5r. Tenant Custom Expense Categories
       match /expenseCategories/{categoryId} {
-        allow get: if canReadDoc(tenantId, categoryId);
-        allow list: if isValidId(tenantId) && canTenantRead(tenantId);
+        allow read: if isValidId(tenantId) && canTenantRead(tenantId);
         allow create, update: if isValidTenantMutation(tenantId, categoryId, 'createdBy')
-          && isValidExpenseCategory(incoming(), tenantId)
           && canTenantWrite1(tenantId, 'canManageExpenses')
-          && (resource == null || incoming().diff(existing()).affectedKeys().hasOnly(['name', 'description', 'isActive', 'updatedAt']));
+          && (
+            (resource == null && isValidExpenseCategory(incoming(), tenantId))
+            || (resource != null
+              && isOptString(incoming(), 'name', 80)
+              && isOptBool(incoming(), 'isActive')
+              && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'description', 'isActive', 'updatedAt']))
+          );
         allow delete: if canOwnerDelete(tenantId, categoryId);
       }
 
       // 5s. Patient Dosage Follow-Ups (Day 10, Day 20, Day 30)
       match /dosageFollowUps/{dosageId} {
-        allow get: if canReadDoc(tenantId, dosageId);
-        allow list: if isValidId(tenantId) && canTenantRead(tenantId);
+        allow read: if isValidId(tenantId) && canTenantRead(tenantId);
         allow create, update: if isValidTenantMutation(tenantId, dosageId, 'createdBy')
-          && isValidDosageFollowUp(incoming(), tenantId)
+          && canTenantWriteAny(tenantId, 'canManageFollowUps', 'canManageCustomers', 'canManageSales', '')
           && (
-            (resource == null && canTenantWriteAny(tenantId, 'canManageFollowUps', 'canManageCustomers', 'canManageSales', ''))
-            || (resource != null && canTenantWriteAny(tenantId, 'canManageFollowUps', 'canManageCustomers', '', '') && incoming().diff(existing()).affectedKeys().hasOnly(['customerId', 'patientName', 'phone', 'productName', 'dosageDate', 'notes', 'responsibleStaffUid', 'responsibleStaffName', 'consentGiven', 'preferredChannel', 'milestones', 'movedToCustomerAt', 'movedToCustomerByName', 'updatedAt']))
+            (resource == null && isValidDosageFollowUp(incoming(), tenantId))
+            || (resource != null
+              && isOptString(incoming(), 'patientName', 120)
+              && isOptString(incoming(), 'phone', 40)
+              && incoming().diff(existing()).affectedKeys().hasOnly(['customerId', 'patientName', 'phone', 'productName', 'dosageDate', 'notes', 'responsibleStaffUid', 'responsibleStaffName', 'consentGiven', 'preferredChannel', 'milestones', 'movedToCustomerAt', 'movedToCustomerByName', 'updatedAt']))
           );
         allow delete: if canOwnerDelete(tenantId, dosageId);
       }
 
       // 5t. 72-Hour Registered Non-Purchasing Customer Follow-Ups
       match /noPurchaseFollowUps/{followUpId} {
-        allow get: if canReadDoc(tenantId, followUpId);
-        allow list: if isValidId(tenantId) && canTenantRead(tenantId);
+        allow read: if isValidId(tenantId) && canTenantRead(tenantId);
         allow create, update: if isVerified()
           && isValidId(tenantId)
           && isValidId(followUpId)
-          && isValidNoPurchaseFollowUp(incoming(), tenantId)
           && incoming().updatedAt == request.time
           && canTenantWriteAny(tenantId, 'canManageFollowUps', 'canManageCustomers', 'canManageSales', '')
           && (
-            (resource == null && incoming().createdAt == request.time)
-            || (resource != null && incoming().tenantId == existing().tenantId && incoming().customerId == existing().customerId && incoming().createdAt == existing().createdAt && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'messageBody', 'channel', 'approvedByUid', 'approvedByName', 'handledAt', 'deliveryStatus', 'updatedAt']))
+            (resource == null && isValidNoPurchaseFollowUp(incoming(), tenantId) && incoming().createdAt == request.time)
+            || (resource != null
+              && (!('tenantId' in incoming()) || incoming().tenantId == tenantId)
+              && unchangedIfPresent('tenantId') && unchangedIfPresent('customerId') && unchangedIfPresent('createdAt')
+              && (!('status' in incoming()) || incoming().status in ['pending', 'approved', 'sent', 'converted', 'dismissed'])
+              && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'messageBody', 'channel', 'approvedByUid', 'approvedByName', 'handledAt', 'deliveryStatus', 'updatedAt']))
           );
         allow delete: if canAdminDelete(tenantId, followUpId);
       }
 
       // 5u. Billing Documents (Proforma Invoices, Invoices, Final Receipts with optional 18% VAT)
       match /billingDocuments/{docId} {
-        allow get: if canReadDoc(tenantId, docId);
-        allow list: if isValidId(tenantId) && canTenantRead(tenantId);
+        allow read: if isValidId(tenantId) && canTenantRead(tenantId);
         allow create, update: if isValidTenantMutation(tenantId, docId, 'createdByUid')
-          && isValidBillingDocument(incoming(), tenantId)
           && canTenantWrite1(tenantId, 'canManageSales')
           && (
-            resource == null
-            || (incoming().docType == existing().docType && incoming().diff(existing()).affectedKeys().hasOnly(['customerId', 'customerName', 'customerPhone', 'customerAddress', 'items', 'subtotal', 'discount', 'vatEnabled', 'vatMode', 'vatRate', 'vatAmount', 'totalAmount', 'amountPaid', 'balanceDue', 'status', 'issueDate', 'dueDate', 'validUntil', 'paymentInstructions', 'payments', 'notes', 'linkedInvoiceId', 'linkedSaleId', 'updatedAt']))
+            (resource == null && isValidBillingDocument(incoming(), tenantId))
+            || (resource != null
+              && unchangedIfPresent('docType')
+              && isOptNonNeg(incoming(), 'totalAmount')
+              && isOptNonNeg(incoming(), 'amountPaid')
+              && isOptNonNeg(incoming(), 'balanceDue')
+              && (!('status' in incoming()) || incoming().status in ['draft', 'issued', 'sent', 'converted', 'partially_paid', 'paid', 'overdue', 'void'])
+              && incoming().diff(existing()).affectedKeys().hasOnly(['customerId', 'customerName', 'customerPhone', 'customerAddress', 'items', 'subtotal', 'discount', 'vatEnabled', 'vatMode', 'vatRate', 'vatAmount', 'totalAmount', 'amountPaid', 'balanceDue', 'status', 'issueDate', 'dueDate', 'validUntil', 'paymentInstructions', 'payments', 'notes', 'linkedInvoiceId', 'linkedSaleId', 'linkedProformaId', 'updatedAt']))
           );
-        allow delete: if canOwnerDelete(tenantId, docId) && (isAdmin() || existing().status == 'draft');
+        allow delete: if canOwnerDelete(tenantId, docId) && (isAdmin() || existing().get('status', '') == 'draft');
       }
 
       // =========================================================
@@ -3142,98 +3135,90 @@ service cloud.firestore {
 
       // 5v. Master Patient Registry (Strict tenant isolation + authenticated patient self-read)
       match /patients/{patientId} {
-        allow get: if isValidId(tenantId) && isValidId(patientId)
-          && (canTenantRead(tenantId) || (isSignedIn() && existing().linkedUserUid == request.auth.uid));
-        allow list: if isValidId(tenantId)
+        allow read: if isValidId(tenantId)
           && (canTenantRead(tenantId) || (isSignedIn() && resource.data.linkedUserUid == request.auth.uid));
         allow create, update: if isValidTenantMutation(tenantId, patientId, 'createdBy')
-          && isValidPatient(incoming(), tenantId)
           && (
-            (resource == null && canTenantWriteAny(tenantId, 'canManagePatients', 'canManageConsultations', 'canManageDental', ''))
-            || (resource != null && canTenantWriteAny(tenantId, 'canManagePatients', 'canManageConsultations', 'canManageTriage', 'canManageInsurance') && incoming().diff(existing()).affectedKeys().hasOnly(['fullName', 'photoUrl', 'dateOfBirth', 'sex', 'phone', 'altPhone', 'email', 'address', 'emergencyContactName', 'emergencyContactPhone', 'nextOfKinName', 'nextOfKinRelation', 'bloodGroup', 'allergies', 'chronicConditions', 'medicalHistory', 'insurerId', 'insurerName', 'insuranceMembershipNo', 'insuranceMemberType', 'insuranceValidUntil', 'insuranceCoverageCategory', 'insuranceVerificationStatus', 'linkedUserUid', 'updatedAt']))
+            (resource == null && isValidPatient(incoming(), tenantId) && canTenantWriteAny(tenantId, 'canManagePatients', 'canManageConsultations', 'canManageDental', ''))
+            || (resource != null && isOptString(incoming(), 'fullName', 120) && canTenantWriteAny(tenantId, 'canManagePatients', 'canManageConsultations', 'canManageTriage', 'canManageInsurance') && incoming().diff(existing()).affectedKeys().hasOnly(['fullName', 'photoUrl', 'dateOfBirth', 'sex', 'phone', 'altPhone', 'email', 'address', 'emergencyContactName', 'emergencyContactPhone', 'nextOfKinName', 'nextOfKinRelation', 'bloodGroup', 'allergies', 'chronicConditions', 'medicalHistory', 'insurerId', 'insurerName', 'insuranceMembershipNo', 'insuranceMemberType', 'insuranceValidUntil', 'insuranceCoverageCategory', 'insuranceVerificationStatus', 'linkedUserUid', 'updatedAt']))
           );
         allow delete: if canAdminDelete(tenantId, patientId);
       }
 
       // 5w. Appointments & Live Outpatient Queue
       match /appointments/{appointmentId} {
-        allow get: if isValidId(tenantId) && isValidId(appointmentId)
-          && (canTenantRead(tenantId) || (isSignedIn() && existing().linkedPatientUid == request.auth.uid));
-        allow list: if isValidId(tenantId)
+        allow read: if isValidId(tenantId)
           && (canTenantRead(tenantId) || (isSignedIn() && resource.data.linkedPatientUid == request.auth.uid));
         allow create, update: if isValidTenantMutation(tenantId, appointmentId, 'createdBy')
-          && isValidAppointment(incoming(), tenantId)
           && canTenantWriteAny(tenantId, 'canManagePatients', 'canManageTriage', 'canManageConsultations', 'canManageDental')
           && (
-            resource == null
-            || incoming().diff(existing()).affectedKeys().hasOnly(['department', 'doctorUid', 'doctorName', 'visitType', 'appointmentDate', 'appointmentTime', 'reason', 'status', 'priority', 'smsReminderSent', 'updatedAt'])
+            (resource == null && isValidAppointment(incoming(), tenantId))
+            || (resource != null && incoming().diff(existing()).affectedKeys().hasOnly(['department', 'doctorUid', 'doctorName', 'visitType', 'appointmentDate', 'appointmentTime', 'reason', 'status', 'priority', 'smsReminderSent', 'updatedAt']))
           );
         allow delete: if canAdminDelete(tenantId, appointmentId);
       }
 
       // 5x. Nursing Triage & Vitals (Append-only clinical vitals log)
       match /triageRecords/{triageId} {
-        allow get: if canReadDoc(tenantId, triageId);
-        allow list: if isValidId(tenantId) && canTenantRead(tenantId);
+        allow read: if isValidId(tenantId) && canTenantRead(tenantId);
         allow create: if isVerified()
           && isValidId(tenantId) && isValidId(triageId)
           && isValidTriageRecord(incoming(), tenantId)
           && incoming().createdAt == request.time
-          && canTenantWriteAny(tenantId, 'canManageTriage', 'canManageConsultations', '', '');
+          && canTenantWrite2(tenantId, 'canManageTriage', 'canManageConsultations');
         allow update, delete: if false;
       }
 
       // 5y. Doctor Consultations & Clinical Notes (STRICT: Only authorized clinicians; finalized notes immutable except audited amendments!)
       match /consultations/{consultationId} {
-        allow get: if canReadDoc(tenantId, consultationId);
-        allow list: if isValidId(tenantId) && canTenantRead(tenantId);
+        allow read: if isValidId(tenantId) && canTenantRead(tenantId);
         allow create, update: if isValidTenantMutation(tenantId, consultationId, 'doctorUid')
-          && isValidConsultation(incoming(), tenantId)
           && canTenantWrite1(tenantId, 'canManageConsultations')
           && (
-            resource == null
-            || (incoming().patientId == existing().patientId && ((existing().status == 'draft' && incoming().diff(existing()).affectedKeys().hasOnly(['chiefComplaint', 'historyOfPresentIllness', 'examinationFindings', 'diagnosis', 'icdCode', 'treatmentPlan', 'followUpDate', 'referralNotes', 'referredTo', 'status', 'finalizedAtIso', 'amendments', 'consultationFee', 'updatedAt'])) || (existing().status == 'finalized' && incoming().status == 'finalized' && incoming().diff(existing()).affectedKeys().hasOnly(['amendments', 'updatedAt']))))
+            (resource == null && isValidConsultation(incoming(), tenantId))
+            || (resource != null
+              && unchangedIfPresent('patientId')
+              && (
+                (existing().get('status', 'draft') == 'draft' && incoming().diff(existing()).affectedKeys().hasOnly(['chiefComplaint', 'historyOfPresentIllness', 'examinationFindings', 'diagnosis', 'icdCode', 'treatmentPlan', 'followUpDate', 'referralNotes', 'referredTo', 'status', 'finalizedAtIso', 'amendments', 'consultationFee', 'updatedAt']))
+                || (existing().get('status', '') == 'finalized' && incoming().status == 'finalized' && incoming().diff(existing()).affectedKeys().hasOnly(['amendments', 'updatedAt']))
+              ))
           );
         allow delete: if false;
       }
 
       // 5z. Prescriptions & Pharmacy Dispensing
       match /prescriptions/{prescriptionId} {
-        allow get: if isValidId(tenantId) && isValidId(prescriptionId)
-          && (canTenantRead(tenantId) || (isSignedIn() && existing().linkedPatientUid == request.auth.uid));
-        allow list: if isValidId(tenantId)
+        allow read: if isValidId(tenantId)
           && (canTenantRead(tenantId) || (isSignedIn() && resource.data.linkedPatientUid == request.auth.uid));
         allow create, update: if isValidTenantMutation(tenantId, prescriptionId, 'prescribedByUid')
-          && isValidPrescription(incoming(), tenantId)
           && (
-            (resource == null && canTenantWriteAny(tenantId, 'canManageConsultations', 'canManageDental', 'canManagePrescriptions', ''))
-            || (resource != null && incoming().patientId == existing().patientId && canTenantWriteAny(tenantId, 'canManagePrescriptions', 'canManageConsultations', '', '') && incoming().diff(existing()).affectedKeys().hasOnly(['items', 'status', 'dispensedByUid', 'dispensedByName', 'dispensedAtIso', 'linkedSaleId', 'totalAmount', 'notes', 'modifications', 'updatedAt']))
+            (resource == null && isValidPrescription(incoming(), tenantId) && canTenantWriteAny(tenantId, 'canManageConsultations', 'canManageDental', 'canManagePrescriptions', ''))
+            || (resource != null && unchangedIfPresent('patientId') && canTenantWrite2(tenantId, 'canManagePrescriptions', 'canManageConsultations') && incoming().diff(existing()).affectedKeys().hasOnly(['items', 'status', 'dispensedByUid', 'dispensedByName', 'dispensedAtIso', 'linkedSaleId', 'totalAmount', 'notes', 'modifications', 'updatedAt']))
           );
         allow delete: if canAdminDelete(tenantId, prescriptionId);
       }
 
       // 5aa. Laboratory Test Catalogue
       match /labTests/{testId} {
-        allow get: if canReadDoc(tenantId, testId);
-        allow list: if isValidId(tenantId) && canTenantRead(tenantId);
+        allow read: if isValidId(tenantId) && canTenantRead(tenantId);
         allow create, update: if isValidTenantMutation(tenantId, testId, 'createdBy')
-          && isValidLabTest(incoming(), tenantId)
-          && canTenantWriteAny(tenantId, 'canManageLab', 'canManageMedicalCatalogue', '', '');
+          && canTenantWrite2(tenantId, 'canManageLab', 'canManageMedicalCatalogue')
+          && (
+            (resource == null && isValidLabTest(incoming(), tenantId))
+            || (resource != null && isOptNonNeg(incoming(), 'price') && incoming().diff(existing()).affectedKeys().hasOnly(['code', 'name', 'category', 'sampleType', 'unit', 'referenceRange', 'price', 'turnaroundTime', 'isActive', 'updatedAt']))
+          );
         allow delete: if canOwnerDelete(tenantId, testId);
       }
 
       // 5ab. Laboratory Orders & Results (Verified results readable by linked patient)
       match /labOrders/{orderId} {
-        allow get: if isValidId(tenantId) && isValidId(orderId)
-          && (canTenantRead(tenantId) || (isSignedIn() && existing().linkedPatientUid == request.auth.uid && existing().status == 'verified'));
-        allow list: if isValidId(tenantId)
+        allow read: if isValidId(tenantId)
           && (canTenantRead(tenantId) || (isSignedIn() && resource.data.linkedPatientUid == request.auth.uid && resource.data.status == 'verified'));
         allow create, update: if isValidTenantMutation(tenantId, orderId, 'requestedByUid')
-          && isValidLabOrder(incoming(), tenantId)
           && (
-            (resource == null && canTenantWriteAny(tenantId, 'canManageLab', 'canManageConsultations', 'canManageDental', ''))
+            (resource == null && isValidLabOrder(incoming(), tenantId) && canTenantWriteAny(tenantId, 'canManageLab', 'canManageConsultations', 'canManageDental', ''))
             || (resource != null
-              && incoming().patientId == existing().patientId
+              && unchangedIfPresent('patientId')
               && canTenantWrite1(tenantId, 'canManageLab')
               && incoming().diff(existing()).affectedKeys().hasOnly([
                 'status', 'priority', 'sampleCollectedBy', 'sampleCollectedAtIso', 'rejectionReason',
@@ -3247,27 +3232,25 @@ service cloud.firestore {
 
       // 5ac. Dental Clinic Records & 32-Tooth Odontogram
       match /dentalRecords/{recordId} {
-        allow get: if canReadDoc(tenantId, recordId);
-        allow list: if isValidId(tenantId) && canTenantRead(tenantId);
+        allow read: if isValidId(tenantId) && canTenantRead(tenantId);
         allow create, update: if isValidTenantMutation(tenantId, recordId, 'dentistUid')
-          && isValidDentalRecord(incoming(), tenantId)
-          && canTenantWriteAny(tenantId, 'canManageDental', 'canManageConsultations', '', '')
-          && (resource == null || incoming().patientId == existing().patientId);
+          && canTenantWrite2(tenantId, 'canManageDental', 'canManageConsultations')
+          && (
+            (resource == null && isValidDentalRecord(incoming(), tenantId))
+            || (resource != null && unchangedIfPresent('patientId') && incoming().diff(existing()).affectedKeys().hasOnly(['teethMap', 'chiefComplaint', 'oralExamNotes', 'procedures', 'treatmentPlan', 'followUpDate', 'totalFee', 'status', 'updatedAt']))
+          );
         allow delete: if canAdminDelete(tenantId, recordId);
       }
 
       // 5ad. Radiology & Diagnostic Imaging Orders
       match /radiologyOrders/{orderId} {
-        allow get: if isValidId(tenantId) && isValidId(orderId)
-          && (canTenantRead(tenantId) || (isSignedIn() && existing().linkedPatientUid == request.auth.uid && existing().status == 'verified'));
-        allow list: if isValidId(tenantId)
+        allow read: if isValidId(tenantId)
           && (canTenantRead(tenantId) || (isSignedIn() && resource.data.linkedPatientUid == request.auth.uid && resource.data.status == 'verified'));
         allow create, update: if isValidTenantMutation(tenantId, orderId, 'requestedByUid')
-          && isValidRadiologyOrder(incoming(), tenantId)
           && (
-            (resource == null && canTenantWriteAny(tenantId, 'canManageRadiology', 'canManageConsultations', 'canManageDental', ''))
+            (resource == null && isValidRadiologyOrder(incoming(), tenantId) && canTenantWriteAny(tenantId, 'canManageRadiology', 'canManageConsultations', 'canManageDental', ''))
             || (resource != null
-              && incoming().patientId == existing().patientId
+              && unchangedIfPresent('patientId')
               && canTenantWrite1(tenantId, 'canManageRadiology')
               && incoming().diff(existing()).affectedKeys().hasOnly([
                 'status', 'scheduledFor', 'findings', 'impression', 'attachmentUrl',
@@ -3280,45 +3263,46 @@ service cloud.firestore {
 
       // 5ae. Hospital Wards
       match /wards/{wardId} {
-        allow get: if canReadDoc(tenantId, wardId);
-        allow list: if isValidId(tenantId) && canTenantRead(tenantId);
+        allow read: if isValidId(tenantId) && canTenantRead(tenantId);
         allow create, update: if isValidTenantMutation(tenantId, wardId, 'createdBy')
-          && isValidHospitalWard(incoming(), tenantId)
-          && canTenantWrite1(tenantId, 'canManageInpatient');
+          && canTenantWrite1(tenantId, 'canManageInpatient')
+          && (
+            (resource == null && isValidHospitalWard(incoming(), tenantId))
+            || (resource != null && isOptNonNeg(incoming(), 'dailyBedRate') && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'wardType', 'floor', 'totalBeds', 'dailyBedRate', 'nurseInCharge', 'isActive', 'updatedAt']))
+          );
         allow delete: if canAdminDelete(tenantId, wardId);
       }
 
       // 5af. Hospital Beds (Occupancy Lock)
       match /beds/{bedId} {
-        allow get: if canReadDoc(tenantId, bedId);
-        allow list: if isValidId(tenantId) && canTenantRead(tenantId);
+        allow read: if isValidId(tenantId) && canTenantRead(tenantId);
         allow create, update: if isVerified()
           && isValidId(tenantId) && isValidId(bedId)
-          && isValidHospitalBed(incoming(), tenantId)
           && incoming().updatedAt == request.time
-          && canTenantWriteAny(tenantId, 'canManageInpatient', 'canManageConsultations', 'canManageTriage', '');
+          && canTenantWriteAny(tenantId, 'canManageInpatient', 'canManageConsultations', 'canManageTriage', '')
+          && (
+            (resource == null && isValidHospitalBed(incoming(), tenantId))
+            || (resource != null && unchangedIfPresent('tenantId') && incoming().diff(existing()).affectedKeys().hasOnly(['bedNumber', 'wardId', 'wardName', 'status', 'currentAdmissionId', 'currentPatientId', 'currentPatientName', 'dailyRate', 'updatedAt']))
+          );
         allow delete: if canAdminDelete(tenantId, bedId);
       }
 
       // 5ag. Hospital Inpatient Admissions & Discharge Management
       match /admissions/{admissionId} {
-        allow get: if canReadDoc(tenantId, admissionId);
-        allow list: if isValidId(tenantId) && canTenantRead(tenantId);
+        allow read: if isValidId(tenantId) && canTenantRead(tenantId);
         allow create, update: if isVerified()
           && isValidId(tenantId) && isValidId(admissionId)
-          && isValidInpatientAdmission(incoming(), tenantId)
           && incoming().updatedAt == request.time
           && (
-            (resource == null && incoming().createdAt == request.time && canTenantWriteAny(tenantId, 'canManageInpatient', 'canManageConsultations', '', ''))
-            || (resource != null && incoming().tenantId == existing().tenantId && incoming().patientId == existing().patientId && incoming().createdAt == existing().createdAt && canTenantWriteAny(tenantId, 'canManageInpatient', 'canManageConsultations', 'canManageSales', 'canManageInsurance'))
+            (resource == null && isValidInpatientAdmission(incoming(), tenantId) && incoming().createdAt == request.time && canTenantWriteAny(tenantId, 'canManageInpatient', 'canManageConsultations', '', ''))
+            || (resource != null && unchangedIfPresent('tenantId') && unchangedIfPresent('patientId') && unchangedIfPresent('createdAt') && canTenantWriteAny(tenantId, 'canManageInpatient', 'canManageConsultations', 'canManageSales', 'canManageInsurance') && incoming().diff(existing()).affectedKeys().hasOnly(['wardId', 'wardName', 'bedId', 'bedNumber', 'admittingDoctorUid', 'admittingDoctorName', 'admissionReason', 'diagnosis', 'status', 'dischargedAtIso', 'dischargeSummary', 'dischargeInstructions', 'followUpDate', 'dailyChargesTotal', 'depositPaid', 'updatedAt']))
           );
         allow delete: if canAdminDelete(tenantId, admissionId);
       }
 
       // 5ah. Inpatient Nursing Care Notes & MAR (Append-only)
       match /nursingNotes/{noteId} {
-        allow get: if canReadDoc(tenantId, noteId);
-        allow list: if isValidId(tenantId) && canTenantRead(tenantId);
+        allow read: if isValidId(tenantId) && canTenantRead(tenantId);
         allow create: if isVerified()
           && isValidId(tenantId) && isValidId(noteId)
           && isValidNursingCareNote(incoming(), tenantId)
@@ -3329,50 +3313,55 @@ service cloud.firestore {
 
       // 5ai. Insurance Providers (NHIF, Private, Corporate)
       match /insurers/{insurerId} {
-        allow get: if canReadDoc(tenantId, insurerId);
-        allow list: if isValidId(tenantId) && canTenantRead(tenantId);
+        allow read: if isValidId(tenantId) && canTenantRead(tenantId);
         allow create, update: if isValidTenantMutation(tenantId, insurerId, 'createdBy')
-          && isValidInsuranceProvider(incoming(), tenantId)
-          && canTenantWrite1(tenantId, 'canManageInsurance');
+          && canTenantWrite1(tenantId, 'canManageInsurance')
+          && (
+            (resource == null && isValidInsuranceProvider(incoming(), tenantId))
+            || (resource != null && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'providerType', 'contactPerson', 'phone', 'email', 'claimPortalUrl', 'defaultCoveragePercent', 'notes', 'isActive', 'updatedAt']))
+          );
         allow delete: if canOwnerDelete(tenantId, insurerId);
       }
 
       // 5aj. Insurance Claims & Reconciliation
       match /insuranceClaims/{claimId} {
-        allow get: if canReadDoc(tenantId, claimId);
-        allow list: if isValidId(tenantId) && canTenantRead(tenantId);
+        allow read: if isValidId(tenantId) && canTenantRead(tenantId);
         allow create, update: if isValidTenantMutation(tenantId, claimId, 'createdByUid')
-          && isValidInsuranceClaim(incoming(), tenantId)
-          && canTenantWriteAny(tenantId, 'canManageInsurance', 'canManageSales', '', '')
-          && (resource == null || incoming().patientId == existing().patientId);
+          && canTenantWrite2(tenantId, 'canManageInsurance', 'canManageSales')
+          && (
+            (resource == null && isValidInsuranceClaim(incoming(), tenantId))
+            || (resource != null && unchangedIfPresent('patientId') && isOptNonNeg(incoming(), 'claimedAmount') && isOptNonNeg(incoming(), 'approvedAmount') && isOptNonNeg(incoming(), 'patientCopay') && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'authorizationCode', 'claimedAmount', 'approvedAmount', 'patientCopay', 'submittedAtIso', 'settledAtIso', 'rejectionReason', 'notes', 'updatedAt']))
+          );
         allow delete: if canAdminDelete(tenantId, claimId);
       }
 
       // 5ak. Medical Service & Price Catalogue
       match /medicalServices/{serviceId} {
-        allow get: if canReadDoc(tenantId, serviceId);
-        allow list: if isValidId(tenantId) && canTenantRead(tenantId);
+        allow read: if isValidId(tenantId) && canTenantRead(tenantId);
         allow create, update: if isValidTenantMutation(tenantId, serviceId, 'createdBy')
-          && isValidMedicalServiceItem(incoming(), tenantId)
-          && canTenantWrite1(tenantId, 'canManageMedicalCatalogue');
+          && canTenantWrite1(tenantId, 'canManageMedicalCatalogue')
+          && (
+            (resource == null && isValidMedicalServiceItem(incoming(), tenantId))
+            || (resource != null && isOptNonNeg(incoming(), 'price') && incoming().diff(existing()).affectedKeys().hasOnly(['code', 'name', 'category', 'department', 'price', 'insurancePrice', 'description', 'isActive', 'updatedAt']))
+          );
         allow delete: if canOwnerDelete(tenantId, serviceId);
       }
 
       // 5al. Pharmacy Purchase Orders & Goods Received
       match /purchaseOrders/{poId} {
-        allow get: if canReadDoc(tenantId, poId);
-        allow list: if isValidId(tenantId) && canTenantRead(tenantId);
+        allow read: if isValidId(tenantId) && canTenantRead(tenantId);
         allow create, update: if isValidTenantMutation(tenantId, poId, 'createdByUid')
-          && isValidPharmacyPO(incoming(), tenantId)
-          && canTenantWriteAny(tenantId, 'canManageInventory', 'canManageSuppliers', '', '');
+          && canTenantWrite2(tenantId, 'canManageInventory', 'canManageSuppliers')
+          && (
+            (resource == null && isValidPharmacyPO(incoming(), tenantId))
+            || (resource != null && isOptNonNeg(incoming(), 'totalAmount') && incoming().diff(existing()).affectedKeys().hasOnly(['items', 'totalAmount', 'status', 'expectedDate', 'receivedAtIso', 'receivedByName', 'notes', 'updatedAt']))
+          );
         allow delete: if canAdminDelete(tenantId, poId);
       }
 
       // 5am. Patient Record Access Audit Logs (Append-only)
       match /patientAccessLogs/{logId} {
-        allow get: if isValidId(tenantId) && isValidId(logId)
-          && (isTenantOwner(tenantId) || isAdmin() || hasStaffPermission(tenantId, 'canViewAuditTrail'));
-        allow list: if isValidId(tenantId)
+        allow read: if isValidId(tenantId)
           && (isTenantOwner(tenantId) || isAdmin() || hasStaffPermission(tenantId, 'canViewAuditTrail'));
         allow create: if isVerified()
           && isValidId(tenantId) && isValidId(logId)
@@ -3384,43 +3373,57 @@ service cloud.firestore {
 
       // 5an. Pharmacy Stock Transfers (Inter-branch/shop transfers with approval)
       match /stockTransfers/{transferId} {
-        allow get: if canReadDoc(tenantId, transferId);
-        allow list: if isValidId(tenantId) && canTenantRead(tenantId);
+        allow read: if isValidId(tenantId) && canTenantRead(tenantId);
         allow create, update: if isValidTenantMutation(tenantId, transferId, 'createdByUid')
-          && isValidStockTransfer(incoming(), tenantId)
-          && canTenantWriteAny(tenantId, 'canManageInventory', 'canManagePrescriptions', '', '');
+          && canTenantWrite2(tenantId, 'canManageInventory', 'canManagePrescriptions')
+          && (
+            (resource == null && isValidStockTransfer(incoming(), tenantId))
+            || (resource != null
+              && (!('status' in incoming()) || incoming().status in ['pending', 'approved', 'completed', 'rejected', 'cancelled'])
+              && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'notes', 'items', 'sourceLocation', 'destinationLocation', 'approvedByUid', 'approvedByName', 'approvedAtIso', 'updatedAt']))
+          );
         allow delete: if canOwnerDelete(tenantId, transferId);
       }
 
       // 5ao. Pharmacy Stock Taking Sessions
       match /stockTakes/{stockTakeId} {
-        allow get: if canReadDoc(tenantId, stockTakeId);
-        allow list: if isValidId(tenantId) && canTenantRead(tenantId);
+        allow read: if isValidId(tenantId) && canTenantRead(tenantId);
         allow create, update: if isValidTenantMutation(tenantId, stockTakeId, 'createdByUid')
-          && isValidStockTake(incoming(), tenantId)
-          && canTenantWriteAny(tenantId, 'canManageInventory', 'canManagePrescriptions', '', '');
+          && canTenantWrite2(tenantId, 'canManageInventory', 'canManagePrescriptions')
+          && (
+            (resource == null && isValidStockTake(incoming(), tenantId))
+            || (resource != null
+              && (!('status' in incoming()) || incoming().status in ['draft', 'completed'])
+              && incoming().diff(existing()).affectedKeys().hasOnly(['items', 'totalItemsCounted', 'totalVarianceQty', 'totalVarianceValue', 'status', 'notes', 'updatedAt']))
+          );
         allow delete: if canOwnerDelete(tenantId, stockTakeId);
       }
 
       // 5ap. Pharmacy Pre-Order Book
       match /preOrders/{preOrderId} {
-        allow get: if canReadDoc(tenantId, preOrderId);
-        allow list: if isValidId(tenantId) && canTenantRead(tenantId);
+        allow read: if isValidId(tenantId) && canTenantRead(tenantId);
         allow create, update: if isValidTenantMutation(tenantId, preOrderId, 'createdByUid')
-          && isValidPreOrder(incoming(), tenantId)
-          && canTenantWriteAny(tenantId, 'canManageInventory', 'canManageSales', 'canManageOrders', 'canManagePrescriptions');
+          && canTenantWriteAny(tenantId, 'canManageInventory', 'canManageSales', 'canManageOrders', 'canManagePrescriptions')
+          && (
+            (resource == null && isValidPreOrder(incoming(), tenantId))
+            || (resource != null
+              && (!('status' in incoming()) || incoming().status in ['pending', 'ordered', 'arrived', 'notified', 'fulfilled', 'cancelled'])
+              && incoming().diff(existing()).affectedKeys().hasOnly(['productId', 'medicineName', 'genericName', 'strength', 'requestedQty', 'estimatedPrice', 'depositPaid', 'customerId', 'customerName', 'customerPhone', 'expectedDate', 'status', 'notes', 'updatedAt']))
+          );
         allow delete: if canOwnerDelete(tenantId, preOrderId);
       }
 
       // 5aq. Petty Cash Ledger (Track Expenses)
       match /pettyCash/{entryId} {
-        allow get: if canReadDoc(tenantId, entryId);
-        allow list: if isValidId(tenantId) && canTenantRead(tenantId);
+        allow read: if isValidId(tenantId) && canTenantRead(tenantId);
         allow create, update: if isValidTenantMutation(tenantId, entryId, 'recordedByUid')
-          && isValidPettyCash(incoming(), tenantId)
+          && canTenantWrite1(tenantId, 'canManageExpenses')
           && (
-            (resource == null && canTenantWrite1(tenantId, 'canManageExpenses'))
-            || (resource != null && canOwnerDelete(tenantId, entryId) && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'notes', 'updatedAt']))
+            (resource == null && isValidPettyCash(incoming(), tenantId))
+            || (resource != null
+              && (!('status' in incoming()) || incoming().status in ['active', 'voided'])
+              && isOptString(incoming(), 'notes', 400)
+              && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'notes', 'updatedAt']))
           );
         allow delete: if canOwnerDelete(tenantId, entryId);
       }
@@ -3457,9 +3460,7 @@ service cloud.firestore {
 
     // 6b. Immutable Subscription Change History (System Admin write-only; readable by System Admin & owning shop)
     match /subscriptionHistory/{historyId} {
-      allow get: if isVerified() && isValidId(historyId)
-        && (isAdmin() || isTenantOwner(existing().tenantId));
-      allow list: if isVerified() && (isAdmin() || isTenantOwner(resource.data.tenantId));
+      allow read: if isVerified() && (isAdmin() || isTenantOwner(resource.data.tenantId));
       allow create: if isAdmin()
         && isValidId(historyId)
         && isValidSubscriptionHistory(incoming())
@@ -3470,8 +3471,7 @@ service cloud.firestore {
 
     // 7. Platform Audit Logs (Immutable, Super Admin readable)
     match /auditLogs/{logId} {
-      allow get: if isAdmin() && isValidId(logId);
-      allow list: if isAdmin();
+      allow read: if isAdmin();
       allow create: if isVerified()
         && isValidId(logId)
         && isValidAuditLog(incoming())
@@ -3531,8 +3531,7 @@ service cloud.firestore {
 
     // 11. Public News & Updates (Only published articles publicly readable; Super Admin full access)
     match /publicNews/{articleId} {
-      allow get: if isValidId(articleId) && (existing().published == true || isAdmin());
-      allow list: if resource.data.published == true || isAdmin();
+      allow read: if resource.data.published == true || isAdmin();
       allow create, update: if isAdmin()
         && isValidId(articleId)
         && isValidPublicNewsArticle(incoming())
@@ -3543,8 +3542,7 @@ service cloud.firestore {
 
     // 12. Public Verified Testimonials (Only published testimonials publicly readable; Super Admin full access)
     match /publicTestimonials/{testimonialId} {
-      allow get: if isValidId(testimonialId) && (existing().published == true || isAdmin());
-      allow list: if resource.data.published == true || isAdmin();
+      allow read: if resource.data.published == true || isAdmin();
       allow create, update: if isAdmin()
         && isValidId(testimonialId)
         && isValidPublicTestimonial(incoming())
@@ -3555,8 +3553,7 @@ service cloud.firestore {
 
     // 13. Public Contact Form Inquiries (Write-only validated create; strictly Super Admin readable)
     match /contactInquiries/{inquiryId} {
-      allow get: if isAdmin() && isValidId(inquiryId);
-      allow list: if isAdmin();
+      allow read: if isAdmin();
       allow create: if isValidId(inquiryId)
         && isValidContactInquiry(incoming())
         && incoming().status == 'new'
@@ -3573,12 +3570,7 @@ service cloud.firestore {
 
     // 14. Paid Login Page Advertisements (Publicly readable ONLY when paid, approved, and active; Super Admin managed)
     match /loginAds/{adId} {
-      allow get: if isValidId(adId)
-        && (
-          isAdmin()
-          || (existing().isActive == true && existing().paymentStatus == 'paid' && existing().approvalStatus == 'approved')
-        );
-      allow list: if isAdmin()
+      allow read: if isAdmin()
         || (resource.data.isActive == true && resource.data.paymentStatus == 'paid' && resource.data.approvalStatus == 'approved');
       allow create, update: if isAdmin()
         && isValidId(adId)
@@ -3593,8 +3585,7 @@ service cloud.firestore {
 
     // 15. Super Admin Support Access Logs (Immutable audit trail of tenant support sessions)
     match /supportAccessLogs/{sessionId} {
-      allow get: if isAdmin() && isValidId(sessionId);
-      allow list: if isAdmin();
+      allow read: if isAdmin();
       allow create: if isAdmin()
         && isValidId(sessionId)
         && isValidSupportAccessLog(incoming())

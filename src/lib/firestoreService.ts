@@ -40,6 +40,11 @@ import {
 } from './followUpActions';
 import { DEFAULT_18_MESSAGE_TEMPLATES } from './messageTemplates';
 import {
+  buildNextReceiptVersionState,
+  computeSaleEditStockDeltas,
+  reconcileSaleEditPayments,
+} from './saleEditEngine';
+import {
   FIELD_LIMITS,
   type AuditLog,
   type BillingCycle,
@@ -1842,8 +1847,8 @@ export async function addSalePayment(
         batch.set(doc(db, 'tenants', tenantId, 'debtPayments', dPayId), {
           tenantId,
           debtId: linkedDebt.id,
-          customerId: linkedDebt.customerId,
-          customerName: linkedDebt.customerName,
+          customerId: linkedDebt.customerId || '',
+          customerName: clampStr(linkedDebt.customerName || sale.customerName || 'Walk-in Customer', FIELD_LIMITS.NAME_MAX),
           amount: debtPay,
           paymentMethod: debtMethod,
           reference: clampStr(payment.reference || sale.receiptNumber, FIELD_LIMITS.NAME_MAX),
@@ -2916,6 +2921,9 @@ export async function updateFollowUpStatus(
     preserveLegacyAction?: string;
     closedReason?: string;
     escalationNotes?: string;
+    assignedToUid?: string;
+    assignedToName?: string;
+    conversations?: FollowUpConversation[];
   }
 ): Promise<void> {
   const user = auth.currentUser;
@@ -2934,6 +2942,11 @@ export async function updateFollowUpStatus(
     if (updates.dueDate) patch.dueDate = clampStr(updates.dueDate, 32);
     if (updates.scheduledTime !== undefined) patch.scheduledTime = clampStr(updates.scheduledTime, 16);
     if (updates.customerNotes !== undefined) patch.customerNotes = clampStr(updates.customerNotes, 600);
+    if (updates.assignedToUid !== undefined) patch.assignedToUid = clampStr(updates.assignedToUid, 128);
+    if (updates.assignedToName !== undefined) patch.assignedToName = clampStr(updates.assignedToName, FIELD_LIMITS.NAME_MAX);
+    if (updates.conversations !== undefined) {
+      patch.conversations = updates.conversations.slice(-40);
+    }
     if (updates.recommendedActionCode && isValidFollowUpActionCode(updates.recommendedActionCode)) {
       patch.recommendedActionCode = updates.recommendedActionCode;
       patch.recommendedAction = getFollowUpActionLabel(updates.recommendedActionCode);
@@ -5618,7 +5631,16 @@ export async function updateSaleFull(
     vatMode: VatMode;
     vatRate: number;
     directCost: number;
-    amountPaid: number;
+    amountPaid?: number;
+    /** Optional new payment collected during edit — appended cleanly without duplicating confirmed payments */
+    additionalPayment?: {
+      amount: number;
+      method: PaymentMethod;
+      reference?: string;
+      date?: string;
+    } | null;
+    /** When true, updates.amountPaid explicitly overrides confirmed total paid (e.g. correcting a historical typo) */
+    overrideConfirmedPaid?: boolean;
     paymentMethod: PaymentMethod;
     status: SaleStatus;
     fulfilmentType?: 'collection' | 'delivery';
@@ -5628,11 +5650,20 @@ export async function updateSaleFull(
   },
   context: {
     productsMap: Record<string, Product>;
+    customersMap?: Record<string, Customer>;
     saleFinancial?: SaleFinancial | null;
     linkedDebt?: Debt | null;
     isOwnerOrAdmin: boolean;
   }
-): Promise<{ totalAmount: number; balanceDue: number; paymentStatus: 'paid' | 'partial' | 'unpaid' }> {
+): Promise<{
+  sale: Sale;
+  receiptNumber: string;
+  originalReceiptNumber: string;
+  receiptVersion: number;
+  totalAmount: number;
+  balanceDue: number;
+  paymentStatus: 'paid' | 'partial' | 'unpaid';
+}> {
   const user = auth.currentUser;
   if (!user) throw new Error('Not signed in');
   const reason = updates.editReason.trim();
@@ -5643,35 +5674,101 @@ export async function updateSaleFull(
     throw new Error('Sale must contain at least 1 item.');
   }
 
+  const nowIso = new Date().toISOString();
   const editorName = clampStr(user.displayName || user.email || 'Owner', FIELD_LIMITS.NAME_MAX);
-  const subtotal = clampNonNeg(updates.items.reduce((s, i) => s + clampNonNeg(i.unitPrice * i.qty), 0));
+  const cleanCustomerName = clampStr(updates.customerName || 'Walk-in Customer', FIELD_LIMITS.NAME_MAX);
+  const cleanCustomerPhone = clampStr(updates.customerPhone || '', FIELD_LIMITS.PHONE_MAX);
+  const cleanCustomerLocation = clampStr(updates.customerLocation || '', FIELD_LIMITS.ADDRESS_MAX);
+  const cleanSaleDate = clampStr(updates.saleDate || sale.saleDate || todayIsoDate(), 32);
+  const cleanNotes = clampStr(updates.notes, FIELD_LIMITS.NOTES_MAX);
+
+  const sanitizedItems: LineItem[] = updates.items.map((i) => {
+    const qty = Math.max(1, Number(i.qty) || 1);
+    const unitPrice = clampNonNeg(i.unitPrice);
+    return {
+      ...i,
+      productId: i.productId || 'custom_item',
+      sku: clampStr(i.sku || 'CUSTOM', 64),
+      name: clampStr(i.name || 'Item', FIELD_LIMITS.PRODUCT_NAME_MAX),
+      qty,
+      unitPrice,
+      total: clampNonNeg(qty * unitPrice),
+      costPrice: 0,
+    };
+  });
+
+  const subtotal = clampNonNeg(sanitizedItems.reduce((s, i) => s + i.total, 0));
   const discount = Math.min(subtotal, clampNonNeg(updates.discount));
   const directCost = clampNonNeg(updates.directCost);
   const vatCalc = calculateVat(subtotal - discount, updates.vatMode, updates.vatRate);
   const totalAmount = clampNonNeg(vatCalc.grandTotal);
-  const amountPaid = Math.min(totalAmount, clampNonNeg(updates.amountPaid));
-  const balanceDue = clampNonNeg(totalAmount - amountPaid);
-  const paymentStatus: 'paid' | 'partial' | 'unpaid' =
-    balanceDue <= 0 ? 'paid' : amountPaid > 0 ? 'partial' : 'unpaid';
 
-  const sanitizedItems: LineItem[] = updates.items.map((i) => ({
-    ...i,
-    qty: Math.max(1, Number(i.qty) || 1),
-    unitPrice: clampNonNeg(i.unitPrice),
-    total: clampNonNeg((Number(i.qty) || 1) * clampNonNeg(i.unitPrice)),
-    costPrice: 0,
-  }));
+  // Payment reconciliation: preserve confirmed payment history, prevent duplicate counting,
+  // and compute Outstanding Balance = Math.max(0, Corrected Total - Confirmed Payments)
+  const useOverride =
+    updates.overrideConfirmedPaid === true ||
+    (!updates.additionalPayment &&
+      updates.amountPaid !== undefined &&
+      Math.abs(clampNonNeg(updates.amountPaid) - clampNonNeg(sale.amountPaid)) > 0.001);
+
+  const paymentRecon = reconcileSaleEditPayments({
+    existingSale: sale,
+    newTotalAmount: totalAmount,
+    newStatus: updates.status,
+    paymentMethod: updates.paymentMethod,
+    additionalPayment: updates.additionalPayment || null,
+    overrideAmountPaid: useOverride && updates.amountPaid !== undefined ? clampNonNeg(updates.amountPaid) : null,
+    editorName,
+    nowIso,
+  });
+
+  const amountPaid = paymentRecon.amountPaid;
+  const balanceDue = paymentRecon.balanceDue;
+  const paymentStatus = paymentRecon.paymentStatus;
+  const itemsDescription = clampStr(
+    sanitizedItems.map((i) => `${i.name}${i.qty > 1 ? ` x${i.qty}` : ''}`).join(', '),
+    600
+  );
+
+  // Receipt Version Management: supersede prior version(s) and issue new current version
+  const versionState = buildNextReceiptVersionState(sale, {
+    editorUid: user.uid,
+    editorName,
+    editedAtIso: nowIso,
+    editReason: clampStr(reason, 300),
+    customerName: cleanCustomerName,
+    customerPhone: cleanCustomerPhone,
+    items: sanitizedItems,
+    itemsDescription,
+    subtotal,
+    discount,
+    vatEnabled: vatCalc.vatEnabled,
+    vatMode: vatCalc.vatMode,
+    vatRate: vatCalc.vatRate,
+    vatAmount: vatCalc.vatAmount,
+    totalAmount,
+    amountPaid,
+    balanceDue,
+    paymentMethod: updates.paymentMethod,
+    statusAtIssue: updates.status,
+    notes: cleanNotes,
+  });
 
   const path = `tenants/${tenantId}/sales/${sale.id}`;
   try {
     const batch = writeBatch(db);
     const salePatch: Record<string, unknown> = {
+      receiptNumber: versionState.receiptNumber,
+      originalReceiptNumber: versionState.originalReceiptNumber,
+      receiptVersion: versionState.receiptVersion,
+      receiptVersions: versionState.receiptVersions,
       customerId: updates.customerId || '',
-      customerName: clampStr(updates.customerName || 'Walk-in Customer', FIELD_LIMITS.NAME_MAX),
-      customerPhone: clampStr(updates.customerPhone || '', FIELD_LIMITS.PHONE_MAX),
-      customerLocation: clampStr(updates.customerLocation || '', FIELD_LIMITS.ADDRESS_MAX),
-      saleDate: clampStr(updates.saleDate || sale.saleDate, 32),
+      customerName: cleanCustomerName,
+      customerPhone: cleanCustomerPhone,
+      customerLocation: cleanCustomerLocation,
+      saleDate: cleanSaleDate,
       items: sanitizedItems,
+      itemsDescription,
       subtotal,
       discount,
       vatEnabled: vatCalc.vatEnabled,
@@ -5682,11 +5779,14 @@ export async function updateSaleFull(
       totalAmount,
       amountPaid,
       balanceDue,
+      payments: paymentRecon.payments,
       paymentMethod: updates.paymentMethod,
       paymentStatus,
       status: updates.status,
-      notes: clampStr(updates.notes, FIELD_LIMITS.NOTES_MAX),
+      notes: cleanNotes,
       lastEditedBy: editorName,
+      lastEditedByUid: user.uid,
+      lastEditedAtIso: nowIso,
       lastEditedReason: clampStr(reason, 300),
       updatedAt: serverTimestamp(),
     };
@@ -5695,52 +5795,49 @@ export async function updateSaleFull(
       salePatch.deliveryInfo = clampStr(updates.deliveryInfo, FIELD_LIMITS.ADDRESS_MAX);
     }
 
+    // Reconcile inventory stock deltas ONLY (never re-deduct full sale; safely skips HIST/custom items)
+    const stockDeltas = computeSaleEditStockDeltas({
+      oldItems: sale.items || [],
+      newItems: sanitizedItems,
+      oldStatus: sale.status,
+      newStatus: updates.status,
+      oldStockDeducted: sale.stockDeducted,
+      productsMap: context.productsMap,
+    });
+
+    if (updates.status !== 'cancelled' && stockDeltas.length > 0 && sale.stockDeducted === false) {
+      salePatch.stockDeducted = true;
+    } else if (updates.status === 'cancelled' && sale.stockDeducted !== false) {
+      salePatch.stockDeducted = false;
+    }
+
     batch.update(doc(db, 'tenants', tenantId, 'sales', sale.id), salePatch);
 
-    // Adjust inventory stock deltas for matching productIds
-    const oldQtyByProd = new Map<string, number>();
-    for (const item of sale.items || []) {
-      if (item.productId) {
-        oldQtyByProd.set(item.productId, (oldQtyByProd.get(item.productId) || 0) + (Number(item.qty) || 0));
-      }
-    }
-    const newQtyByProd = new Map<string, number>();
-    for (const item of updates.items) {
-      if (item.productId) {
-        newQtyByProd.set(item.productId, (newQtyByProd.get(item.productId) || 0) + (Number(item.qty) || 0));
-      }
-    }
-    const allProdIds = new Set([...oldQtyByProd.keys(), ...newQtyByProd.keys()]);
-    for (const pid of allProdIds) {
-      const prod = context.productsMap[pid];
-      if (!prod) continue;
-      const oldQ = oldQtyByProd.get(pid) || 0;
-      const newQ = newQtyByProd.get(pid) || 0;
-      const deltaSold = newQ - oldQ;
-      if (deltaSold !== 0) {
-        const nextStock = Math.max(0, prod.stockQuantity - deltaSold);
-        batch.update(doc(db, 'tenants', tenantId, 'products', pid), {
-          stockQuantity: nextStock,
-          updatedAt: serverTimestamp(),
-        });
-        const movId = generateSafeId('mov');
-        batch.set(doc(db, 'tenants', tenantId, 'stockMovements', movId), {
-          tenantId,
-          productId: pid,
-          productName: clampStr(prod.name, FIELD_LIMITS.PRODUCT_NAME_MAX),
-          type: 'adjustment',
-          quantityChange: -deltaSold,
-          previousStock: prod.stockQuantity,
-          newStock: nextStock,
-          reason: clampStr(`Sale edit ${sale.receiptNumber}: ${reason}`, 240),
-          performedBy: user.uid,
-          performedByName: editorName,
-          createdAt: serverTimestamp(),
-        });
-      }
+    for (const delta of stockDeltas) {
+      batch.update(doc(db, 'tenants', tenantId, 'products', delta.productId), {
+        stockQuantity: delta.newStock,
+        updatedAt: serverTimestamp(),
+      });
+      const movId = generateSafeId('mov');
+      batch.set(doc(db, 'tenants', tenantId, 'stockMovements', movId), {
+        tenantId,
+        productId: delta.productId,
+        productName: clampStr(delta.productName, FIELD_LIMITS.PRODUCT_NAME_MAX),
+        type: delta.quantityChange > 0 ? 'return' : 'adjustment',
+        quantityChange: delta.quantityChange,
+        previousStock: delta.previousStock,
+        newStock: delta.newStock,
+        reason: clampStr(
+          `Sale edit ${versionState.receiptNumber} (ref ${versionState.originalReceiptNumber}): ${reason}`,
+          240
+        ),
+        performedBy: user.uid,
+        performedByName: editorName,
+        createdAt: serverTimestamp(),
+      });
     }
 
-    // Sync admin-only SaleFinancial snapshot
+    // Sync admin-only SaleFinancial snapshot (updated receipt number, cost, direct cost, profit)
     if (context.isOwnerOrAdmin) {
       const itemCosts = updates.items.map((item) => {
         const unitCost = clampNonNeg(item.costPrice ?? context.productsMap[item.productId]?.purchasePrice ?? 0);
@@ -5753,12 +5850,13 @@ export async function updateSaleFull(
         };
       });
       const totalCost = clampNonNeg(itemCosts.reduce((s, c) => s + c.totalCost, 0));
-      const profit = totalAmount - totalCost - directCost;
+      const profit = updates.status === 'cancelled' ? 0 : totalAmount - totalCost - directCost;
       if (context.saleFinancial) {
         batch.update(doc(db, 'tenants', tenantId, 'saleFinancials', sale.id), {
+          receiptNumber: versionState.receiptNumber,
           totalCost,
           directCost,
-          totalSales: totalAmount,
+          totalSales: updates.status === 'cancelled' ? 0 : totalAmount,
           profit,
           itemCosts,
           updatedAt: serverTimestamp(),
@@ -5767,10 +5865,10 @@ export async function updateSaleFull(
         batch.set(doc(db, 'tenants', tenantId, 'saleFinancials', sale.id), {
           tenantId,
           saleId: sale.id,
-          receiptNumber: sale.receiptNumber,
+          receiptNumber: versionState.receiptNumber,
           totalCost,
           directCost,
-          totalSales: totalAmount,
+          totalSales: updates.status === 'cancelled' ? 0 : totalAmount,
           profit,
           itemCosts,
           createdAt: serverTimestamp(),
@@ -5779,36 +5877,115 @@ export async function updateSaleFull(
       }
     }
 
-    // Sync linked Debt if one exists, or create one if edited sale now carries balanceDue
-    if (context.linkedDebt && context.linkedDebt.status !== 'settled') {
-      const debtPaid = clampNonNeg(context.linkedDebt.amountPaid);
-      const nextDebtBal = clampNonNeg(balanceDue);
+    // Sync linked Debt (Owner/Admin can update/reopen even previously settled debts), or create one if balanceDue > 0
+    let activeDebtId = context.linkedDebt?.id || '';
+    if (context.linkedDebt) {
+      const nextDebtBal = updates.status === 'cancelled' ? 0 : clampNonNeg(balanceDue);
+      const nextDebtOriginal = clampNonNeg(Math.max(context.linkedDebt.originalAmount || 0, nextDebtBal + amountPaid));
       const nextDebtStatus: 'open' | 'partial' | 'settled' =
-        nextDebtBal <= 0 ? 'settled' : debtPaid > 0 ? 'partial' : 'open';
-      batch.update(doc(db, 'tenants', tenantId, 'debts', context.linkedDebt.id), {
+        nextDebtBal <= 0 ? 'settled' : amountPaid > 0 ? 'partial' : 'open';
+      const debtPatch: Record<string, unknown> = {
         balance: nextDebtBal,
+        amountPaid: clampNonNeg(amountPaid),
         status: nextDebtStatus,
-        notes: clampStr(`Synced after sale edit (${reason})`, FIELD_LIMITS.NOTES_MAX),
+        notes: clampStr(`Synced after sale edit ${versionState.receiptNumber} (${reason})`, FIELD_LIMITS.NOTES_MAX),
         updatedAt: serverTimestamp(),
-      });
-    } else if (!context.linkedDebt && balanceDue > 0) {
-      const debtId = generateSafeId('debt');
-      batch.set(doc(db, 'tenants', tenantId, 'debts', debtId), {
+      };
+      if (context.isOwnerOrAdmin) {
+        debtPatch.customerName = cleanCustomerName;
+        debtPatch.customerPhone = cleanCustomerPhone;
+        debtPatch.originalAmount = nextDebtOriginal;
+      }
+      if (context.isOwnerOrAdmin || context.linkedDebt.status !== 'settled') {
+        batch.update(doc(db, 'tenants', tenantId, 'debts', context.linkedDebt.id), debtPatch);
+      }
+    } else if (balanceDue > 0 && updates.status !== 'cancelled') {
+      activeDebtId = generateSafeId('debt');
+      batch.set(doc(db, 'tenants', tenantId, 'debts', activeDebtId), {
         tenantId,
         customerId: updates.customerId || '',
-        customerName: clampStr(updates.customerName || 'Walk-in Customer', FIELD_LIMITS.NAME_MAX),
-        customerPhone: clampStr(updates.customerPhone || '', FIELD_LIMITS.PHONE_MAX),
+        customerName: cleanCustomerName,
+        customerPhone: cleanCustomerPhone,
         saleId: sale.id,
         originalAmount: balanceDue,
         amountPaid: 0,
         balance: balanceDue,
         dueDate: new Date(Date.now() + 14 * 86_400_000).toISOString().slice(0, 10),
         status: 'open',
-        notes: clampStr(`Balance after editing receipt ${sale.receiptNumber}`, FIELD_LIMITS.NOTES_MAX),
+        notes: clampStr(`Balance after editing receipt ${versionState.receiptNumber}`, FIELD_LIMITS.NOTES_MAX),
         createdBy: user.uid,
         createdAt: serverTimestamp(),
         updatedAt: serverTimestamp(),
       });
+    }
+
+    // Record a debtPayments audit entry ONLY if a brand-new additional payment was collected during edit
+    if (paymentRecon.addedPaymentRecord && paymentRecon.addedPaymentRecord.amount > 0) {
+      const payId = generateSafeId('dpay');
+      const expenseCompatibleMethod: ExpensePaymentMethod =
+        paymentRecon.addedPaymentRecord.method === 'mobile_money' ||
+        paymentRecon.addedPaymentRecord.method === 'bank_transfer' ||
+        paymentRecon.addedPaymentRecord.method === 'card' ||
+        paymentRecon.addedPaymentRecord.method === 'cash'
+          ? paymentRecon.addedPaymentRecord.method
+          : 'other';
+      batch.set(doc(db, 'tenants', tenantId, 'debtPayments', payId), {
+        tenantId,
+        debtId: activeDebtId && context.linkedDebt ? activeDebtId : '',
+        saleId: sale.id,
+        customerId: updates.customerId || '',
+        customerName: cleanCustomerName,
+        amount: paymentRecon.addedPaymentRecord.amount,
+        paymentMethod: expenseCompatibleMethod,
+        purpose: 'debt_repayment',
+        reference: clampStr(paymentRecon.addedPaymentRecord.reference || versionState.receiptNumber, 120),
+        paidDate: (paymentRecon.addedPaymentRecord.paidAt || '').slice(0, 10) || todayIsoDate(),
+        notes: clampStr(`Payment recorded during sale edit ${versionState.receiptNumber}: ${reason}`, FIELD_LIMITS.NOTES_MAX),
+        recordedByUid: user.uid,
+        recordedByName: editorName,
+        createdAt: serverTimestamp(),
+      });
+    }
+
+    // Reconcile Customer totals (handles both same customer and customer reassignment)
+    if (context.customersMap) {
+      const oldCustId = sale.customerId || '';
+      const newCustId = updates.customerId || '';
+      const oldActiveTotal = sale.status === 'cancelled' ? 0 : clampNonNeg(sale.totalAmount);
+      const oldActiveBal = sale.status === 'cancelled' ? 0 : clampNonNeg(sale.balanceDue);
+      const newActiveTotal = updates.status === 'cancelled' ? 0 : totalAmount;
+      const newActiveBal = updates.status === 'cancelled' ? 0 : balanceDue;
+
+      if (oldCustId && oldCustId === newCustId && context.customersMap[oldCustId]) {
+        const cust = context.customersMap[oldCustId];
+        const purchaseDelta = newActiveTotal - oldActiveTotal;
+        const debtDelta = newActiveBal - oldActiveBal;
+        if (purchaseDelta !== 0 || debtDelta !== 0) {
+          batch.update(doc(db, 'tenants', tenantId, 'customers', oldCustId), {
+            totalPurchases: clampNonNeg((cust.totalPurchases || 0) + purchaseDelta),
+            totalDebt: clampNonNeg((cust.totalDebt || 0) + debtDelta),
+            updatedAt: serverTimestamp(),
+          });
+        }
+      } else {
+        if (oldCustId && context.customersMap[oldCustId]) {
+          const oldCust = context.customersMap[oldCustId];
+          batch.update(doc(db, 'tenants', tenantId, 'customers', oldCustId), {
+            totalPurchases: clampNonNeg((oldCust.totalPurchases || 0) - oldActiveTotal),
+            totalDebt: clampNonNeg((oldCust.totalDebt || 0) - oldActiveBal),
+            updatedAt: serverTimestamp(),
+          });
+        }
+        if (newCustId && context.customersMap[newCustId]) {
+          const newCust = context.customersMap[newCustId];
+          batch.update(doc(db, 'tenants', tenantId, 'customers', newCustId), {
+            totalPurchases: clampNonNeg((newCust.totalPurchases || 0) + newActiveTotal),
+            totalDebt: clampNonNeg((newCust.totalDebt || 0) + newActiveBal),
+            customerType: 'existing',
+            updatedAt: serverTimestamp(),
+          });
+        }
+      }
     }
 
     await batch.commit();
@@ -5817,27 +5994,77 @@ export async function updateSaleFull(
       action: 'EDIT_SALE_FULL',
       entityType: 'sale',
       entityId: sale.id,
-      summary: `Edited sale ${sale.receiptNumber} (${updates.customerName}) — Reason: ${reason}`,
+      summary: `Edited sale ${versionState.originalReceiptNumber} -> ${versionState.receiptNumber} (v${versionState.receiptVersion}) (${cleanCustomerName}) — Reason: ${reason}`,
       previousValue: JSON.stringify({
+        rcp: sale.receiptNumber,
+        v: sale.receiptVersion || 1,
         customer: sale.customerName,
         date: sale.saleDate,
         total: sale.totalAmount,
         paid: sale.amountPaid,
         bal: sale.balanceDue,
         items: sale.items.length,
+        status: sale.status,
       }).slice(0, 390),
       newValue: JSON.stringify({
-        customer: updates.customerName,
-        date: updates.saleDate,
+        rcp: versionState.receiptNumber,
+        v: versionState.receiptVersion,
+        customer: cleanCustomerName,
+        date: cleanSaleDate,
         total: totalAmount,
         paid: amountPaid,
         bal: balanceDue,
-        vat: vatCalc.vatAmount,
         items: sanitizedItems.length,
+        status: updates.status,
+        stockDeltas: stockDeltas.length,
       }).slice(0, 390),
     });
 
-    return { totalAmount, balanceDue, paymentStatus };
+    const updatedSale: Sale = {
+      ...sale,
+      receiptNumber: versionState.receiptNumber,
+      originalReceiptNumber: versionState.originalReceiptNumber,
+      receiptVersion: versionState.receiptVersion,
+      receiptVersions: versionState.receiptVersions,
+      customerId: updates.customerId || '',
+      customerName: cleanCustomerName,
+      customerPhone: cleanCustomerPhone,
+      customerLocation: cleanCustomerLocation,
+      saleDate: cleanSaleDate,
+      items: sanitizedItems,
+      itemsDescription,
+      subtotal,
+      discount,
+      vatEnabled: vatCalc.vatEnabled,
+      vatMode: vatCalc.vatMode,
+      vatRate: vatCalc.vatRate,
+      vatAmount: vatCalc.vatAmount,
+      directCost,
+      totalAmount,
+      amountPaid,
+      balanceDue,
+      payments: paymentRecon.payments,
+      paymentMethod: updates.paymentMethod,
+      paymentStatus,
+      status: updates.status,
+      fulfilmentType: updates.fulfilmentType ?? sale.fulfilmentType,
+      deliveryInfo: updates.deliveryInfo !== undefined ? clampStr(updates.deliveryInfo, FIELD_LIMITS.ADDRESS_MAX) : sale.deliveryInfo,
+      notes: cleanNotes,
+      lastEditedBy: editorName,
+      lastEditedByUid: user.uid,
+      lastEditedAtIso: nowIso,
+      lastEditedReason: clampStr(reason, 300),
+    };
+
+    return {
+      sale: updatedSale,
+      receiptNumber: versionState.receiptNumber,
+      originalReceiptNumber: versionState.originalReceiptNumber,
+      receiptVersion: versionState.receiptVersion,
+      totalAmount,
+      balanceDue,
+      paymentStatus,
+    };
   } catch (err) {
     handleFirestoreError(err, OperationType.UPDATE, path);
   }

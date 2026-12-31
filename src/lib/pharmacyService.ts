@@ -1339,7 +1339,7 @@ export async function processPharmacySaleReturn(params: {
           quantityChange: Math.floor(r.qty),
           previousStock: prevStock,
           newStock,
-          reason: `Return on ${sale.receiptNumber}: ${cleanReason}`,
+          reason: clampStr(`Return on ${sale.receiptNumber}: ${cleanReason}`, 240),
           referenceId: sale.id,
           performedBy: user.uid,
           performedByName: actorName,

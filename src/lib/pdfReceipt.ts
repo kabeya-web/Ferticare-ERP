@@ -5,6 +5,7 @@ import {
   SALE_STATUS_LABELS,
   type BillingDocument,
   type Sale,
+  type SaleReceiptVersion,
   type Tenant,
   type TenantSettings,
 } from '../types/erp';
@@ -197,13 +198,43 @@ export function buildSaleReceiptPdfBlob(
   sale: Sale,
   tenant: Tenant,
   settings: TenantSettings | null,
-  customerPhone?: string
+  customerPhone?: string,
+  versionOverride?: SaleReceiptVersion | null
 ): Blob {
   const cur = tenant.currency || 'TZS';
   const W = 38;
   const sep = '-'.repeat(W);
   const dsep = '='.repeat(W);
   const lines: PdfLine[] = [];
+
+  const effReceiptNo = versionOverride?.receiptNumber || sale.receiptNumber;
+  const effOriginalNo = sale.originalReceiptNumber || sale.receiptNumber;
+  const effVersion = versionOverride?.version ?? sale.receiptVersion ?? 1;
+  const effVersionStatus: 'current' | 'superseded' =
+    versionOverride?.status || 'current';
+  const effCustomerName = versionOverride?.customerName || sale.customerName || 'Walk-in';
+  const effCustomerPhone = versionOverride?.customerPhone || customerPhone || sale.customerPhone || '';
+  const effItems = versionOverride?.items || sale.items;
+  const effItemsDesc = versionOverride?.itemsDescription ?? sale.itemsDescription;
+  const effSubtotal = versionOverride?.subtotal ?? sale.subtotal;
+  const effDiscount = versionOverride?.discount ?? sale.discount;
+  const effVatEnabled = versionOverride?.vatEnabled ?? sale.vatEnabled;
+  const effVatMode = versionOverride?.vatMode ?? sale.vatMode;
+  const effVatRate = versionOverride?.vatRate ?? sale.vatRate;
+  const effVatAmount = versionOverride?.vatAmount ?? sale.vatAmount;
+  const effTotal = versionOverride?.totalAmount ?? sale.totalAmount;
+  const effPaid = versionOverride?.amountPaid ?? sale.amountPaid;
+  const effBalance = versionOverride?.balanceDue ?? sale.balanceDue;
+  const effMethod = versionOverride?.paymentMethod || sale.paymentMethod || 'cash';
+  const effNotes = versionOverride?.notes ?? sale.notes;
+  const effEditorName =
+    versionOverride && versionOverride.version > 1
+      ? versionOverride.issuedByName
+      : sale.lastEditedBy;
+  const effEditedAt =
+    versionOverride && versionOverride.version > 1
+      ? versionOverride.issuedAtIso
+      : sale.lastEditedAtIso;
 
   for (const l of wrapLine(tenant.name.toUpperCase(), W)) {
     lines.push({ text: centerLine(l, W), bold: true, size: 8.5 });
@@ -227,10 +258,15 @@ export function buildSaleReceiptPdfBlob(
       ? '*** PROVISIONAL RECEIPT ***'
       : sale.approvalStatus === 'rejected'
         ? '*** REJECTED SALE RECORD ***'
-        : sale.approvalStatus === 'cancelled'
+        : sale.approvalStatus === 'cancelled' || sale.status === 'cancelled'
           ? '*** CANCELLED SALE RECORD ***'
-          : '*** SALES RECEIPT ***';
+          : effVersion > 1
+            ? `*** REVISED RECEIPT (REV #${effVersion}) ***`
+            : '*** SALES RECEIPT ***';
   lines.push({ text: centerLine(headerTitle, W), bold: true, size: 8 });
+  if (effVersionStatus === 'superseded') {
+    lines.push({ text: centerLine('[SUPERSEDED - REPLACED BY NEWER REV]', W), bold: true, size: 7.2 });
+  }
   if (sale.approvalStatus) {
     const statusBanner =
       sale.approvalStatus === 'pending_approval'
@@ -243,14 +279,23 @@ export function buildSaleReceiptPdfBlob(
     lines.push({ text: centerLine(statusBanner, W), bold: true, size: 7.2 });
   }
   lines.push({ text: sep, size: 7.5 });
-  lines.push({ text: padPair('RECEIPT NO:', sale.receiptNumber, W), bold: true, size: 7.5 });
+  lines.push({ text: padPair('RECEIPT NO:', effReceiptNo, W), bold: true, size: 7.5 });
+  if (effOriginalNo && effOriginalNo !== effReceiptNo) {
+    lines.push({ text: padPair('ORIGINAL REF:', effOriginalNo, W), size: 7.2 });
+  }
+  if (effVersion > 1) {
+    lines.push({
+      text: padPair('REVISION:', `v${effVersion} (${effVersionStatus.toUpperCase()})`, W),
+      size: 7.2,
+    });
+  }
   if (sale.id) {
     lines.push({ text: padPair('TXN ID:', sale.id.slice(0, 22), W), size: 7.2 });
   }
   lines.push({ text: padPair('DATE:', sale.saleDate, W), size: 7.5 });
-  lines.push({ text: padPair('CUSTOMER:', sale.customerName || 'Walk-in', W), size: 7.5 });
-  if (customerPhone || sale.customerPhone) {
-    lines.push({ text: padPair('PHONE:', customerPhone || sale.customerPhone || '', W), size: 7.5 });
+  lines.push({ text: padPair('CUSTOMER:', effCustomerName, W), size: 7.5 });
+  if (effCustomerPhone) {
+    lines.push({ text: padPair('PHONE:', effCustomerPhone, W), size: 7.5 });
   }
   lines.push({
     text: padPair('SERVED BY:', sale.posOperatorName || sale.soldByName || 'Staff', W),
@@ -259,16 +304,22 @@ export function buildSaleReceiptPdfBlob(
   if (sale.approvedByName && sale.approvalStatus === 'approved') {
     lines.push({ text: padPair('APPROVED BY:', sale.approvedByName, W), size: 7.2 });
   }
+  if (effEditorName) {
+    lines.push({ text: padPair('EDITED BY:', effEditorName, W), size: 7.2 });
+  }
+  if (effEditedAt) {
+    lines.push({ text: padPair('REVISED AT:', effEditedAt.replace('T', ' ').slice(0, 16), W), size: 7.2 });
+  }
   lines.push({ text: sep, size: 7.5 });
   lines.push({ text: padPair('ITEM / QTY x PRICE', 'AMOUNT', W), bold: true, size: 7.5 });
   lines.push({ text: sep, size: 7.5 });
 
-  if (sale.itemsDescription && sale.items.length <= 1 && sale.items[0]?.sku === 'HIST') {
-    for (const wrapped of wrapLine(sale.itemsDescription, W)) {
+  if (effItemsDesc && effItems.length <= 1 && effItems[0]?.sku === 'HIST') {
+    for (const wrapped of wrapLine(effItemsDesc, W)) {
       lines.push({ text: wrapped, size: 7.5 });
     }
   } else {
-    for (const item of sale.items) {
+    for (const item of effItems) {
       for (const wrapped of wrapLine(item.name, W)) {
         lines.push({ text: wrapped, bold: true, size: 7.5 });
       }
@@ -280,27 +331,27 @@ export function buildSaleReceiptPdfBlob(
   }
 
   lines.push({ text: sep, size: 7.5 });
-  lines.push({ text: padPair('SUBTOTAL', formatMoney(sale.subtotal, cur), W), size: 7.5 });
-  if (sale.discount > 0) {
-    lines.push({ text: padPair('DISCOUNT', `-${formatMoney(sale.discount, cur)}`, W), size: 7.5 });
+  lines.push({ text: padPair('SUBTOTAL', formatMoney(effSubtotal, cur), W), size: 7.5 });
+  if (effDiscount > 0) {
+    lines.push({ text: padPair('DISCOUNT', `-${formatMoney(effDiscount, cur)}`, W), size: 7.5 });
   }
-  if (sale.vatEnabled && (sale.vatAmount || 0) > 0) {
-    const modeLabel = sale.vatMode === 'inclusive' ? 'INCL' : 'EXCL';
+  if (effVatEnabled && (effVatAmount || 0) > 0) {
+    const modeLabel = effVatMode === 'inclusive' ? 'INCL' : 'EXCL';
     lines.push({
-      text: padPair(`VAT (${sale.vatRate || 18}% ${modeLabel})`, formatMoney(sale.vatAmount || 0, cur), W),
+      text: padPair(`VAT (${effVatRate || 18}% ${modeLabel})`, formatMoney(effVatAmount || 0, cur), W),
       size: 7.5,
     });
   }
   lines.push({ text: dsep, size: 7.5 });
-  lines.push({ text: padPair('TOTAL', formatMoney(sale.totalAmount, cur), W), bold: true, size: 8.5 });
+  lines.push({ text: padPair('TOTAL', formatMoney(effTotal, cur), W), bold: true, size: 8.5 });
   lines.push({ text: sep, size: 7.5 });
   lines.push({
-    text: padPair('PAYMENT', (sale.paymentMethod || 'cash').replace('_', ' ').toUpperCase(), W),
+    text: padPair('PAYMENT', effMethod.replace('_', ' ').toUpperCase(), W),
     size: 7.5,
   });
-  lines.push({ text: padPair('AMOUNT PAID', formatMoney(sale.amountPaid, cur), W), size: 7.5 });
+  lines.push({ text: padPair('AMOUNT PAID', formatMoney(effPaid, cur), W), size: 7.5 });
   lines.push({
-    text: padPair('BALANCE', sale.balanceDue > 0 ? formatMoney(sale.balanceDue, cur) : 'PAID IN FULL', W),
+    text: padPair('BALANCE', effBalance > 0 ? formatMoney(effBalance, cur) : 'PAID IN FULL', W),
     bold: true,
     size: 7.5,
   });
@@ -319,9 +370,9 @@ export function buildSaleReceiptPdfBlob(
     }
   }
 
-  if (sale.notes) {
+  if (effNotes) {
     lines.push({ text: sep, size: 7.5 });
-    for (const wrapped of wrapLine(`NOTE: ${sale.notes}`, W)) {
+    for (const wrapped of wrapLine(`NOTE: ${effNotes}`, W)) {
       lines.push({ text: wrapped, size: 7 });
     }
   }
@@ -343,10 +394,11 @@ export function downloadSaleReceiptPdf(
   sale: Sale,
   tenant: Tenant,
   settings: TenantSettings | null,
-  customerPhone?: string
+  customerPhone?: string,
+  versionOverride?: SaleReceiptVersion | null
 ): void {
-  const blob = buildSaleReceiptPdfBlob(sale, tenant, settings, customerPhone);
-  const safeRcp = sale.receiptNumber.replace(/[^A-Za-z0-9_-]/g, '_');
+  const blob = buildSaleReceiptPdfBlob(sale, tenant, settings, customerPhone, versionOverride);
+  const safeRcp = (versionOverride?.receiptNumber || sale.receiptNumber).replace(/[^A-Za-z0-9_-]/g, '_');
   triggerPdfDownload(blob, `Thermal_Receipt_${safeRcp}.pdf`);
 }
 

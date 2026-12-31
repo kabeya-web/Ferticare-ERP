@@ -208,3 +208,52 @@ export function detectNonPurchasingCustomers72h(
   results.sort((a, b) => b.hoursSinceRegistration - a.hoursSinceRegistration);
   return results;
 }
+
+export type FollowUpPriorityBucket = 'overdue' | 'due_today' | 'upcoming' | 'closed';
+
+/**
+ * Identifies the Tabasamu Fertility Care workspace so its dashboard elevates
+ * the Follow-Up Command Center to the very top without altering other shops.
+ */
+export function isTabasamuTenant(tenantName?: string | null): boolean {
+  return /tabasamu/i.test((tenantName || '').trim());
+}
+
+/**
+ * Classifies a follow-up item into strict urgency buckets:
+ *   0 = overdue, 1 = due_today, 2 = upcoming, 3 = closed/completed.
+ */
+export function classifyFollowUpPriority(
+  dueDate: string | undefined | null,
+  isPending: boolean,
+  todayIso: string = new Date().toISOString().slice(0, 10)
+): { bucket: FollowUpPriorityBucket; weight: number } {
+  if (!isPending) return { bucket: 'closed', weight: 3 };
+  const cleanDue = (dueDate || '').slice(0, 10);
+  if (cleanDue && cleanDue < todayIso) return { bucket: 'overdue', weight: 0 };
+  if (!cleanDue || cleanDue === todayIso) return { bucket: 'due_today', weight: 1 };
+  return { bucket: 'upcoming', weight: 2 };
+}
+
+/**
+ * Sorts follow-up rows strictly by priority:
+ *   1. Overdue (earliest due date first)
+ *   2. Due Today
+ *   3. Upcoming (soonest due date first)
+ *   4. Completed / Closed (most recent or chronological)
+ */
+export function sortFollowUpRowsByPriority<
+  T extends { dueDate: string; isPending: boolean; name?: string }
+>(rows: T[], todayIso: string = new Date().toISOString().slice(0, 10)): T[] {
+  return [...rows].sort((a, b) => {
+    const pa = classifyFollowUpPriority(a.dueDate, a.isPending, todayIso);
+    const pb = classifyFollowUpPriority(b.dueDate, b.isPending, todayIso);
+    if (pa.weight !== pb.weight) return pa.weight - pb.weight;
+    const da = (a.dueDate || '9999-99-99').slice(0, 10);
+    const db = (b.dueDate || '9999-99-99').slice(0, 10);
+    const cmp = da.localeCompare(db);
+    if (cmp !== 0) return cmp;
+    return (a.name || '').localeCompare(b.name || '');
+  });
+}
+

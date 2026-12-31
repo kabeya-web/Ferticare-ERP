@@ -39,6 +39,12 @@ export interface ThermalReceiptData {
   notes?: string;
   footerMessage?: string;
   transactionId?: string;
+  originalReceiptNumber?: string;
+  receiptVersion?: number;
+  versionStatus?: 'current' | 'superseded';
+  editedByName?: string;
+  editedAtIso?: string;
+  editReason?: string;
   approvalStatus?: 'pending_approval' | 'approved' | 'rejected' | 'cancelled';
   approvedByName?: string;
   rejectionReason?: string;
@@ -256,6 +262,18 @@ export const ThermalReceipt: React.FC<ThermalReceiptProps> = ({
         </div>
       )}
 
+      {data.versionStatus === 'superseded' && (
+        <div className="t-center t-bold t-upper text-center font-extrabold uppercase text-[10px] py-1 px-1.5 mt-1.5 border border-amber-700 bg-amber-50 text-amber-900">
+          SUPERSEDED RECEIPT — REPLACED BY NEWER REVISION
+        </div>
+      )}
+
+      {data.receiptVersion && data.receiptVersion > 1 && data.versionStatus !== 'superseded' && (
+        <div className="t-center t-bold t-upper text-center font-bold uppercase text-[9.5px] py-0.5 px-1.5 mt-1 border border-slate-700 bg-slate-100 text-slate-900">
+          REVISED RECEIPT — REV #{data.receiptVersion} (CURRENT)
+        </div>
+      )}
+
       <div className="t-sep border-t border-dashed border-slate-500 my-2" />
 
       {/* Receipt Metadata */}
@@ -264,6 +282,20 @@ export const ThermalReceipt: React.FC<ThermalReceiptProps> = ({
           <span>RECEIPT NO:</span>
           <span className="t-bold font-bold text-right">{data.receiptNumber}</span>
         </div>
+        {data.originalReceiptNumber && data.originalReceiptNumber !== data.receiptNumber && (
+          <div className="t-row flex justify-between gap-2">
+            <span>ORIGINAL REF:</span>
+            <span className="text-right">{data.originalReceiptNumber}</span>
+          </div>
+        )}
+        {data.receiptVersion && data.receiptVersion > 1 && (
+          <div className="t-row flex justify-between gap-2">
+            <span>REVISION:</span>
+            <span className="t-bold font-semibold text-right">
+              v{data.receiptVersion} ({data.versionStatus === 'superseded' ? 'SUPERSEDED' : 'LATEST'})
+            </span>
+          </div>
+        )}
         {data.transactionId && (
           <div className="t-row flex justify-between gap-2">
             <span>TXN ID:</span>
@@ -296,6 +328,18 @@ export const ThermalReceipt: React.FC<ThermalReceiptProps> = ({
           <div className="t-row flex justify-between gap-2">
             <span>APPROVED BY:</span>
             <span className="text-right truncate max-w-[60%]">{data.approvedByName}</span>
+          </div>
+        )}
+        {data.editedByName && (
+          <div className="t-row flex justify-between gap-2">
+            <span>EDITED BY:</span>
+            <span className="text-right truncate max-w-[60%]">{data.editedByName}</span>
+          </div>
+        )}
+        {data.editedAtIso && (
+          <div className="t-row flex justify-between gap-2">
+            <span>REVISED AT:</span>
+            <span className="text-right">{data.editedAtIso.replace('T', ' ').slice(0, 16)}</span>
           </div>
         )}
       </div>

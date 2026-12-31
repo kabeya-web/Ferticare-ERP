@@ -5,6 +5,7 @@ import {
   CheckCircle2,
   CreditCard,
   Download,
+  Edit3,
   History,
   KeyRound,
   Lock,
@@ -22,12 +23,13 @@ import {
   X,
 } from 'lucide-react';
 import { ErpEmptyState, ErpPageHero } from '../components/ErpUi';
+import { EditSaleModal } from '../components/EditSaleModal';
 import {
   ThermalReceipt,
   printThermalReceiptElement,
   type ThermalReceiptData,
 } from '../components/ThermalReceipt';
-import { auth } from '../lib/firebase';
+import { auth, formatUserError } from '../lib/firebase';
 import { safeFetchJson } from '../lib/apiClient';
 import { formatDate, formatDateTime, formatMoney, todayIsoDate } from '../lib/format';
 import { downloadSaleReceiptPdf } from '../lib/pdfReceipt';
@@ -41,12 +43,15 @@ import {
 } from '../lib/pharmacyService';
 import type {
   Customer,
+  Debt,
   Employee,
   LineItem,
   PaymentMethod,
   Product,
   ProductCost,
   Sale,
+  SaleFinancial,
+  SaleReceiptVersion,
   Tenant,
   TenantSettings,
 } from '../types/erp';
@@ -58,6 +63,8 @@ interface PharmacyPosViewProps {
   productCosts: Record<string, ProductCost>;
   customers: Customer[];
   sales: Sale[];
+  debts?: Debt[];
+  saleFinancials?: SaleFinancial[];
   canWrite: boolean;
   isOwner: boolean;
   canDiscount?: boolean;
@@ -100,6 +107,8 @@ export function PharmacyPosView({
   productCosts,
   customers,
   sales,
+  debts = [],
+  saleFinancials = [],
   canWrite,
   isOwner,
   canDiscount = false,
@@ -134,9 +143,11 @@ export function PharmacyPosView({
   const [notes, setNotes] = useState('');
   const [submitting, setSubmitting] = useState(false);
 
-  // Feedback & Receipt Modal
+  // Feedback, Receipt Modal & Full Sale Editor
   const [banner, setBanner] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
   const [receiptSale, setReceiptSale] = useState<Sale | null>(null);
+  const [selectedReceiptVersion, setSelectedReceiptVersion] = useState<number | null>(null);
+  const [editModalSale, setEditModalSale] = useState<Sale | null>(null);
   const [paperWidth, setPaperWidth] = useState<'80mm' | '58mm'>('80mm');
   const receiptRef = useRef<HTMLDivElement | null>(null);
 
@@ -484,55 +495,77 @@ export function PharmacyPosView({
         if (!q) return true;
         return (
           (s.receiptNumber || '').toLowerCase().includes(q) ||
+          (s.originalReceiptNumber || '').toLowerCase().includes(q) ||
+          (s.id || '').toLowerCase().includes(q) ||
           (s.customerName || 'Walk-in Customer').toLowerCase().includes(q) ||
           (s.customerPhone || '').toLowerCase().includes(q) ||
           (s.soldByName || '').toLowerCase().includes(q) ||
-          (s.posOperatorName || '').toLowerCase().includes(q)
+          (s.posOperatorName || '').toLowerCase().includes(q) ||
+          (s.items || []).some((i) => (i.name || '').toLowerCase().includes(q))
         );
       })
       .slice(0, 60);
   }, [sales, recentSearch]);
 
-  const buildThermalData = (sale: Sale): ThermalReceiptData => ({
-    receiptNumber: sale.receiptNumber,
-    transactionId: sale.id,
-    approvalStatus:
-      sale.approvalStatus || (sale.status === 'cancelled' ? 'cancelled' : 'approved'),
-    approvedByName: sale.approvedByName,
-    rejectionReason: sale.rejectionReason,
-    refundAmount: sale.refundAmount,
-    dateTime: formatDateTime(sale.createdAt || sale.saleDate),
-    businessName: settings?.senderDisplayName || tenant.name,
-    businessTagline: tenant.tagline || 'Licensed Retail Pharmacy',
-    businessPhone: tenant.phone,
-    businessAddress: tenant.address,
-    businessEmail: tenant.email,
-    businessLogoUrl: tenant.logoUrl,
-    currency: tenant.currency,
-    customerName: sale.customerName || 'Walk-in Customer',
-    customerPhone: sale.customerPhone,
-    customerAddress: sale.customerLocation,
-    cashierName: sale.posOperatorName || sale.soldByName,
-    paymentMethod: sale.paymentMethod,
-    items: (sale.items || []).map((i) => ({
-      name: i.name,
-      qty: i.qty,
-      unitPrice: i.unitPrice,
-      total: i.total,
-    })),
-    itemsDescription: sale.itemsDescription,
-    subtotal: sale.subtotal,
-    discount: sale.discount,
-    vatEnabled: sale.vatEnabled,
-    vatMode: sale.vatMode,
-    vatRate: sale.vatRate,
-    vatAmount: sale.vatAmount,
-    totalAmount: sale.totalAmount,
-    amountPaid: sale.amountPaid,
-    balanceDue: sale.balanceDue,
-    notes: sale.notes,
-    footerMessage: settings?.receiptFooter || 'Thank you for choosing our pharmacy.',
-  });
+  const buildThermalData = (
+    sale: Sale,
+    versionOverride?: SaleReceiptVersion | null
+  ): ThermalReceiptData => {
+    const effVersion = versionOverride?.version ?? sale.receiptVersion ?? 1;
+    const effStatus: 'current' | 'superseded' = versionOverride?.status || 'current';
+    return {
+      receiptNumber: versionOverride?.receiptNumber || sale.receiptNumber,
+      originalReceiptNumber: sale.originalReceiptNumber || sale.receiptNumber,
+      receiptVersion: effVersion,
+      versionStatus: effStatus,
+      editedByName:
+        versionOverride && versionOverride.version > 1
+          ? versionOverride.issuedByName
+          : sale.lastEditedBy,
+      editedAtIso:
+        versionOverride && versionOverride.version > 1
+          ? versionOverride.issuedAtIso
+          : sale.lastEditedAtIso,
+      editReason: versionOverride?.editReason || sale.lastEditedReason,
+      transactionId: sale.id,
+      approvalStatus:
+        sale.approvalStatus || (sale.status === 'cancelled' ? 'cancelled' : 'approved'),
+      approvedByName: sale.approvedByName,
+      rejectionReason: sale.rejectionReason,
+      refundAmount: sale.refundAmount,
+      dateTime: formatDateTime(sale.createdAt || sale.saleDate),
+      businessName: settings?.senderDisplayName || tenant.name,
+      businessTagline: tenant.tagline || 'Licensed Retail Pharmacy',
+      businessPhone: tenant.phone,
+      businessAddress: tenant.address,
+      businessEmail: tenant.email,
+      businessLogoUrl: tenant.logoUrl,
+      currency: tenant.currency,
+      customerName: versionOverride?.customerName || sale.customerName || 'Walk-in Customer',
+      customerPhone: versionOverride?.customerPhone || sale.customerPhone,
+      customerAddress: sale.customerLocation,
+      cashierName: sale.posOperatorName || sale.soldByName,
+      paymentMethod: versionOverride?.paymentMethod || sale.paymentMethod,
+      items: (versionOverride?.items || sale.items || []).map((i) => ({
+        name: i.name,
+        qty: i.qty,
+        unitPrice: i.unitPrice,
+        total: i.total,
+      })),
+      itemsDescription: versionOverride?.itemsDescription ?? sale.itemsDescription,
+      subtotal: versionOverride?.subtotal ?? sale.subtotal,
+      discount: versionOverride?.discount ?? sale.discount,
+      vatEnabled: versionOverride?.vatEnabled ?? sale.vatEnabled,
+      vatMode: versionOverride?.vatMode ?? sale.vatMode,
+      vatRate: versionOverride?.vatRate ?? sale.vatRate,
+      vatAmount: versionOverride?.vatAmount ?? sale.vatAmount,
+      totalAmount: versionOverride?.totalAmount ?? sale.totalAmount,
+      amountPaid: versionOverride?.amountPaid ?? sale.amountPaid,
+      balanceDue: versionOverride?.balanceDue ?? sale.balanceDue,
+      notes: versionOverride?.notes ?? sale.notes,
+      footerMessage: settings?.receiptFooter || 'Thank you for choosing our pharmacy.',
+    };
+  };
 
   return (
     <div className="space-y-5 animate-erp-in">
@@ -1188,9 +1221,23 @@ export function PharmacyPosView({
                         </td>
                         <td className="py-3 px-3 text-right whitespace-nowrap">
                           <div className="inline-flex items-center gap-1.5">
+                            {isOwner && canWrite && !officePosUnlocked && (
+                              <button
+                                type="button"
+                                onClick={() => setEditModalSale(s)}
+                                className="inline-flex items-center gap-1 px-2.5 py-1.5 text-[11px] font-semibold text-emerald-800 bg-emerald-50 border border-emerald-200 hover:bg-emerald-100 rounded-lg"
+                                title="Edit sale & issue revised receipt"
+                              >
+                                <Edit3 className="w-3.5 h-3.5" />
+                                Edit
+                              </button>
+                            )}
                             <button
                               type="button"
-                              onClick={() => setReceiptSale(s)}
+                              onClick={() => {
+                                setReceiptSale(s);
+                                setSelectedReceiptVersion(null);
+                              }}
                               className="inline-flex items-center gap-1 px-2.5 py-1.5 text-[11px] font-semibold text-[#132B67] dark:text-sky-300 bg-sky-50 dark:bg-sky-950/60 hover:bg-sky-100 rounded-lg"
                             >
                               <Printer className="w-3.5 h-3.5" />
@@ -1209,8 +1256,12 @@ export function PharmacyPosView({
                                 <button
                                   type="button"
                                   onClick={async () => {
-                                    await cancelPendingPharmacySale(tenant.id, s.id, 'Cancelled from POS');
-                                    await onRefresh();
+                                    try {
+                                      await cancelPendingPharmacySale(tenant.id, s.id, 'Cancelled from POS');
+                                      await onRefresh();
+                                    } catch (err) {
+                                      setBanner({ type: 'error', text: formatUserError(err, 'Failed to cancel sale.') });
+                                    }
                                   }}
                                   className="px-2 py-1 text-[10px] font-bold text-rose-600 border border-rose-200 rounded-lg hover:bg-rose-50"
                                 >
@@ -1276,25 +1327,88 @@ export function PharmacyPosView({
         </div>
       )}
 
+      {/* Full POS-Style Sale Editor Modal (Owner / Admin) */}
+      {editModalSale && isOwner && (
+        <EditSaleModal
+          tenant={tenant}
+          sale={editModalSale}
+          products={products}
+          productCosts={Object.fromEntries(
+            Object.entries(productCosts || {}).map(([k, v]) => [k, v.buyingPrice])
+          )}
+          customers={customers}
+          linkedDebt={debts.find((d) => d.saleId === editModalSale.id) || null}
+          saleFinancial={saleFinancials.find((sf) => sf.saleId === editModalSale.id) || null}
+          isOwnerOrAdmin={isOwner}
+          onClose={() => setEditModalSale(null)}
+          onSaved={async (updatedSale) => {
+            setEditModalSale(null);
+            setReceiptSale(updatedSale);
+            setSelectedReceiptVersion(null);
+            setBanner({
+              type: 'success',
+              text: `Sale updated — Issued revised receipt ${updatedSale.receiptNumber} (v${updatedSale.receiptVersion || 2}). Prior receipt marked Superseded.`,
+            });
+            await onRefresh();
+          }}
+        />
+      )}
+
       {/* Standardized EFD-Style Thermal Receipt Modal */}
-      {receiptSale && (
+      {receiptSale && (() => {
+        const versions = Array.isArray(receiptSale.receiptVersions) ? receiptSale.receiptVersions : [];
+        const activeVer =
+          selectedReceiptVersion !== null
+            ? versions.find((v) => v.version === selectedReceiptVersion) || null
+            : null;
+        const displayReceiptNo = activeVer?.receiptNumber || receiptSale.receiptNumber;
+        return (
         <div className="fixed inset-0 z-50 bg-slate-900/70 backdrop-blur-xs flex items-center justify-center p-4 overflow-y-auto">
           <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-2xl w-full max-w-md shadow-2xl overflow-hidden animate-modal-in">
             <div className="flex items-center justify-between px-5 py-3.5 border-b border-slate-200 dark:border-slate-800">
               <div>
                 <h3 className="text-sm font-bold text-slate-900 dark:text-white">
-                  Thermal Receipt · {receiptSale.receiptNumber}
+                  Thermal Receipt · {displayReceiptNo}
                 </h3>
                 <p className="text-[11px] text-slate-500">EFD-Style Narrow Thermal Format</p>
               </div>
               <button
                 type="button"
-                onClick={() => setReceiptSale(null)}
+                onClick={() => {
+                  setReceiptSale(null);
+                  setSelectedReceiptVersion(null);
+                }}
                 className="text-slate-400 hover:text-slate-700"
               >
                 <X className="w-5 h-5" />
               </button>
             </div>
+
+            {versions.length > 0 && (
+              <div className="px-5 py-2.5 bg-slate-50 border-b border-slate-200 flex flex-wrap gap-1.5">
+                {versions.map((ver) => {
+                  const isSel =
+                    (selectedReceiptVersion === null && ver.status === 'current') ||
+                    selectedReceiptVersion === ver.version;
+                  return (
+                    <button
+                      key={ver.version}
+                      type="button"
+                      onClick={() => setSelectedReceiptVersion(ver.status === 'current' ? null : ver.version)}
+                      className={`px-2 py-1 rounded text-[10px] font-bold border ${
+                        isSel
+                          ? ver.status === 'current'
+                            ? 'bg-emerald-700 text-white border-emerald-700'
+                            : 'bg-amber-700 text-white border-amber-700'
+                          : 'bg-white text-slate-700 border-slate-300'
+                      }`}
+                    >
+                      v{ver.version} ({ver.status === 'current' ? 'Latest' : 'Superseded'})
+                    </button>
+                  );
+                })}
+              </div>
+            )}
 
             <div className="px-5 py-3 bg-slate-50 dark:bg-slate-950/60 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between gap-2">
               <div className="inline-flex rounded-lg border border-slate-200 dark:border-slate-700 overflow-hidden text-[11px] font-bold">
@@ -1322,10 +1436,20 @@ export function PharmacyPosView({
                 </button>
               </div>
               <div className="flex items-center gap-2">
+                {isOwner && canWrite && !officePosUnlocked && (
+                  <button
+                    type="button"
+                    onClick={() => setEditModalSale(receiptSale)}
+                    className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-semibold text-emerald-800 bg-emerald-50 border border-emerald-200 rounded-lg hover:bg-emerald-100"
+                  >
+                    <Edit3 className="w-3.5 h-3.5" />
+                    Edit
+                  </button>
+                )}
                 <button
                   type="button"
                   onClick={() =>
-                    downloadSaleReceiptPdf(receiptSale, tenant, settings, receiptSale.customerPhone)
+                    downloadSaleReceiptPdf(receiptSale, tenant, settings, receiptSale.customerPhone, activeVer)
                   }
                   className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-slate-700 dark:text-slate-200 bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-lg hover:bg-slate-50"
                 >
@@ -1338,7 +1462,7 @@ export function PharmacyPosView({
                     printThermalReceiptElement(
                       receiptRef.current,
                       paperWidth,
-                      `Receipt ${receiptSale.receiptNumber}`
+                      `Receipt ${displayReceiptNo}`
                     )
                   }
                   className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-semibold text-white bg-[#132B67] hover:bg-[#0F2557] rounded-lg"
@@ -1351,14 +1475,15 @@ export function PharmacyPosView({
 
             <div className="p-5 bg-slate-100 dark:bg-slate-950 flex justify-center max-h-[65vh] overflow-y-auto">
               <ThermalReceipt
-                data={buildThermalData(receiptSale)}
+                data={buildThermalData(receiptSale, activeVer)}
                 paperWidth={paperWidth}
                 containerRef={receiptRef}
               />
             </div>
           </div>
         </div>
-      )}
+        );
+      })()}
     </div>
   );
 }

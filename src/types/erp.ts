@@ -786,10 +786,42 @@ export interface SalePaymentRecord {
 
 export type VatMode = 'none' | 'exclusive' | 'inclusive';
 
+export interface SaleReceiptVersion {
+  version: number;
+  receiptNumber: string;
+  status: 'current' | 'superseded';
+  issuedAtIso: string;
+  issuedByUid: string;
+  issuedByName: string;
+  editReason?: string;
+  customerName: string;
+  customerPhone?: string;
+  items: LineItem[];
+  itemsDescription?: string;
+  subtotal: number;
+  discount: number;
+  vatEnabled?: boolean;
+  vatMode?: VatMode;
+  vatRate?: number;
+  vatAmount?: number;
+  totalAmount: number;
+  amountPaid: number;
+  balanceDue: number;
+  paymentMethod: PaymentMethod;
+  statusAtIssue: SaleStatus;
+  notes?: string;
+}
+
 export interface Sale {
   id: string;
   tenantId: string;
   receiptNumber: string;
+  /** Immutable reference to the original v1 receipt number when revised. */
+  originalReceiptNumber?: string;
+  /** Current receipt version (1 for original, increments on each authorized edit). */
+  receiptVersion?: number;
+  /** Versioned snapshots; prior versions are marked 'superseded', latest is 'current'. */
+  receiptVersions?: SaleReceiptVersion[];
   orderId?: string;
   invoiceId?: string;
   customerId: string;
@@ -822,6 +854,8 @@ export interface Sale {
   notes: string;
   saleDate: string;
   lastEditedBy?: string;
+  lastEditedByUid?: string;
+  lastEditedAtIso?: string;
   lastEditedReason?: string;
   sourceRecordId?: string;
   reviewFlags?: string[];

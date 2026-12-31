@@ -2958,6 +2958,7 @@ export default function App() {
                     followUps={followUps}
                     dosageFollowUps={dosageFollowUps}
                     noPurchaseFollowUps={noPurchaseFollowUps}
+                    employees={employees}
                     smsConfig={smsConfig}
                     canManageFollowUps={
                       !isSubscriptionExpired &&
@@ -3416,6 +3417,8 @@ export default function App() {
                     productCosts={productCostsMap}
                     customers={customers}
                     sales={sales}
+                    debts={debts}
+                    saleFinancials={saleFinancials}
                     canWrite={
                       !isSubscriptionExpired &&
                       (canViewAdminFinancials ||

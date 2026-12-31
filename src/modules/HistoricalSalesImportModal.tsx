@@ -13,6 +13,7 @@ import {
   X,
 } from 'lucide-react';
 import { createImportBatchRecord, recordSale } from '../lib/firestoreService';
+import { formatUserError } from '../lib/firebase';
 import { formatMoney } from '../lib/format';
 import {
   exportHistoricalImportReportExcel,
@@ -186,7 +187,7 @@ export const HistoricalSalesImportModal: React.FC<HistoricalSalesImportModalProp
         succeededRows.push(row);
       } catch (err) {
         errors.push(
-          `Row ${row.rowNumber} (${row.receiptNumber}): ${err instanceof Error ? err.message : 'Write failed'}`
+          `Row ${row.rowNumber} (${row.receiptNumber}): ${formatUserError(err, 'Write failed')}`
         );
       }
       setProgress({ done: i + 1, total: actionable.length });

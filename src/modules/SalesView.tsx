@@ -34,9 +34,11 @@ import {
   updateSaleStatus,
 } from '../lib/firestoreService';
 import { formatMoney, todayIsoDate } from '../lib/format';
+import { formatUserError } from '../lib/firebase';
 import { REVIEW_FLAG_LABELS, type HistoricalReviewFlag } from '../lib/historicalSalesImporter';
 import { downloadSaleReceiptPdf } from '../lib/pdfReceipt';
 import { ThermalReceipt, printThermalReceiptElement } from '../components/ThermalReceipt';
+import { EditSaleModal } from '../components/EditSaleModal';
 import { OFFICIAL_2026_REFERENCE } from '../lib/reconciliationEngine';
 import { calculateVat, NON_TRA_RECEIPT_DISCLAIMER_EN } from '../lib/vatEngine';
 import { ErpEmptyState, ErpPageHero, ErpStatCard, ErpTablePagination } from '../components/ErpUi';
@@ -55,6 +57,7 @@ import {
   type ProductCost,
   type Sale,
   type SaleFinancial,
+  type SaleReceiptVersion,
   type SaleStatus,
   type Tenant,
   type TenantSettings,
@@ -154,8 +157,10 @@ export const SalesView: React.FC<SalesViewProps> = ({
   const [saving, setSaving] = useState(false);
   const [feedback, setFeedback] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
 
-  // Open Transaction Detail / Receipt modal
+  // Open Transaction Detail / Receipt modal & Full POS-style Sale Editor
   const [selectedSale, setSelectedSale] = useState<Sale | null>(null);
+  const [selectedReceiptVersion, setSelectedReceiptVersion] = useState<number | null>(null);
+  const [editModalSale, setEditModalSale] = useState<Sale | null>(null);
   const [addPayAmount, setAddPayAmount] = useState('');
   const [addPayMethod, setAddPayMethod] = useState<PaymentMethod>('cash');
   const [addPayRef, setAddPayRef] = useState('');
@@ -261,13 +266,31 @@ export const SalesView: React.FC<SalesViewProps> = ({
       if (q) {
         const cust = s.customerId ? customersById[s.customerId] : undefined;
         const hitReceipt = s.receiptNumber.toLowerCase().includes(q);
+        const hitOrigReceipt = (s.originalReceiptNumber || '').toLowerCase().includes(q);
+        const hitTxnId = s.id.toLowerCase().includes(q);
         const hitCust = s.customerName.toLowerCase().includes(q);
         const hitPhone = (s.customerPhone || cust?.phone || '').toLowerCase().includes(q);
         const hitLocation = (s.customerLocation || cust?.address || '').toLowerCase().includes(q);
+        const hitEmployee =
+          (s.soldByName || '').toLowerCase().includes(q) ||
+          (s.posOperatorName || '').toLowerCase().includes(q);
         const hitDesc = (s.itemsDescription || '').toLowerCase().includes(q);
         const hitSource = (s.sourceRecordId || '').toLowerCase().includes(q);
         const hitItem = s.items.some((i) => i.name.toLowerCase().includes(q));
-        if (!hitReceipt && !hitCust && !hitPhone && !hitLocation && !hitDesc && !hitSource && !hitItem) return false;
+        if (
+          !hitReceipt &&
+          !hitOrigReceipt &&
+          !hitTxnId &&
+          !hitCust &&
+          !hitPhone &&
+          !hitLocation &&
+          !hitEmployee &&
+          !hitDesc &&
+          !hitSource &&
+          !hitItem
+        ) {
+          return false;
+        }
       }
       return true;
     });
@@ -355,7 +378,7 @@ export const SalesView: React.FC<SalesViewProps> = ({
       setSelectedSale({ ...sale, status: nextStatus });
       await onRefresh();
     } catch (err) {
-      setFeedback({ type: 'err', text: err instanceof Error ? err.message : 'Status update failed.' });
+      setFeedback({ type: 'err', text: formatUserError(err, 'Status update failed.') });
     } finally {
       setSaving(false);
     }
@@ -411,44 +434,23 @@ export const SalesView: React.FC<SalesViewProps> = ({
         },
         {
           productsMap,
+          customersMap: customersById,
           saleFinancial: fin,
           linkedDebt,
           isOwnerOrAdmin: isOwner,
         }
       );
-      const nextSubtotal = cleanItems.reduce((s, i) => s + i.qty * i.unitPrice, 0);
-      const nextVat = calculateVat(Math.max(0, nextSubtotal - discountVal), editVatMode, 18);
-      setSelectedSale({
-        ...selectedSale,
-        customerName: editCustomerName.trim() || selectedSale.customerName,
-        customerPhone: editCustomerPhone.trim(),
-        customerLocation: editCustomerLocation.trim(),
-        saleDate: editSaleDate || selectedSale.saleDate,
-        items: cleanItems,
-        subtotal: nextSubtotal,
-        discount: discountVal,
-        vatEnabled: nextVat.vatEnabled,
-        vatMode: nextVat.vatMode,
-        vatRate: nextVat.vatRate,
-        vatAmount: nextVat.vatAmount,
-        directCost: directCostVal,
-        totalAmount: updated.totalAmount,
-        amountPaid: Math.min(updated.totalAmount, paidVal),
-        balanceDue: updated.balanceDue,
-        paymentMethod: editPaymentMethod,
-        paymentStatus: updated.paymentStatus,
-        status: editStatus,
-        notes: editSaleNotes.trim(),
-        fulfilmentType: editFulfilmentType,
-        deliveryInfo: editDeliveryInfo.trim(),
-        lastEditedReason: editReason.trim(),
-      });
+      setSelectedSale(updated.sale);
+      setSelectedReceiptVersion(null);
       setEditingSale(false);
       setEditReason('');
-      setFeedback({ type: 'ok', text: `Updated sale ${selectedSale.receiptNumber} and recorded immutable audit trail.` });
+      setFeedback({
+        type: 'ok',
+        text: `Updated sale — Issued ${updated.receiptNumber} (v${updated.receiptVersion}) and archived prior receipt as superseded.`,
+      });
       await onRefresh();
     } catch (err) {
-      setFeedback({ type: 'err', text: err instanceof Error ? err.message : 'Failed to update sale.' });
+      setFeedback({ type: 'err', text: formatUserError(err, 'Failed to update sale.') });
     } finally {
       setSaving(false);
     }
@@ -475,7 +477,7 @@ export const SalesView: React.FC<SalesViewProps> = ({
       setFeedback({ type: 'ok', text: `Marked ${sale.receiptNumber} as reviewed.` });
       await onRefresh();
     } catch (err) {
-      setFeedback({ type: 'err', text: err instanceof Error ? err.message : 'Failed to clear review flags.' });
+      setFeedback({ type: 'err', text: formatUserError(err, 'Failed to clear review flags.') });
     } finally {
       setSaving(false);
     }
@@ -1145,19 +1147,33 @@ export const SalesView: React.FC<SalesViewProps> = ({
                           </td>
                         )}
                         <td className="px-4 py-3 text-right whitespace-nowrap">
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setSelectedSale(s);
-                              setPrintMode(false);
-                              setEditingSale(false);
-                              setShowCancelConfirm(false);
-                            }}
-                            className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-semibold text-[#132B67] dark:text-sky-400 bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 rounded-lg"
-                          >
-                            <Eye className="w-3.5 h-3.5" />
-                            Open
-                          </button>
+                          <div className="inline-flex items-center gap-1.5 justify-end">
+                            {isOwner && canWrite && (
+                              <button
+                                type="button"
+                                onClick={() => setEditModalSale(s)}
+                                className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-semibold text-emerald-800 dark:text-emerald-300 bg-emerald-50 dark:bg-emerald-950/50 border border-emerald-200 dark:border-emerald-800 hover:bg-emerald-100 rounded-lg"
+                                title="Edit sale, items, customer, or payments"
+                              >
+                                <Edit3 className="w-3.5 h-3.5" />
+                                Edit
+                              </button>
+                            )}
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setSelectedSale(s);
+                                setSelectedReceiptVersion(null);
+                                setPrintMode(false);
+                                setEditingSale(false);
+                                setShowCancelConfirm(false);
+                              }}
+                              className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-semibold text-[#132B67] dark:text-sky-400 bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 rounded-lg"
+                            >
+                              <Eye className="w-3.5 h-3.5" />
+                              Open
+                            </button>
+                          </div>
                         </td>
                       </tr>
                     );
@@ -1209,21 +1225,91 @@ export const SalesView: React.FC<SalesViewProps> = ({
         />
       )}
 
+      {/* FULL POS-STYLE SALE EDITOR MODAL (Works on ALL Sales: New, Historical, Paid, Partial, Unpaid, Debt-Linked, Cancelled) */}
+      {editModalSale && isOwner && (
+        <EditSaleModal
+          tenant={tenant}
+          sale={editModalSale}
+          products={products}
+          productCosts={Object.fromEntries(productCosts.map((c) => [c.productId, c.buyingPrice]))}
+          customers={customers}
+          linkedDebt={debts.find((d) => d.saleId === editModalSale.id) || null}
+          saleFinancial={saleFinMap[editModalSale.id] || null}
+          isOwnerOrAdmin={isOwner}
+          onClose={() => setEditModalSale(null)}
+          onSaved={async (updatedSale) => {
+            setEditModalSale(null);
+            setSelectedSale(updatedSale);
+            setSelectedReceiptVersion(null);
+            setEditingSale(false);
+            setFeedback({
+              type: 'ok',
+              text: `Sale updated — Issued revised receipt ${updatedSale.receiptNumber} (v${updatedSale.receiptVersion || 2}). Previous receipt archived as Superseded.`,
+            });
+            await onRefresh();
+          }}
+        />
+      )}
+
       {/* OPEN SALE DETAIL & CLEAN CUSTOMER RECEIPT MODAL */}
-      {selectedSale && (
+      {selectedSale && (() => {
+        const versions: SaleReceiptVersion[] = Array.isArray(selectedSale.receiptVersions)
+          ? selectedSale.receiptVersions
+          : [];
+        const activeVersionObj: SaleReceiptVersion | null =
+          selectedReceiptVersion !== null
+            ? versions.find((v) => v.version === selectedReceiptVersion) || null
+            : null;
+        const displayReceiptNumber = activeVersionObj?.receiptNumber || selectedSale.receiptNumber;
+        const displayVersion = activeVersionObj?.version ?? selectedSale.receiptVersion ?? 1;
+        const displayVersionStatus: 'current' | 'superseded' =
+          activeVersionObj?.status || 'current';
+        const displayItems = activeVersionObj?.items || selectedSale.items;
+        const displayIsHistAgg =
+          Boolean(activeVersionObj?.itemsDescription || selectedSale.itemsDescription) &&
+          displayItems.length <= 1 &&
+          displayItems[0]?.sku === 'HIST';
+
+        return (
         <div className="fixed inset-0 z-50 bg-slate-900/60 flex items-center justify-center p-4 overflow-y-auto">
           <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-2xl max-w-2xl w-full max-h-[92vh] overflow-y-auto shadow-xl animate-modal-in">
             <div className="px-5 py-4 border-b border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-2 no-print">
               <div>
-                <h2 className="text-base font-bold text-slate-900 dark:text-white font-mono-num">
-                  Receipt {selectedSale.receiptNumber}
-                </h2>
+                <div className="flex items-center gap-2 flex-wrap">
+                  <h2 className="text-base font-bold text-slate-900 dark:text-white font-mono-num">
+                    Receipt {displayReceiptNumber}
+                  </h2>
+                  {displayVersion > 1 && (
+                    <span
+                      className={`px-2 py-0.5 rounded text-[10px] font-bold uppercase ${
+                        displayVersionStatus === 'superseded'
+                          ? 'bg-amber-100 text-amber-800'
+                          : 'bg-emerald-100 text-emerald-800'
+                      }`}
+                    >
+                      v{displayVersion} · {displayVersionStatus === 'superseded' ? 'Superseded' : 'Latest'}
+                    </span>
+                  )}
+                </div>
                 <p className="text-xs text-slate-500">
                   {selectedSale.saleDate} · Recorded by {selectedSale.soldByName}
+                  {selectedSale.originalReceiptNumber && selectedSale.originalReceiptNumber !== displayReceiptNumber
+                    ? ` · Orig Ref: ${selectedSale.originalReceiptNumber}`
+                    : ''}
                   {selectedSale.sourceRecordId ? ` · Source ID: ${selectedSale.sourceRecordId}` : ''}
                 </p>
               </div>
               <div className="flex flex-wrap items-center gap-2">
+                {isOwner && canWrite && (
+                  <button
+                    type="button"
+                    onClick={() => setEditModalSale(selectedSale)}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-emerald-800 bg-emerald-50 border border-emerald-200 hover:bg-emerald-100 rounded-lg"
+                  >
+                    <Edit3 className="w-3.5 h-3.5" />
+                    Edit Sale
+                  </button>
+                )}
                 <select
                   value={printLayout === 'thermal58' ? 'thermal58' : 'thermal80'}
                   onChange={(e) => setPrintLayout(e.target.value as 'a4' | 'thermal80' | 'thermal58')}
@@ -1240,7 +1326,8 @@ export const SalesView: React.FC<SalesViewProps> = ({
                       selectedSale,
                       tenant,
                       settings,
-                      selectedSale.customerPhone || selectedCustomer?.phone
+                      selectedSale.customerPhone || selectedCustomer?.phone,
+                      activeVersionObj
                     )
                   }
                   className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-[#132B67] dark:text-sky-300 bg-sky-50 dark:bg-sky-950/40 border border-sky-200 dark:border-sky-800 hover:bg-sky-100 rounded-lg"
@@ -1255,7 +1342,7 @@ export const SalesView: React.FC<SalesViewProps> = ({
                     printThermalReceiptElement(
                       el,
                       printLayout === 'thermal58' ? '58mm' : '80mm',
-                      `Receipt ${selectedSale.receiptNumber}`
+                      `Receipt ${displayReceiptNumber}`
                     );
                   }}
                   className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-white bg-[#132B67] hover:bg-[#0F2557] rounded-lg"
@@ -1263,20 +1350,83 @@ export const SalesView: React.FC<SalesViewProps> = ({
                   <Printer className="w-3.5 h-3.5" />
                   Print Thermal
                 </button>
-                <button type="button" onClick={() => setSelectedSale(null)} className="text-slate-400 hover:text-slate-700">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSelectedSale(null);
+                    setSelectedReceiptVersion(null);
+                  }}
+                  className="text-slate-400 hover:text-slate-700"
+                >
                   <X className="w-5 h-5" />
                 </button>
               </div>
             </div>
 
             <div className="p-5 space-y-5">
+              {/* Receipt Version History Switcher (Supersede old versions without losing audit trail) */}
+              {versions.length > 0 && (
+                <div className="no-print rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800/50 p-3 space-y-2">
+                  <div className="flex items-center justify-between gap-2 text-xs font-bold text-slate-700 dark:text-slate-200">
+                    <span>Receipt Version History ({versions.length} version{versions.length === 1 ? '' : 's'})</span>
+                    <span className="text-[11px] font-normal text-slate-500">
+                      Original Ref: {selectedSale.originalReceiptNumber || selectedSale.receiptNumber}
+                    </span>
+                  </div>
+                  <div className="flex flex-wrap gap-1.5">
+                    {versions.map((ver) => {
+                      const isSelected =
+                        (selectedReceiptVersion === null && ver.status === 'current') ||
+                        selectedReceiptVersion === ver.version;
+                      return (
+                        <button
+                          key={ver.version}
+                          type="button"
+                          onClick={() =>
+                            setSelectedReceiptVersion(ver.status === 'current' ? null : ver.version)
+                          }
+                          className={`px-2.5 py-1 rounded-lg text-[11px] font-semibold border transition ${
+                            isSelected
+                              ? ver.status === 'current'
+                                ? 'bg-emerald-700 text-white border-emerald-700'
+                                : 'bg-amber-700 text-white border-amber-700'
+                              : 'bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-300 border-slate-300 dark:border-slate-700 hover:bg-slate-100'
+                          }`}
+                        >
+                          v{ver.version} ({ver.status === 'current' ? 'Current' : 'Superseded'}) · {ver.receiptNumber}
+                        </button>
+                      );
+                    })}
+                  </div>
+                  {activeVersionObj?.editReason && (
+                    <div className="text-[11px] text-slate-600 dark:text-slate-300">
+                      <strong>Edit Note:</strong> {activeVersionObj.editReason} (by {activeVersionObj.issuedByName})
+                    </div>
+                  )}
+                </div>
+              )}
+
               {/* Standardized EFD-Style Thermal Receipt (STRICTLY CUSTOMER-SAFE: NEVER shows buying prices, cost, or profit) */}
               <div id="sales-view-thermal-receipt-body" className="flex justify-center py-2 bg-slate-50 dark:bg-slate-950/60 rounded-xl border border-slate-200 dark:border-slate-800">
                 <ThermalReceipt
                   paperWidth={printLayout === 'thermal58' ? '58mm' : '80mm'}
                   data={{
-                    receiptNumber: selectedSale.receiptNumber,
-                    documentTitle: 'SALES RECEIPT',
+                    receiptNumber: displayReceiptNumber,
+                    originalReceiptNumber: selectedSale.originalReceiptNumber || selectedSale.receiptNumber,
+                    receiptVersion: displayVersion,
+                    versionStatus: displayVersionStatus,
+                    editedByName:
+                      activeVersionObj && activeVersionObj.version > 1
+                        ? activeVersionObj.issuedByName
+                        : selectedSale.lastEditedBy,
+                    editedAtIso:
+                      activeVersionObj && activeVersionObj.version > 1
+                        ? activeVersionObj.issuedAtIso
+                        : selectedSale.lastEditedAtIso,
+                    editReason: activeVersionObj?.editReason || selectedSale.lastEditedReason,
+                    transactionId: selectedSale.id,
+                    documentTitle:
+                      displayVersion > 1 ? `REVISED RECEIPT (REV #${displayVersion})` : 'SALES RECEIPT',
                     dateTime: selectedSale.saleDate,
                     businessName: tenant.name,
                     businessTagline: tenant.tagline,
@@ -1285,30 +1435,35 @@ export const SalesView: React.FC<SalesViewProps> = ({
                     businessEmail: tenant.email,
                     businessLogoUrl: tenant.logoUrl,
                     currency: cur,
-                    customerName: selectedSale.customerName,
-                    customerPhone: selectedSale.customerPhone || selectedCustomer?.phone,
+                    customerName: activeVersionObj?.customerName || selectedSale.customerName,
+                    customerPhone:
+                      activeVersionObj?.customerPhone ||
+                      selectedSale.customerPhone ||
+                      selectedCustomer?.phone,
                     customerAddress: selectedSale.customerLocation || selectedCustomer?.address,
                     cashierName: selectedSale.soldByName,
-                    paymentMethod: selectedSale.paymentMethod,
-                    items: isHistoricalAggregateSale
+                    paymentMethod: activeVersionObj?.paymentMethod || selectedSale.paymentMethod,
+                    items: displayIsHistAgg
                       ? []
-                      : selectedSale.items.map((item) => ({
+                      : displayItems.map((item) => ({
                           name: item.name,
                           qty: item.qty,
                           unitPrice: item.unitPrice,
                           total: item.total,
                         })),
-                    itemsDescription: isHistoricalAggregateSale ? selectedSale.itemsDescription : undefined,
-                    subtotal: selectedSale.subtotal,
-                    discount: selectedSale.discount,
-                    vatEnabled: selectedSale.vatEnabled,
-                    vatMode: selectedSale.vatMode,
-                    vatRate: selectedSale.vatRate,
-                    vatAmount: selectedSale.vatAmount,
-                    totalAmount: selectedSale.totalAmount,
-                    amountPaid: selectedSale.amountPaid,
-                    balanceDue: selectedSale.balanceDue,
-                    notes: selectedSale.notes,
+                    itemsDescription: displayIsHistAgg
+                      ? activeVersionObj?.itemsDescription || selectedSale.itemsDescription
+                      : undefined,
+                    subtotal: activeVersionObj?.subtotal ?? selectedSale.subtotal,
+                    discount: activeVersionObj?.discount ?? selectedSale.discount,
+                    vatEnabled: activeVersionObj?.vatEnabled ?? selectedSale.vatEnabled,
+                    vatMode: activeVersionObj?.vatMode ?? selectedSale.vatMode,
+                    vatRate: activeVersionObj?.vatRate ?? selectedSale.vatRate,
+                    vatAmount: activeVersionObj?.vatAmount ?? selectedSale.vatAmount,
+                    totalAmount: activeVersionObj?.totalAmount ?? selectedSale.totalAmount,
+                    amountPaid: activeVersionObj?.amountPaid ?? selectedSale.amountPaid,
+                    balanceDue: activeVersionObj?.balanceDue ?? selectedSale.balanceDue,
+                    notes: activeVersionObj?.notes ?? selectedSale.notes,
                     footerMessage: settings?.receiptFooter,
                   }}
                 />
@@ -1893,7 +2048,8 @@ export const SalesView: React.FC<SalesViewProps> = ({
             </div>
           </div>
         </div>
-      )}
+        );
+      })()}
     </div>
   );
 };
