@@ -53,6 +53,9 @@ interface SubscriptionViewProps {
   tickets: SupportTicket[];
   isOwner: boolean;
   isExpired: boolean;
+  ownedShopsCount?: number;
+  onOpenMultiShopBilling?: () => void;
+  onOpenAddShop?: () => void;
   onRefresh: () => Promise<void>;
 }
 
@@ -64,6 +67,9 @@ export function SubscriptionView({
   tickets,
   isOwner,
   isExpired,
+  ownedShopsCount = 1,
+  onOpenMultiShopBilling,
+  onOpenAddShop,
   onRefresh,
 }: SubscriptionViewProps) {
   const [activeTab, setActiveTab] = useState<'plans' | 'pay' | 'history' | 'support'>('plans');
@@ -221,16 +227,66 @@ export function SubscriptionView({
           </div>
         }
         actions={
-          <button
-            type="button"
-            onClick={() => setActiveTab('pay')}
-            className="erp-btn-hero-primary"
-          >
-            <CreditCard className="w-4 h-4" />
-            Pay & Renew
-          </button>
+          <div className="flex flex-wrap items-center gap-2">
+            {isOwner && onOpenMultiShopBilling && (
+              <button
+                type="button"
+                onClick={onOpenMultiShopBilling}
+                className="px-3.5 py-2 rounded-xl bg-white/15 hover:bg-white/25 text-white text-xs font-bold inline-flex items-center gap-1.5 transition"
+              >
+                <Building2 className="w-4 h-4" />
+                {ownedShopsCount > 1
+                  ? `Combined Billing (${ownedShopsCount} Shops)`
+                  : 'All Shops Billing'}
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => setActiveTab('pay')}
+              className="erp-btn-hero-primary"
+            >
+              <CreditCard className="w-4 h-4" />
+              Pay & Renew This Shop
+            </button>
+          </div>
         }
       />
+
+      {isOwner && (
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 p-4 rounded-2xl bg-slate-900 text-white text-xs">
+          <div className="space-y-0.5">
+            <div className="font-bold text-sm">
+              Per-Shop Subscription Policy — {tenant.name}
+            </div>
+            <div className="text-slate-300">
+              Standard rates apply per shop: <strong>1 Month TZS 49,900</strong> · <strong>3 Months TZS 119,000</strong> · <strong>6 Months TZS 249,000</strong> · <strong>1 Year TZS 499,000</strong>.
+              {tenant.subscriptionDiscountAmount && tenant.subscriptionDiscountAmount > 0
+                ? ` Authorized System Admin discount on this shop: -${formatMoney(tenant.subscriptionDiscountAmount, tenant.currency || 'TZS')}.`
+                : ''}
+            </div>
+          </div>
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            {onOpenMultiShopBilling && (
+              <button
+                type="button"
+                onClick={onOpenMultiShopBilling}
+                className="px-3 py-1.5 rounded-lg bg-white text-slate-900 font-bold hover:bg-slate-100 transition"
+              >
+                Pay Multiple Shops Together
+              </button>
+            )}
+            {onOpenAddShop && (
+              <button
+                type="button"
+                onClick={onOpenAddShop}
+                className="px-3 py-1.5 rounded-lg bg-white/15 text-white font-semibold hover:bg-white/25 transition"
+              >
+                + Add Another Shop
+              </button>
+            )}
+          </div>
+        </div>
+      )}
 
       {isExpired ? (
         <div className="flex items-start gap-2.5 p-4 rounded-2xl bg-amber-50 dark:bg-amber-950/50 border border-amber-200 dark:border-amber-800 text-xs text-amber-900 dark:text-amber-200">

@@ -45,16 +45,22 @@ service cloud.firestore {
       return isVerified() && isAdminUid();
     }
 
-    function isTenantOwner(tenantId) {
-      return isVerified()
-        && exists(/databases/$(database)/documents/tenants/$(tenantId))
+    function isTenantOwnerUid(tenantId) {
+      return exists(/databases/$(database)/documents/tenants/$(tenantId))
         && get(/databases/$(database)/documents/tenants/$(tenantId)).data.get('ownerId', '') == request.auth.uid;
     }
 
-    function isActiveEmployee(tenantId) {
-      return isVerified()
-        && exists(/databases/$(database)/documents/tenants/$(tenantId)/employees/$(request.auth.uid))
+    function isTenantOwner(tenantId) {
+      return isVerified() && isTenantOwnerUid(tenantId);
+    }
+
+    function isActiveEmployeeUid(tenantId) {
+      return exists(/databases/$(database)/documents/tenants/$(tenantId)/employees/$(request.auth.uid))
         && get(/databases/$(database)/documents/tenants/$(tenantId)/employees/$(request.auth.uid)).data.get('isActive', false) == true;
+    }
+
+    function isActiveEmployee(tenantId) {
+      return isVerified() && isActiveEmployeeUid(tenantId);
     }
 
     function isActiveEmployeeAfter(tenantId) {
@@ -64,11 +70,11 @@ service cloud.firestore {
     }
 
     function isTenantMember(tenantId) {
-      return isTenantOwner(tenantId) || isActiveEmployee(tenantId);
+      return isVerified() && (isTenantOwnerUid(tenantId) || isActiveEmployeeUid(tenantId));
     }
 
     function canTenantRead(tenantId) {
-      return isTenantMember(tenantId) || isAdmin();
+      return isVerified() && (isTenantOwnerUid(tenantId) || isActiveEmployeeUid(tenantId) || isAdminUid());
     }
 
     function empHasPerm(emp, permField) {
@@ -99,10 +105,11 @@ service cloud.firestore {
     }
 
     function hasStaffPermission(tenantId, permField) {
-      return isTenantOwner(tenantId)
-        || (isVerified()
-            && exists(/databases/$(database)/documents/tenants/$(tenantId)/employees/$(request.auth.uid))
-            && empHasPerm(get(/databases/$(database)/documents/tenants/$(tenantId)/employees/$(request.auth.uid)).data, permField));
+      return isVerified() && (
+        isTenantOwnerUid(tenantId)
+        || (exists(/databases/$(database)/documents/tenants/$(tenantId)/employees/$(request.auth.uid))
+            && empHasPerm(get(/databases/$(database)/documents/tenants/$(tenantId)/employees/$(request.auth.uid)).data, permField))
+      );
     }
 
     function tenantSubActive(t) {
@@ -163,8 +170,10 @@ service cloud.firestore {
     }
 
     function canOwnerDelete(tenantId, docId) {
-      return isValidId(tenantId) && isValidId(docId)
-        && (isActiveTenantOwner(tenantId) || isAdmin());
+      return isVerified() && isValidId(tenantId) && isValidId(docId)
+        && ((exists(/databases/$(database)/documents/tenants/$(tenantId))
+            && tenantDocIsActiveOwner(get(/databases/$(database)/documents/tenants/$(tenantId)).data))
+          || isAdminUid());
     }
 
     function hasKeys(data, req, opt) {
@@ -221,8 +230,7 @@ service cloud.firestore {
           || (
             !(existing().status in ['completed', 'cancelled'])
             && (
-              ((hasStaffPermission(tenantId, 'canManageOrders') || hasStaffPermission(tenantId, 'canManageSales'))
-                && hasActiveSubscription(tenantId)
+              (canTenantWrite2(tenantId, 'canManageOrders', 'canManageSales')
                 && (!(incoming().status in ['ready_pickup', 'ready_delivery', 'completed']) || canDispenseOrder(incoming()))
                 && chg.hasOnly([
                   'status', 'amountPaid', 'paymentStatus', 'prescriptionStatus',
@@ -241,6 +249,8 @@ service cloud.firestore {
 
     function canUpdateUserDoc(userId) {
       let chg = incoming().diff(existing()).affectedKeys();
+      let prevT = existing().get('authorizedTenantIds', []);
+      let nextT = incoming().get('authorizedTenantIds', []);
       return isVerified()
         && isValidId(userId)
         && incoming().updatedAt == request.time
@@ -248,7 +258,7 @@ service cloud.firestore {
         && unchangedIfPresent('createdAt')
         && okStr(chg, 'displayName', 0, 120)
         && okStr(chg, 'phone', 0, 40)
-        && (!('authorizedTenantIds' in chg) || isOptStringList(incoming(), 'authorizedTenantIds', 20))
+        && (!('authorizedTenantIds' in chg) || isOptStringList(incoming(), 'authorizedTenantIds', 50))
         && (
           (
             isAdmin()
@@ -266,6 +276,15 @@ service cloud.firestore {
             )
             && chg.hasOnly(['role', 'tenantId', 'authorizedTenantIds', 'updatedAt'])
           )
+          || (
+            chg.hasOnly(['authorizedTenantIds', 'updatedAt'])
+            && nextT is list
+            && nextT.size() <= 50
+            && nextT.size() == prevT.size() + 1
+            && nextT.hasAll(prevT)
+            && isTenantOwnerUid(nextT[nextT.size() - 1])
+            && exists(/databases/$(database)/documents/tenants/$(nextT[nextT.size() - 1])/employees/$(userId))
+          )
         );
     }
 
@@ -280,6 +299,8 @@ service cloud.firestore {
         && (!('ownerId' in chg) || isValidId(incoming().ownerId))
         && (!('enabledModules' in chg) || isOptStringList(incoming(), 'enabledModules', 32))
         && okEnum(chg, 'subscriptionStatus', ['trial', 'active', 'expired', 'suspended'])
+        && okEnum(chg, 'shopStatus', ['active', 'inactive', 'archived'])
+        && okStr(chg, 'archivedAtIso', 0, 48)
         && (
           isAdmin()
           || (
@@ -297,7 +318,7 @@ service cloud.firestore {
               'email', 'website', 'address', 'region', 'district', 'openingHours',
               'fulfilmentMethod', 'showContactPublicly', 'servicesOffered',
               'enabledModules', 'departments', 'branches', 'registrationNumber',
-              'currency', 'logoUrl', 'isPublicStorefront', 'updatedAt'
+              'currency', 'logoUrl', 'isPublicStorefront', 'shopStatus', 'archivedAtIso', 'updatedAt'
             ])
           )
         );
@@ -317,8 +338,8 @@ service cloud.firestore {
             isActiveTenantOwner(tenantId)
             && unchangedIfPresent('inviteId')
             && chg.hasOnly([
-              'fullName', 'role', 'branchName', 'canViewDashboard', 'canManageSales', 'canManageOrders',
-              'canManageMarketplace', 'canManageInventory', 'canManageExpenses',
+              'fullName', 'role', 'branchName', 'canViewDashboard', 'canManageSales', 'canEditSales', 'canManageOrders',
+              'canManageMarketplace', 'canManageInventory', 'canTransferStock', 'canViewBuyingCosts', 'canManageExpenses',
               'canManageCustomers', 'canManageSms', 'canManageFollowUps',
               'canManageDebts', 'canManageSavings', 'canManageSuppliers', 'canViewReports',
               'canManageTeam', 'canViewAuditTrail', 'canManageSettings',
@@ -626,7 +647,7 @@ service cloud.firestore {
         && isValidString(data.phone, 0, 40)
         && data.role in ['super_admin', 'shop_owner', 'shop_staff', 'customer']
         && (data.tenantId == '' || isValidId(data.tenantId))
-        && isOptStringList(data, 'authorizedTenantIds', 20)
+        && isOptStringList(data, 'authorizedTenantIds', 50)
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
     }
@@ -735,7 +756,7 @@ service cloud.firestore {
     }
 
     function isValidTenant(data) {
-      return hasKeys(data, ['name', 'businessType', 'ownerId', 'ownerName', 'phone', 'address', 'currency', 'logoUrl', 'isPublicStorefront', 'subscriptionPlanId', 'subscriptionPlanName', 'subscriptionStatus', 'subscriptionStartAt', 'subscriptionExpiresAt', 'createdAt', 'updatedAt'], ['tagline', 'ownerEmail', 'whatsappPhone', 'email', 'website', 'region', 'district', 'openingHours', 'fulfilmentMethod', 'showContactPublicly', 'servicesOffered', 'isVerified', 'maxStaffAccounts', 'enabledModules', 'departments', 'branches', 'registrationNumber', 'nextPaymentDueAt'])
+      return hasKeys(data, ['name', 'businessType', 'ownerId', 'ownerName', 'phone', 'address', 'currency', 'logoUrl', 'isPublicStorefront', 'subscriptionPlanId', 'subscriptionPlanName', 'subscriptionStatus', 'subscriptionStartAt', 'subscriptionExpiresAt', 'createdAt', 'updatedAt'], ['tagline', 'ownerEmail', 'whatsappPhone', 'email', 'website', 'region', 'district', 'openingHours', 'fulfilmentMethod', 'showContactPublicly', 'servicesOffered', 'isVerified', 'maxStaffAccounts', 'enabledModules', 'departments', 'branches', 'registrationNumber', 'nextPaymentDueAt', 'shopStatus', 'archivedAtIso', 'subscriptionDiscountAmount', 'subscriptionDiscountNote', 'subscriptionPriceOverride'])
         && isValidString(data.name, 2, 120)
         && data.businessType in [
           'fertility_care', 'pharmacy', 'supplement_shop', 'agro_input', 'general_retail',
@@ -793,32 +814,17 @@ service cloud.firestore {
     }
 
     function hasValidStaffPermissions(data) {
-      return isOptBool(data, 'canViewDashboard')
-        && data.canManageSales is bool
-        && isOptBool(data, 'canManageOrders')
-        && isOptBool(data, 'canManageMarketplace')
+      return data.canManageSales is bool
         && data.canManageInventory is bool
         && data.canManageExpenses is bool
         && data.canManageCustomers is bool
-        && isOptBool(data, 'canManageSms')
-        && isOptBool(data, 'canManageFollowUps')
         && data.canManageDebts is bool
-        && isOptBool(data, 'canManageSavings')
-        && isOptBool(data, 'canManageSuppliers')
         && data.canViewReports is bool
+        && isOptBool(data, 'canEditSales')
+        && isOptBool(data, 'canTransferStock')
+        && isOptBool(data, 'canViewBuyingCosts')
         && isOptBool(data, 'canManageTeam')
-        && isOptBool(data, 'canViewAuditTrail')
-        && isOptBool(data, 'canManageSettings')
-        && isOptBool(data, 'canManagePatients')
-        && isOptBool(data, 'canManageTriage')
-        && isOptBool(data, 'canManageConsultations')
-        && isOptBool(data, 'canManageLab')
-        && isOptBool(data, 'canManageDental')
-        && isOptBool(data, 'canManageRadiology')
-        && isOptBool(data, 'canManagePrescriptions')
-        && isOptBool(data, 'canManageInpatient')
-        && isOptBool(data, 'canManageInsurance')
-        && isOptBool(data, 'canManageMedicalCatalogue');
+        && isOptBool(data, 'canManageSettings');
     }
 
     function isValidStaffInvite(data) {
@@ -828,7 +834,8 @@ service cloud.firestore {
           'canManageCustomers', 'canManageDebts', 'canViewReports',
           'status', 'createdBy', 'createdAt', 'updatedAt'
         ], [
-          'branchName', 'canViewDashboard', 'canManageOrders', 'canManageMarketplace',
+          'branchName', 'canViewDashboard', 'canEditSales', 'canManageOrders', 'canManageMarketplace',
+          'canTransferStock', 'canViewBuyingCosts',
           'canManageSms', 'canManageFollowUps', 'canManageSavings', 'canManageSuppliers',
           'canManageTeam', 'canViewAuditTrail', 'canManageSettings',
           'canManagePatients', 'canManageTriage', 'canManageConsultations', 'canManageLab',
@@ -887,7 +894,8 @@ service cloud.firestore {
           'canManageCustomers', 'canManageDebts', 'canViewReports',
           'isActive', 'createdAt', 'updatedAt'
         ], [
-          'branchName', 'canViewDashboard', 'canManageOrders', 'canManageMarketplace',
+          'branchName', 'canViewDashboard', 'canEditSales', 'canManageOrders', 'canManageMarketplace',
+          'canTransferStock', 'canViewBuyingCosts',
           'canManageSms', 'canManageFollowUps', 'canManageSavings', 'canManageSuppliers',
           'canManageTeam', 'canViewAuditTrail', 'canManageSettings',
           'canManagePatients', 'canManageTriage', 'canManageConsultations', 'canManageLab',
@@ -943,6 +951,9 @@ service cloud.firestore {
         && data.canManageDebts == inv.canManageDebts
         && data.canViewReports == inv.canViewReports
         && optPermMatches(data, inv, 'canViewDashboard')
+        && optPermMatches(data, inv, 'canEditSales')
+        && optPermMatches(data, inv, 'canTransferStock')
+        && optPermMatches(data, inv, 'canViewBuyingCosts')
         && optPermMatches(data, inv, 'canManageOrders')
         && optPermMatches(data, inv, 'canManageMarketplace')
         && optPermMatches(data, inv, 'canManageSms')
@@ -1073,12 +1084,15 @@ service cloud.firestore {
       return hasKeys(data, [
           'tenantId', 'transferNumber', 'direction', 'sourceLocation', 'destinationLocation',
           'items', 'status', 'notes', 'createdByUid', 'createdByName', 'createdAt', 'updatedAt'
-        ], ['approvedByUid', 'approvedByName', 'approvedAtIso'])
+        ], ['approvedByUid', 'approvedByName', 'approvedAtIso', 'sourceTenantId', 'destinationTenantId', 'linkedTransferId'])
         && data.tenantId == tenantId
         && isValidString(data.transferNumber, 1, 64)
         && data.direction in ['outgoing', 'incoming']
         && isValidString(data.sourceLocation, 1, 140)
         && isValidString(data.destinationLocation, 1, 140)
+        && isOptId(data, 'sourceTenantId')
+        && isOptId(data, 'destinationTenantId')
+        && isOptId(data, 'linkedTransferId')
         && data.items is list && data.items.size() >= 1 && data.items.size() <= 100 && data.items[0] is map
         && data.status in ['pending', 'approved', 'completed', 'rejected', 'cancelled']
         && isValidString(data.notes, 0, 500)
@@ -1632,7 +1646,7 @@ service cloud.firestore {
           'tenantId', 'tenantName', 'planId', 'planName', 'amount', 'currency',
           'paymentMethod', 'transactionReference', 'submittedByUid', 'status',
           'adminNotes', 'reviewedByUid', 'createdAt', 'updatedAt'
-        ], ['proofUrl'])
+        ], ['proofUrl', 'paymentScope', 'combinedBatchId', 'combinedTotalAmount', 'combinedShopCount', 'discountAmount'])
         && isValidId(data.tenantId)
         && isValidString(data.tenantName, 1, 120)
         && isValidId(data.planId)
@@ -1642,6 +1656,11 @@ service cloud.firestore {
         && data.paymentMethod in ['mobile_money', 'bank_transfer', 'card', 'cash', 'other']
         && isValidString(data.transactionReference, 1, 120)
         && isOptString(data, 'proofUrl', 200000)
+        && (!('paymentScope' in data) || data.paymentScope in ['single_shop', 'combined_multi_shop'])
+        && isOptString(data, 'combinedBatchId', 128)
+        && isOptNonNeg(data, 'combinedTotalAmount')
+        && isOptIntRange(data, 'combinedShopCount', 1, 50)
+        && isOptNonNeg(data, 'discountAmount')
         && isValidId(data.submittedByUid)
         && data.status in ['pending', 'approved', 'rejected']
         && isValidString(data.adminNotes, 0, 400)
@@ -2569,7 +2588,7 @@ service cloud.firestore {
         && incoming().createdAt == existing().createdAt
         && incoming().updatedAt == request.time
         && (
-          (isAdmin() && isValidStaffInvite(incoming()))
+          (isAdmin() && isValidStaffRole(incoming().role) && incoming().status in ['pending', 'claimed', 'revoked'])
           || (
             existing().status == 'pending'
             && inviteEmailMatches(existing())

@@ -200,9 +200,12 @@ export function isHealthcareModuleEnabled(
 export const FULL_OWNER_PERMISSIONS: StaffPermissions = {
   canViewDashboard: true,
   canManageSales: true,
+  canEditSales: true,
   canManageOrders: true,
   canManageMarketplace: true,
   canManageInventory: true,
+  canTransferStock: true,
+  canViewBuyingCosts: true,
   canManageExpenses: true,
   canManageCustomers: true,
   canManageSms: true,
@@ -229,9 +232,12 @@ export const FULL_OWNER_PERMISSIONS: StaffPermissions = {
 export const EMPTY_STAFF_PERMISSIONS: StaffPermissions = {
   canViewDashboard: false,
   canManageSales: false,
+  canEditSales: false,
   canManageOrders: false,
   canManageMarketplace: false,
   canManageInventory: false,
+  canTransferStock: false,
+  canViewBuyingCosts: false,
   canManageExpenses: false,
   canManageCustomers: false,
   canManageSms: false,
@@ -264,9 +270,12 @@ const base = (overrides: Partial<StaffPermissions>): StaffPermissions => ({
 export const ROLE_PERMISSION_PRESETS: Record<StaffRole, StaffPermissions> = {
   manager: base({
     canManageSales: true,
+    canEditSales: true,
     canManageOrders: true,
     canManageMarketplace: true,
     canManageInventory: true,
+    canTransferStock: true,
+    canViewBuyingCosts: false,
     canManageExpenses: true,
     canManageCustomers: true,
     canManageSms: true,

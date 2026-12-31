@@ -62,6 +62,9 @@ import { DemoTrainingWorkspace } from './components/DemoTrainingWorkspace';
 import { FollowUpApprovalPopup, type ApprovalQueueItem } from './components/FollowUpApprovalPopup';
 import { DueDateAlarmCenter } from './components/DueDateAlarmCenter';
 import { ShopFooter } from './components/ShopFooter';
+import { WorkspaceSelector } from './components/WorkspaceSelector';
+import { CreateEditShopModal } from './components/CreateEditShopModal';
+import { AllShopsDashboardView, type AllShopsTab } from './modules/AllShopsDashboardView';
 import { useAuth } from './contexts/AuthContext';
 import { useLanguage } from './contexts/LanguageContext';
 import {
@@ -300,6 +303,11 @@ export default function App() {
     tenant,
     employeeRecord,
     authorizedShops,
+    ownedShops,
+    workspaceScope,
+    setWorkspaceScope,
+    enterAllShopsMode,
+    refreshAuthorizedShops,
     pendingOwnershipClaim,
     setPendingOwnershipClaim,
     switchShop,
@@ -325,6 +333,12 @@ export default function App() {
   const [mode, setMode] = useState<WorkspaceMode>('shop');
   const [modeInitializedUid, setModeInitializedUid] = useState<string | null>(null);
   const [demoMode, setDemoMode] = useState(false);
+  const [allShopsInitialTab, setAllShopsInitialTab] = useState<AllShopsTab>('overview');
+  const [shopModalState, setShopModalState] = useState<{
+    open: boolean;
+    mode: 'create' | 'edit';
+    tenant: Tenant | null;
+  }>({ open: false, mode: 'create', tenant: null });
   const [calcOpen, setCalcOpen] = useState(false);
   const [approvalPopupOpen, setApprovalPopupOpen] = useState(false);
   const [joinInviteOpen, setJoinInviteOpen] = useState(false);
@@ -2149,40 +2163,52 @@ export default function App() {
               <Menu className="w-5 h-5" />
             </button>
 
-            {mode === 'shop' && tenant ? (
-              <div className="flex items-center gap-3 min-w-0">
-                {tenant.logoUrl && isSafeMediaUrl(tenant.logoUrl) ? (
-                  <img
-                    src={tenant.logoUrl}
-                    alt={tenant.name}
-                    className="w-11 h-11 rounded-full object-cover border border-slate-200 dark:border-slate-700 shrink-0 shadow-xs"
-                  />
-                ) : (
-                  <div className="w-11 h-11 rounded-full bg-[#0F265C] text-white font-extrabold text-sm flex items-center justify-center shrink-0 shadow-xs">
-                    {tenant.name.slice(0, 2).toUpperCase()}
+            {mode === 'shop' && authorizedShops.length > 0 && (
+              <div className="flex items-center gap-2.5 min-w-0">
+                <WorkspaceSelector
+                  authorizedShops={authorizedShops}
+                  ownedShops={ownedShops}
+                  activeTenantId={tenant?.id || ''}
+                  workspaceScope={workspaceScope}
+                  isSuperAdmin={isSuperAdmin}
+                  onSelectShop={async (targetTid) => {
+                    setWorkspaceScope('single_shop');
+                    setMode('shop');
+                    if (tenant?.id !== targetTid) {
+                      await switchShop(targetTid);
+                    }
+                    setActiveTab('dashboard');
+                  }}
+                  onSelectAllShops={(tab = 'overview') => {
+                    setMode('shop');
+                    setAllShopsInitialTab(tab);
+                    enterAllShopsMode();
+                  }}
+                  onOpenAddShop={() =>
+                    setShopModalState({ open: true, mode: 'create', tenant: null })
+                  }
+                />
+                {workspaceScope === 'single_shop' && tenant && (
+                  <div className="hidden xl:block min-w-0 leading-tight pl-1 border-l border-slate-200 dark:border-slate-700">
+                    <div className="text-[11px] font-bold uppercase tracking-[0.12em] text-[#C81E2B] dark:text-rose-400 truncate">
+                      {BUSINESS_TYPE_LABELS[tenant.businessType]}
+                    </div>
+                    {tenant.tagline && (
+                      <div className="text-[11px] text-slate-500 dark:text-slate-400 truncate max-w-[180px]">
+                        {tenant.tagline}
+                      </div>
+                    )}
                   </div>
                 )}
-                <div className="min-w-0 leading-tight">
-                  <div className="text-[15px] font-display font-extrabold tracking-[0.06em] uppercase text-[#0F265C] dark:text-white truncate">
-                    {tenant.name}
-                  </div>
-                  <div className="text-[10px] font-bold uppercase tracking-[0.14em] text-[#C81E2B] dark:text-rose-400 truncate mt-0.5">
-                    {BUSINESS_TYPE_LABELS[tenant.businessType]}
-                  </div>
-                  {tenant.tagline && (
-                    <div className="text-[11px] text-slate-500 dark:text-slate-400 truncate hidden sm:block mt-0.5">
-                      {tenant.tagline}
-                    </div>
-                  )}
-                </div>
               </div>
-            ) : (
+            )}
+            {!(mode === 'shop' && authorizedShops.length > 0) && (
               <BrandMark size="sm" showSubtitle />
             )}
           </div>
 
           {/* Center: Live Global Search Bar */}
-          {mode === 'shop' && tenant && (
+          {mode === 'shop' && tenant && workspaceScope === 'single_shop' && (
             <div ref={searchBoxRef} className="hidden md:block flex-1 max-w-[440px] relative">
               <Search className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
               <input
@@ -2717,7 +2743,69 @@ export default function App() {
           </div>
 
           <nav className="flex-1 overflow-y-auto erp-scrollbar px-3 py-4 space-y-5">
-            {mode === 'shop' && tenant ? (
+            {mode === 'shop' && workspaceScope === 'all_shops' && ownedShops.length > 0 ? (
+              <div className="space-y-2 px-1">
+                {!sidebarCollapsed && (
+                  <div className="px-2.5 py-1 text-[10.5px] font-semibold uppercase tracking-[0.09em] text-slate-400">
+                    All Shops Command
+                  </div>
+                )}
+                {(
+                  [
+                    { id: 'overview', label: 'Consolidated Overview' },
+                    { id: 'shops', label: `My Shops (${ownedShops.length})` },
+                    { id: 'employees', label: 'Central Employees' },
+                    { id: 'subscriptions', label: 'Multi-Shop Billing' },
+                    { id: 'reports', label: 'Multi-Shop Reports' },
+                    { id: 'alerts', label: 'Centralized Alerts' },
+                  ] as Array<{ id: AllShopsTab; label: string }>
+                ).map((item) => (
+                  <button
+                    key={item.id}
+                    type="button"
+                    onClick={() => {
+                      setAllShopsInitialTab(item.id);
+                      setSidebarOpen(false);
+                    }}
+                    className={`w-full flex items-center gap-2.5 px-3 py-2.5 text-[13px] rounded-xl transition-colors ${
+                      allShopsInitialTab === item.id
+                        ? 'bg-[#162C6B] text-white font-semibold'
+                        : 'text-slate-700 dark:text-slate-300 font-medium hover:bg-slate-100 dark:hover:bg-slate-800'
+                    }`}
+                  >
+                    <Layers className="w-4 h-4 shrink-0" />
+                    {!sidebarCollapsed && <span className="truncate">{item.label}</span>}
+                  </button>
+                ))}
+                {!sidebarCollapsed && (
+                  <div className="pt-3 border-t border-slate-200 dark:border-slate-800 space-y-1">
+                    <div className="px-2.5 py-1 text-[10.5px] font-semibold uppercase tracking-[0.09em] text-slate-400">
+                      Open Shop Workspace
+                    </div>
+                    {ownedShops.map((shop) => (
+                      <button
+                        key={shop.tenantId}
+                        type="button"
+                        onClick={async () => {
+                          setWorkspaceScope('single_shop');
+                          if (tenant?.id !== shop.tenantId) {
+                            await switchShop(shop.tenantId);
+                          }
+                          setActiveTab('dashboard');
+                          setSidebarOpen(false);
+                        }}
+                        className="w-full text-left px-3 py-2 rounded-lg text-xs text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 flex items-center justify-between gap-2"
+                      >
+                        <span className="truncate font-semibold">{shop.name}</span>
+                        {shop.isSubscriptionExpired && (
+                          <span className="text-[10px] font-bold text-rose-600 shrink-0">Expired</span>
+                        )}
+                      </button>
+                    ))}
+                  </div>
+                )}
+              </div>
+            ) : mode === 'shop' && tenant ? (
               navGroups.map((group) => {
                 const isGroupCollapsed = Boolean(collapsedGroups[group.id]);
                 return (
@@ -2884,23 +2972,37 @@ export default function App() {
         {/* Main Content Canvas */}
         <div className="flex-1 min-w-0 flex flex-col">
           {/* Expired Subscription Hard Notice on non-dashboard tabs (with Emergency Clinical Read-Only Continuity) */}
-          {mode === 'shop' && tenant && isSubscriptionExpired && activeTab !== 'dashboard' && (
+          {mode === 'shop' && workspaceScope === 'single_shop' && tenant && isSubscriptionExpired && activeTab !== 'dashboard' && (
             <div className="bg-amber-50 dark:bg-amber-950/40 border-b border-amber-200 dark:border-amber-800 px-4 sm:px-6 py-2.5 flex flex-wrap items-center justify-between gap-2 no-print">
               <div className="flex items-center gap-2 text-xs text-amber-900 dark:text-amber-200">
                 <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0" />
                 <span>
                   {isHealthcareBusinessType(tenant.businessType)
-                    ? 'Subscription expired — Emergency Clinical Read-Only Continuity is active so clinicians retain read access to patient medical records while renewal is processed.'
-                    : 'Subscription expired — workspace is in read-only mode until renewed.'}
+                    ? 'Subscription expired for this shop — Emergency Clinical Read-Only Continuity is active while renewal is processed. Your other active shops remain unaffected.'
+                    : 'Subscription expired for this shop — workspace is in read-only mode until renewed. Your other active shops remain unaffected.'}
                 </span>
               </div>
-              <button
-                type="button"
-                onClick={() => setActiveTab('subscription')}
-                className="px-3 py-1 text-xs font-semibold text-white bg-[#132B67] hover:bg-[#0F2557] rounded-lg"
-              >
-                Renew now
-              </button>
+              <div className="flex items-center gap-2">
+                {ownedShops.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setAllShopsInitialTab('subscriptions');
+                      enterAllShopsMode();
+                    }}
+                    className="px-3 py-1 text-xs font-semibold text-[#132B67] bg-white border border-amber-300 hover:bg-amber-100 rounded-lg"
+                  >
+                    All Shops Billing
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => setActiveTab('subscription')}
+                  className="px-3 py-1 text-xs font-semibold text-white bg-[#132B67] hover:bg-[#0F2557] rounded-lg"
+                >
+                  Renew this shop
+                </button>
+              </div>
             </div>
           )}
 
@@ -2908,6 +3010,7 @@ export default function App() {
             {mode === 'admin' && isSuperAdmin && (
               <SuperAdminView
                 onEnteredSupportShop={() => {
+                  setWorkspaceScope('single_shop');
                   setMode('shop');
                   setActiveTab('dashboard');
                 }}
@@ -2916,7 +3019,27 @@ export default function App() {
 
             {mode === 'customer' && <CustomerPortalView />}
 
-            {mode === 'shop' && tenant && (
+            {mode === 'shop' && workspaceScope === 'all_shops' && ownedShops.length > 0 && (
+              <AllShopsDashboardView
+                initialTab={allShopsInitialTab}
+                onOpenShopWorkspace={async (targetTenantId, targetTab) => {
+                  setWorkspaceScope('single_shop');
+                  setMode('shop');
+                  if (tenant?.id !== targetTenantId) {
+                    await switchShop(targetTenantId);
+                  }
+                  setActiveTab((targetTab as ShopModuleId) || 'dashboard');
+                }}
+                onOpenCreateShop={() =>
+                  setShopModalState({ open: true, mode: 'create', tenant: null })
+                }
+                onOpenEditShop={(targetTenant) =>
+                  setShopModalState({ open: true, mode: 'edit', tenant: targetTenant })
+                }
+              />
+            )}
+
+            {mode === 'shop' && workspaceScope === 'single_shop' && tenant && (
               <>
                 {activeTab === 'pharmacy_home' && (
                   <PharmacyDashboardView
@@ -3577,6 +3700,20 @@ export default function App() {
                     tickets={tickets}
                     isOwner={canViewAdminFinancials}
                     isExpired={isSubscriptionExpired}
+                    ownedShopsCount={ownedShops.length}
+                    onOpenMultiShopBilling={
+                      ownedShops.length > 0
+                        ? () => {
+                            setAllShopsInitialTab('subscriptions');
+                            enterAllShopsMode();
+                          }
+                        : undefined
+                    }
+                    onOpenAddShop={
+                      canViewAdminFinancials
+                        ? () => setShopModalState({ open: true, mode: 'create', tenant: null })
+                        : undefined
+                    }
                     onRefresh={handleRefreshAll}
                   />
                 )}
@@ -3766,6 +3903,28 @@ export default function App() {
             </form>
           </div>
         </div>
+      )}
+      {/* Create / Edit Additional Shop Modal */}
+      {firebaseUser && (
+        <CreateEditShopModal
+          open={shopModalState.open}
+          mode={shopModalState.mode}
+          initialTenant={shopModalState.tenant}
+          defaultOwnerName={profile?.displayName || firebaseUser.displayName || 'Shop Owner'}
+          defaultEmail={firebaseUser.email || ''}
+          defaultPhone={profile?.phone || tenant?.phone || ''}
+          onClose={() => setShopModalState({ open: false, mode: 'create', tenant: null })}
+          onSaved={async (savedTenantId, created) => {
+            await refreshAuthorizedShops();
+            if (created) {
+              await switchShop(savedTenantId);
+              setMode('shop');
+              setActiveTab('dashboard');
+            } else {
+              await refreshAccount();
+            }
+          }}
+        />
       )}
     </div>
   );

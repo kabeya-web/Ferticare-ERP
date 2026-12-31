@@ -60,6 +60,8 @@ import {
   listSubscriptionPlans,
   listSupportAccessLogs,
   listSupportTickets,
+  adminReviewCombinedSubscriptionBatch,
+  adminUpdateShopSubscriptionDiscount,
   replySupportTicket,
   reviewSubscriptionPayment,
   savePlatformSettings,
@@ -67,6 +69,10 @@ import {
   toggleSubscriptionPlan,
   updateSubscriptionPlan,
 } from '../lib/firestoreService';
+import {
+  computeAdminOwnerSubscriptionSummary,
+  getShopLocationLabel,
+} from '../lib/multiShopEngine';
 import {
   OFFICIAL_SUBSCRIPTION_PACKAGES,
   calculateSubscriptionPeriod,
@@ -105,6 +111,7 @@ import {
 
 type AdminTab =
   | 'dashboard'
+  | 'multi_shop_billing'
   | 'pharmacy_oversight'
   | 'supplement_capital'
   | 'pharmacies'
@@ -191,6 +198,11 @@ export function SuperAdminView({ onEnteredSupportShop }: { onEnteredSupportShop?
     pendingPayment?: SubscriptionPayment | null;
   } | null>(null);
   const [subHistorySearch, setSubHistorySearch] = useState('');
+  const [batchReviewBusyId, setBatchReviewBusyId] = useState<string | null>(null);
+  const [discountModalTenant, setDiscountModalTenant] = useState<Tenant | null>(null);
+  const [discountAmountInput, setDiscountAmountInput] = useState<string>('0');
+  const [discountOverrideInput, setDiscountOverrideInput] = useState<string>('');
+  const [discountNoteInput, setDiscountNoteInput] = useState<string>('');
   const [changeOwnerTenant, setChangeOwnerTenant] = useState<Tenant | null>(null);
   const [supportModalTenant, setSupportModalTenant] = useState<Tenant | null>(null);
   const [supportReason, setSupportReason] = useState('');
@@ -895,6 +907,7 @@ export function SuperAdminView({ onEnteredSupportShop }: { onEnteredSupportShop?
         {(
           [
             { id: 'dashboard', label: 'Dashboard', icon: <LayoutDashboard className="w-3.5 h-3.5" /> },
+            { id: 'multi_shop_billing', label: 'Multi-Shop Owners & Billing', icon: <Building2 className="w-3.5 h-3.5" /> },
             { id: 'pharmacy_oversight', label: 'Pharmacy Oversight', icon: <TrendingUp className="w-3.5 h-3.5" /> },
             { id: 'supplement_capital', label: 'Supplement Capital', icon: <Wallet className="w-3.5 h-3.5" /> },
             { id: 'pharmacies', label: `Manage Shops (${tenants.length})`, icon: <Building2 className="w-3.5 h-3.5" /> },
@@ -933,6 +946,386 @@ export function SuperAdminView({ onEnteredSupportShop }: { onEnteredSupportShop?
           </button>
         ))}
       </div>
+
+      {/* MULTI-SHOP OWNERS, COMBINED BATCHES & PER-SHOP SUBSCRIPTION CONTROLS */}
+      {activeTab === 'multi_shop_billing' && (() => {
+        const ownerSummaries = computeAdminOwnerSubscriptionSummary(tenants, payments, plans);
+        const pendingCombinedMap = new Map<string, SubscriptionPayment[]>();
+        for (const p of payments) {
+          if (p.status === 'pending' && p.combinedBatchId && p.paymentScope === 'combined_multi_shop') {
+            const arr = pendingCombinedMap.get(p.combinedBatchId) || [];
+            arr.push(p);
+            pendingCombinedMap.set(p.combinedBatchId, arr);
+          }
+        }
+        const pendingCombinedBatches = Array.from(pendingCombinedMap.entries());
+        const totalApprovedPlatformRevenue = ownerSummaries.reduce((s, o) => s + o.totalApprovedRevenue, 0);
+        const totalExpectedCycleRevenue = ownerSummaries.reduce((s, o) => s + o.totalCycleCharges, 0);
+        const multiShopOwnersCount = ownerSummaries.filter((o) => o.totalShops >= 2).length;
+
+        const handleBatchDecision = async (batchId: string, batchPays: SubscriptionPayment[], decision: 'approved' | 'rejected') => {
+          setBatchReviewBusyId(batchId);
+          setBanner(null);
+          try {
+            const res = await adminReviewCombinedSubscriptionBatch({
+              paymentIds: batchPays.map((p) => p.id),
+              decision,
+              adminNotes:
+                decision === 'approved'
+                  ? `Approved combined multi-shop batch ${batchId} (${batchPays.length} shops)`
+                  : `Rejected combined multi-shop batch ${batchId}`,
+            });
+            await loadAll();
+            setBanner({
+              type: 'success',
+              text: `Combined batch ${batchId} ${decision}: ${res.processedCount} shop allocation(s) processed${res.skippedCount ? `, ${res.skippedCount} skipped` : ''}.`,
+            });
+          } catch (err) {
+            setBanner({
+              type: 'error',
+              text: err instanceof Error ? err.message : 'Batch review failed.',
+            });
+          } finally {
+            setBatchReviewBusyId(null);
+          }
+        };
+
+        const handleSaveDiscount = async (e: React.FormEvent) => {
+          e.preventDefault();
+          if (!discountModalTenant) return;
+          setSaving(true);
+          setBanner(null);
+          try {
+            const discountNum = Math.max(0, Number(discountAmountInput) || 0);
+            const overrideRaw = discountOverrideInput.trim();
+            const overrideNum = overrideRaw ? Math.max(0, Number(overrideRaw) || 0) : undefined;
+            await adminUpdateShopSubscriptionDiscount({
+              tenantId: discountModalTenant.id,
+              discountAmount: discountNum,
+              discountNote: discountNoteInput.trim(),
+              priceOverride: overrideNum,
+            });
+            setDiscountModalTenant(null);
+            await loadAll();
+            setBanner({
+              type: 'success',
+              text: `Updated authorized subscription discount for ${discountModalTenant.name} and recorded audit log.`,
+            });
+          } catch (err) {
+            setBanner({
+              type: 'error',
+              text: err instanceof Error ? err.message : 'Failed to update discount.',
+            });
+          } finally {
+            setSaving(false);
+          }
+        };
+
+        return (
+          <div className="space-y-6">
+            {/* Top Summary Metrics */}
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+              <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-4">
+                <div className="text-[11px] font-semibold uppercase text-slate-500">Account Owners</div>
+                <div className="text-2xl font-extrabold text-slate-900 dark:text-white mt-1 tabular-nums">
+                  {ownerSummaries.length}
+                </div>
+                <div className="text-xs text-slate-500 mt-0.5">
+                  {multiShopOwnersCount} own 2+ shops · {tenants.length} total shops
+                </div>
+              </div>
+              <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-4">
+                <div className="text-[11px] font-semibold uppercase text-slate-500">Pending Combined Batches</div>
+                <div className="text-2xl font-extrabold text-amber-700 mt-1 tabular-nums">
+                  {pendingCombinedBatches.length}
+                </div>
+                <div className="text-xs text-slate-500 mt-0.5">Multi-shop payments awaiting review</div>
+              </div>
+              <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-4">
+                <div className="text-[11px] font-semibold uppercase text-slate-500">Per-Shop Cycle Revenue Potential</div>
+                <div className="text-xl font-extrabold text-[#132B67] dark:text-sky-400 mt-1 tabular-nums">
+                  {formatMoney(totalExpectedCycleRevenue, 'TZS')}
+                </div>
+                <div className="text-xs text-slate-500 mt-0.5">Sum of active per-shop rates</div>
+              </div>
+              <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-4">
+                <div className="text-[11px] font-semibold uppercase text-slate-500">Approved Subscription Revenue</div>
+                <div className="text-xl font-extrabold text-emerald-700 mt-1 tabular-nums">
+                  {formatMoney(totalApprovedPlatformRevenue, 'TZS')}
+                </div>
+                <div className="text-xs text-slate-500 mt-0.5">Verified across all owners</div>
+              </div>
+            </div>
+
+            {/* Pending Combined Multi-Shop Payment Batches */}
+            <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-5 space-y-3">
+              <div className="flex items-center justify-between">
+                <div>
+                  <h3 className="text-sm font-bold text-slate-900 dark:text-white">
+                    Pending Combined Multi-Shop Payment Batches ({pendingCombinedBatches.length})
+                  </h3>
+                  <p className="text-xs text-slate-500">
+                    Approve or reject all shop allocations in one combined payment atomically. Unpaid shops are never activated.
+                  </p>
+                </div>
+              </div>
+
+              {pendingCombinedBatches.length === 0 ? (
+                <p className="text-xs text-slate-500 py-3">No pending combined multi-shop batches right now.</p>
+              ) : (
+                <div className="space-y-3">
+                  {pendingCombinedBatches.map(([batchId, batchPays]) => {
+                    const batchTotal = batchPays.reduce((s, p) => s + Number(p.amount || 0), 0);
+                    const refCode = batchPays[0]?.transactionReference || '-';
+                    const busy = batchReviewBusyId === batchId;
+                    return (
+                      <div
+                        key={batchId}
+                        className="p-4 rounded-xl border border-amber-200 bg-amber-50/40 dark:bg-amber-950/20 space-y-2.5"
+                      >
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div>
+                            <div className="text-xs font-extrabold text-slate-900 dark:text-white">
+                              Batch {batchId} · {batchPays.length} Shops · Ref: <span className="font-mono">{refCode}</span>
+                            </div>
+                            <div className="text-xs text-slate-600 dark:text-slate-300">
+                              Combined Total: <strong>{formatMoney(batchTotal, batchPays[0]?.currency || 'TZS')}</strong> · Method:{' '}
+                              {batchPays[0]?.paymentMethod}
+                            </div>
+                          </div>
+                          <div className="flex items-center gap-2">
+                            <button
+                              type="button"
+                              disabled={busy}
+                              onClick={() => handleBatchDecision(batchId, batchPays, 'approved')}
+                              className="px-3 py-1.5 rounded-lg bg-emerald-700 hover:bg-emerald-800 text-white text-xs font-bold disabled:opacity-60"
+                            >
+                              {busy ? 'Processing...' : `Approve All (${batchPays.length})`}
+                            </button>
+                            <button
+                              type="button"
+                              disabled={busy}
+                              onClick={() => handleBatchDecision(batchId, batchPays, 'rejected')}
+                              className="px-3 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-700 text-white text-xs font-bold disabled:opacity-60"
+                            >
+                              Reject Batch
+                            </button>
+                          </div>
+                        </div>
+                        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2">
+                          {batchPays.map((p) => (
+                            <div key={p.id} className="px-3 py-2 rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-xs">
+                              <div className="font-bold text-slate-900 dark:text-white">{p.tenantName}</div>
+                              <div className="text-slate-500">
+                                {p.planName} · <strong>{formatMoney(p.amount, p.currency)}</strong>
+                              </div>
+                            </div>
+                          ))}
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+
+            {/* Owner-by-Owner & Per-Shop Subscription Breakdown */}
+            <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-5 space-y-4">
+              <div>
+                <h3 className="text-sm font-bold text-slate-900 dark:text-white">
+                  All Account Owners — Consolidated Owner Revenue vs Per-Shop Breakdown
+                </h3>
+                <p className="text-xs text-slate-500">
+                  Official per-shop rates: 1M TZS 49,900 · 3M TZS 119,000 · 6M TZS 249,000 · 1Y TZS 499,000. Configure authorized per-shop discounts or edit individual shop subscriptions below.
+                </p>
+              </div>
+
+              <div className="space-y-4">
+                {ownerSummaries.map((owner) => (
+                  <div
+                    key={owner.ownerId}
+                    className="border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden"
+                  >
+                    <div className="px-4 py-3 bg-slate-50 dark:bg-slate-800/60 flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 dark:border-slate-700">
+                      <div>
+                        <span className="text-xs font-extrabold text-slate-900 dark:text-white">
+                          {owner.ownerName}
+                        </span>
+                        <span className="text-[11px] font-mono text-slate-500 ml-2">({owner.ownerId.slice(0, 12)})</span>
+                        <span className="ml-2 px-2 py-0.5 rounded bg-[#132B67] text-white text-[10px] font-bold">
+                          {owner.totalShops} {owner.totalShops === 1 ? 'Shop' : 'Shops'}
+                        </span>
+                      </div>
+                      <div className="flex flex-wrap items-center gap-3 text-xs">
+                        <span className="text-emerald-700 font-semibold">{owner.activeShops} Active</span>
+                        <span className="text-amber-700 font-semibold">{owner.trialShops} Trial</span>
+                        <span className="text-rose-700 font-semibold">{owner.expiredShops} Expired</span>
+                        <span className="text-slate-700 dark:text-slate-300">
+                          Owner Approved Rev: <strong>{formatMoney(owner.totalApprovedRevenue, 'TZS')}</strong>
+                        </span>
+                        <span className="text-slate-600 dark:text-slate-400">
+                          Cycle Total: <strong>{formatMoney(owner.totalCycleCharges, 'TZS')}</strong>
+                        </span>
+                      </div>
+                    </div>
+
+                    <div className="overflow-x-auto">
+                      <table className="w-full text-xs text-left">
+                        <thead className="bg-white dark:bg-slate-900 border-b border-slate-100 dark:border-slate-800 text-[10px] uppercase font-bold text-slate-400">
+                          <tr>
+                            <th className="px-4 py-2">Shop & Location</th>
+                            <th className="px-3 py-2">Package</th>
+                            <th className="px-3 py-2">Status & Expiry</th>
+                            <th className="px-3 py-2 text-right">Per-Shop Rate</th>
+                            <th className="px-3 py-2 text-right">Discount</th>
+                            <th className="px-3 py-2 text-right">Approved Paid</th>
+                            <th className="px-4 py-2 text-right">Admin Controls</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                          {owner.shops.map((s) => {
+                            const fullTenant = tenants.find((x) => x.id === s.tenantId);
+                            return (
+                              <tr key={s.tenantId}>
+                                <td className="px-4 py-2.5">
+                                  <div className="font-bold text-slate-900 dark:text-white">{s.tenantName}</div>
+                                  <div className="text-[11px] text-slate-500">
+                                    {fullTenant ? getShopLocationLabel(fullTenant) : s.location} · <span className="font-mono">{s.tenantId.slice(0, 14)}</span>
+                                  </div>
+                                </td>
+                                <td className="px-3 py-2.5 text-slate-700 dark:text-slate-300">{s.planName}</td>
+                                <td className="px-3 py-2.5">
+                                  <span
+                                    className={`px-2 py-0.5 rounded text-[10px] font-bold ${
+                                      s.isExpired
+                                        ? 'bg-rose-100 text-rose-700'
+                                        : s.subscriptionStatus === 'trial'
+                                          ? 'bg-amber-100 text-amber-800'
+                                          : 'bg-emerald-100 text-emerald-800'
+                                    }`}
+                                  >
+                                    {s.isExpired ? 'Expired' : s.subscriptionStatus}
+                                  </span>
+                                  <div className="text-[10px] text-slate-500 mt-0.5">
+                                    {s.expiresAtIso ? s.expiresAtIso.slice(0, 10) : '-'} ({s.daysRemaining}d)
+                                  </div>
+                                </td>
+                                <td className="px-3 py-2.5 text-right font-semibold tabular-nums">
+                                  {formatMoney(s.netPrice, s.currency)}
+                                </td>
+                                <td className="px-3 py-2.5 text-right text-emerald-700 tabular-nums">
+                                  {s.discountAmount > 0 ? `-${formatMoney(s.discountAmount, s.currency)}` : '-'}
+                                </td>
+                                <td className="px-3 py-2.5 text-right font-bold tabular-nums">
+                                  {formatMoney(s.totalPaid, s.currency)}
+                                </td>
+                                <td className="px-4 py-2.5 text-right">
+                                  {fullTenant && (
+                                    <div className="inline-flex items-center gap-1.5">
+                                      <button
+                                        type="button"
+                                        onClick={() => {
+                                          setDiscountModalTenant(fullTenant);
+                                          setDiscountAmountInput(String(fullTenant.subscriptionDiscountAmount ?? 0));
+                                          setDiscountOverrideInput(
+                                            fullTenant.subscriptionPriceOverride ? String(fullTenant.subscriptionPriceOverride) : ''
+                                          );
+                                          setDiscountNoteInput(fullTenant.subscriptionDiscountNote || '');
+                                        }}
+                                        className="px-2 py-1 rounded border border-slate-200 dark:border-slate-700 text-[11px] font-semibold hover:bg-slate-100 dark:hover:bg-slate-800"
+                                      >
+                                        Set Discount
+                                      </button>
+                                      <button
+                                        type="button"
+                                        onClick={() => setSubscriptionModalState({ tenant: fullTenant })}
+                                        className="px-2 py-1 rounded bg-[#132B67] text-white text-[11px] font-semibold hover:bg-[#0F2557]"
+                                      >
+                                        Dates / Plan
+                                      </button>
+                                    </div>
+                                  )}
+                                </td>
+                              </tr>
+                            );
+                          })}
+                        </tbody>
+                      </table>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </div>
+
+            {/* Discount / Price Override Modal */}
+            {discountModalTenant && (
+              <div className="fixed inset-0 z-50 bg-slate-900/55 flex items-center justify-center p-4">
+                <form
+                  onSubmit={handleSaveDiscount}
+                  className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-2xl shadow-2xl w-full max-w-md p-5 space-y-4"
+                >
+                  <h3 className="text-sm font-bold text-slate-900 dark:text-white">
+                    Configure Per-Shop Discount — {discountModalTenant.name}
+                  </h3>
+                  <div>
+                    <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                      Authorized Discount Amount (TZS per billing cycle)
+                    </label>
+                    <input
+                      type="number"
+                      min="0"
+                      value={discountAmountInput}
+                      onChange={(e) => setDiscountAmountInput(e.target.value)}
+                      className="w-full px-3 py-2 text-xs border border-slate-300 dark:border-slate-700 rounded-lg bg-white dark:bg-slate-800"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                      Optional Custom Price Override (TZS — leave blank to use standard plan rate)
+                    </label>
+                    <input
+                      type="number"
+                      min="0"
+                      value={discountOverrideInput}
+                      onChange={(e) => setDiscountOverrideInput(e.target.value)}
+                      placeholder="Leave empty for standard package price"
+                      className="w-full px-3 py-2 text-xs border border-slate-300 dark:border-slate-700 rounded-lg bg-white dark:bg-slate-800"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                      Authorization Note (Recorded in Audit Log)
+                    </label>
+                    <input
+                      type="text"
+                      value={discountNoteInput}
+                      onChange={(e) => setDiscountNoteInput(e.target.value)}
+                      placeholder="e.g. Multi-branch partner discount approved"
+                      className="w-full px-3 py-2 text-xs border border-slate-300 dark:border-slate-700 rounded-lg bg-white dark:bg-slate-800"
+                    />
+                  </div>
+                  <div className="flex justify-end gap-2 pt-2 border-t border-slate-200 dark:border-slate-800">
+                    <button
+                      type="button"
+                      onClick={() => setDiscountModalTenant(null)}
+                      className="px-3.5 py-2 text-xs font-semibold text-slate-600 rounded-lg bg-slate-100"
+                    >
+                      Cancel
+                    </button>
+                    <button
+                      type="submit"
+                      disabled={saving}
+                      className="px-4 py-2 text-xs font-bold text-white bg-[#132B67] rounded-lg disabled:opacity-60"
+                    >
+                      {saving ? 'Saving...' : 'Save Authorized Discount'}
+                    </button>
+                  </div>
+                </form>
+              </div>
+            )}
+          </div>
+        );
+      })()}
 
       {/* SUPPLEMENT SHOPS CAPITAL & PROFIT SUMMARY (SYSTEM ADMIN ONLY) */}
       {activeTab === 'supplement_capital' && (() => {

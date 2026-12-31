@@ -315,7 +315,13 @@ export async function createTenantShop(params: {
     const existingAuthIds = Array.isArray(existingUserData?.authorizedTenantIds)
       ? (existingUserData.authorizedTenantIds as string[]).filter((id) => typeof id === 'string' && id.trim())
       : [];
-    const mergedAuthIds = Array.from(new Set([tenantId, ...existingAuthIds])).slice(0, 20);
+    const prevTenantId =
+      typeof existingUserData?.tenantId === 'string' && existingUserData.tenantId.trim()
+        ? existingUserData.tenantId.trim()
+        : '';
+    const mergedAuthIds = Array.from(
+      new Set([tenantId, ...(prevTenantId ? [prevTenantId] : []), ...existingAuthIds])
+    ).slice(0, 50);
     const preservedRole = existingUserData?.role === 'super_admin' ? 'super_admin' : 'shop_owner';
 
     await updateDoc(doc(db, 'users', user.uid), {
@@ -4201,9 +4207,21 @@ export async function claimStaffInvite(inviteId: string): Promise<{
 export interface AuthorizedShopSummary {
   tenantId: string;
   tenantName: string;
+  businessType: BusinessType;
+  address: string;
+  region: string;
+  district: string;
+  currency: string;
+  shopStatus: 'active' | 'inactive' | 'archived';
+  subscriptionStatus: SubscriptionStatus;
+  subscriptionPlanId: string;
+  subscriptionPlanName: string;
+  subscriptionExpiresAt: Timestamp | null;
+  isSubscriptionExpired: boolean;
   accessRole: 'shop_owner' | 'shop_staff';
   staffRole?: StaffRole;
   branchName?: string;
+  tenant: Tenant;
 }
 
 export function isTransientFirestoreError(err: unknown): boolean {
@@ -4233,6 +4251,46 @@ export function isTransientFirestoreError(err: unknown): boolean {
   );
 }
 
+function buildShopSummaryFromTenant(
+  tid: string,
+  t: Tenant,
+  accessRole: 'shop_owner' | 'shop_staff',
+  staffRole?: StaffRole,
+  branchName?: string
+): AuthorizedShopSummary {
+  const fullTenant: Tenant = { ...t, id: tid };
+  const expMs =
+    fullTenant.subscriptionExpiresAt && typeof fullTenant.subscriptionExpiresAt.toDate === 'function'
+      ? fullTenant.subscriptionExpiresAt.toDate().getTime()
+      : 0;
+  const expired =
+    fullTenant.subscriptionStatus === 'expired' ||
+    fullTenant.subscriptionStatus === 'suspended' ||
+    (expMs > 0 && expMs <= Date.now());
+  return {
+    tenantId: tid,
+    tenantName: fullTenant.name || 'My Shop',
+    businessType: fullTenant.businessType || 'pharmacy',
+    address: fullTenant.address || '',
+    region: fullTenant.region || '',
+    district: fullTenant.district || '',
+    currency: fullTenant.currency || 'TZS',
+    shopStatus:
+      fullTenant.shopStatus === 'inactive' || fullTenant.shopStatus === 'archived'
+        ? fullTenant.shopStatus
+        : 'active',
+    subscriptionStatus: fullTenant.subscriptionStatus || 'trial',
+    subscriptionPlanId: fullTenant.subscriptionPlanId || 'trial_14d',
+    subscriptionPlanName: fullTenant.subscriptionPlanName || '14-Day Free Trial',
+    subscriptionExpiresAt: fullTenant.subscriptionExpiresAt || null,
+    isSubscriptionExpired: expired,
+    accessRole,
+    staffRole,
+    branchName,
+    tenant: fullTenant,
+  };
+}
+
 /**
  * Lists all shops where the signed-in user is either the owner or an active employee.
  * Supports clean multi-shop switching without ever exposing unauthorized tenants.
@@ -4249,16 +4307,12 @@ export async function listAuthorizedShopsForUser(
 
   // 1. Shops owned by this user — MUST NOT silently swallow DB errors!
   const ownedSnap = await getDocs(
-    query(collection(db, 'tenants'), where('ownerId', '==', uid), limit(20))
+    query(collection(db, 'tenants'), where('ownerId', '==', uid), limit(50))
   );
   for (const d of ownedSnap.docs) {
     const t = d.data() as Tenant;
     seen.add(d.id);
-    results.push({
-      tenantId: d.id,
-      tenantName: t.name || 'My Shop',
-      accessRole: 'shop_owner',
-    });
+    results.push(buildShopSummaryFromTenant(d.id, t, 'shop_owner'));
   }
 
   // 2. Shops from profile.tenantId + profile.authorizedTenantIds + extra candidates where user is an active employee
@@ -4280,13 +4334,7 @@ export async function listAuthorizedShopsForUser(
       if (!tSnap.exists()) continue;
       const t = tSnap.data() as Tenant;
       seen.add(tid);
-      results.push({
-        tenantId: tid,
-        tenantName: t.name || tid,
-        accessRole: 'shop_staff',
-        staffRole: emp.role,
-        branchName: emp.branchName,
-      });
+      results.push(buildShopSummaryFromTenant(tid, t, 'shop_staff', emp.role, emp.branchName));
     } catch (err) {
       if (isTransientFirestoreError(err)) {
         throw err;
@@ -4305,7 +4353,7 @@ export async function switchUserActiveTenant(
 ): Promise<void> {
   const user = auth.currentUser;
   if (!user) throw new Error('Not signed in');
-  const merged = Array.from(new Set([targetTenantId, ...existingAuthorizedIds])).slice(0, 20);
+  const merged = Array.from(new Set([targetTenantId, ...existingAuthorizedIds])).slice(0, 50);
   await updateDoc(doc(db, 'users', user.uid), {
     role: accessRole,
     tenantId: targetTenantId,
@@ -4331,9 +4379,12 @@ export async function updateEmployeePermissions(
       role: updates.role,
       canViewDashboard: Boolean(updates.canViewDashboard ?? true),
       canManageSales: Boolean(updates.canManageSales),
+      canEditSales: Boolean(updates.canEditSales),
       canManageOrders: Boolean(updates.canManageOrders),
       canManageMarketplace: Boolean(updates.canManageMarketplace),
       canManageInventory: Boolean(updates.canManageInventory),
+      canTransferStock: Boolean(updates.canTransferStock),
+      canViewBuyingCosts: Boolean(updates.canViewBuyingCosts),
       canManageExpenses: Boolean(updates.canManageExpenses),
       canManageCustomers: Boolean(updates.canManageCustomers),
       canManageSms: Boolean(updates.canManageSms),
@@ -9175,6 +9226,297 @@ export async function changeShopOwnerAdmin(
     verificationSummary,
   };
 }
+
+// =========================================================
+// MULTI-SHOP OWNER MANAGEMENT, CROSS-SHOP TRANSFERS & COMBINED BILLING
+// =========================================================
+
+export async function updateOwnerShopLifecycleStatus(
+  tenantId: string,
+  shopStatus: 'active' | 'inactive' | 'archived',
+  reason?: string
+): Promise<void> {
+  const user = auth.currentUser;
+  if (!user) throw new Error('Not signed in');
+  const path = `tenants/${tenantId}`;
+  try {
+    const patch: Record<string, unknown> = {
+      shopStatus,
+      updatedAt: serverTimestamp(),
+    };
+    if (shopStatus === 'archived') {
+      patch.archivedAtIso = new Date().toISOString();
+    } else {
+      patch.archivedAtIso = '';
+    }
+    await updateDoc(doc(db, 'tenants', tenantId), patch);
+    await logAuditEvent({
+      tenantId,
+      action: 'UPDATE_SHOP_LIFECYCLE_STATUS',
+      entityType: 'tenant',
+      entityId: tenantId,
+      summary: clampStr(
+        `Changed shop status to "${shopStatus}"${reason ? ` (${reason})` : ''}`,
+        400
+      ),
+      newValue: shopStatus,
+    });
+  } catch (err) {
+    handleFirestoreError(err, OperationType.UPDATE, path);
+  }
+}
+
+export async function fetchOwnerConsolidatedDatasets(
+  ownedTenants: Tenant[],
+  includeFinancials: boolean
+): Promise<
+  Array<{
+    tenant: Tenant;
+    sales: Sale[];
+    saleFinancials: SaleFinancial[];
+    products: Product[];
+    productCosts: ProductCost[];
+    customers: Customer[];
+    debts: Debt[];
+    debtPayments: DebtPayment[];
+    expenses: Expense[];
+    savingsActivities: SavingsActivity[];
+    savingsTransactions: SavingsTransaction[];
+    employees: Employee[];
+    followUps: FollowUpItem[];
+    dosageFollowUps: DosageFollowUp[];
+  }>
+> {
+  const datasets = await Promise.all(
+    ownedTenants.map(async (t) => {
+      const tid = t.id;
+      const [
+        sales,
+        saleFinancials,
+        products,
+        productCosts,
+        customers,
+        debts,
+        debtPayments,
+        expenses,
+        savingsActivities,
+        savingsTransactions,
+        employees,
+        followUps,
+        dosageFollowUps,
+      ] = await Promise.all([
+        listSales(tid).catch(() => []),
+        includeFinancials ? listSaleFinancials(tid).catch(() => []) : Promise.resolve([]),
+        listProducts(tid).catch(() => []),
+        includeFinancials ? listProductCosts(tid).catch(() => []) : Promise.resolve([]),
+        listCustomers(tid).catch(() => []),
+        listDebts(tid).catch(() => []),
+        listDebtPayments(tid).catch(() => []),
+        listExpenses(tid).catch(() => []),
+        listSavingsActivities(tid).catch(() => []),
+        listSavingsTransactions(tid).catch(() => []),
+        listEmployees(tid).catch(() => []),
+        listFollowUps(tid).catch(() => []),
+        listDosageFollowUps(tid).catch(() => []),
+      ]);
+      return {
+        tenant: t,
+        sales,
+        saleFinancials,
+        products,
+        productCosts,
+        customers,
+        debts,
+        debtPayments,
+        expenses,
+        savingsActivities,
+        savingsTransactions,
+        employees,
+        followUps,
+        dosageFollowUps,
+      };
+    })
+  );
+  return datasets;
+}
+
+export async function executeCrossShopStockTransfer(params: {
+  sourceTenantId: string;
+  destinationTenantId: string;
+  productId: string;
+  quantity: number;
+  notes?: string;
+}): Promise<{
+  transferNumber: string;
+  sourceTransferId: string;
+  destinationTransferId: string;
+  sourceRemainingStock: number;
+  destinationNewStock: number;
+}> {
+  const user = auth.currentUser;
+  if (!user) throw new Error('Not signed in');
+  const idToken = await user.getIdToken(true);
+  const res = await safeFetchJson<{
+    success?: boolean;
+    error?: string;
+    transferNumber?: string;
+    sourceTransferId?: string;
+    destinationTransferId?: string;
+    sourceRemainingStock?: number;
+    destinationNewStock?: number;
+  }>('/api/owner/stock-transfer', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${idToken}`,
+    },
+    body: JSON.stringify(params),
+  });
+  if (!res.ok || !res.data?.success) {
+    throw new Error(res.error || 'Cross-shop stock transfer failed.');
+  }
+  return {
+    transferNumber: res.data.transferNumber || '',
+    sourceTransferId: res.data.sourceTransferId || '',
+    destinationTransferId: res.data.destinationTransferId || '',
+    sourceRemainingStock: res.data.sourceRemainingStock ?? 0,
+    destinationNewStock: res.data.destinationNewStock ?? 0,
+  };
+}
+
+export async function manageCrossShopEmployee(params: {
+  action: 'assign_to_shop' | 'transfer_shop' | 'suspend' | 'activate' | 'update_permissions';
+  sourceTenantId?: string;
+  targetTenantId: string;
+  employeeUid: string;
+  employeeEmail: string;
+  fullName: string;
+  role: StaffRole;
+  permissions: StaffPermissions;
+  deactivateSource?: boolean;
+  reason?: string;
+}): Promise<{ success: boolean; message: string }> {
+  const user = auth.currentUser;
+  if (!user) throw new Error('Not signed in');
+  const idToken = await user.getIdToken(true);
+  const res = await safeFetchJson<{ success?: boolean; error?: string; message?: string }>(
+    '/api/owner/employees/cross-shop-assign',
+    {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${idToken}`,
+      },
+      body: JSON.stringify(params),
+    }
+  );
+  if (!res.ok || !res.data?.success) {
+    throw new Error(res.error || 'Failed to update employee shop assignment.');
+  }
+  return { success: true, message: res.data.message || 'Employee updated successfully.' };
+}
+
+export async function submitCombinedSubscriptionPayments(params: {
+  allocations: Array<{
+    tenantId: string;
+    tenantName: string;
+    planId: string;
+    planName: string;
+    amount: number;
+    discountAmount?: number;
+    currency: string;
+  }>;
+  paymentMethod: ExpensePaymentMethod;
+  transactionReference: string;
+  proofUrl?: string;
+}): Promise<{ combinedBatchId: string; paymentIds: string[]; combinedTotalAmount: number }> {
+  const user = auth.currentUser;
+  if (!user) throw new Error('Not signed in');
+  const idToken = await user.getIdToken(true);
+  const res = await safeFetchJson<{
+    success?: boolean;
+    error?: string;
+    combinedBatchId?: string;
+    paymentIds?: string[];
+    combinedTotalAmount?: number;
+  }>('/api/owner/subscriptions/submit-combined', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${idToken}`,
+    },
+    body: JSON.stringify(params),
+  });
+  if (!res.ok || !res.data?.success) {
+    throw new Error(res.error || 'Failed to submit subscription payment.');
+  }
+  return {
+    combinedBatchId: res.data.combinedBatchId || '',
+    paymentIds: res.data.paymentIds || [],
+    combinedTotalAmount: res.data.combinedTotalAmount || 0,
+  };
+}
+
+export async function adminReviewCombinedSubscriptionBatch(params: {
+  paymentIds: string[];
+  decision: 'approved' | 'rejected';
+  adminNotes: string;
+}): Promise<{ processedCount: number; skippedCount: number }> {
+  const user = auth.currentUser;
+  if (!user) throw new Error('Not signed in');
+  const idToken = await user.getIdToken(true);
+  const res = await safeFetchJson<{
+    success?: boolean;
+    error?: string;
+    processedCount?: number;
+    skippedCount?: number;
+  }>('/api/admin/subscriptions/review-combined', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${idToken}`,
+    },
+    body: JSON.stringify(params),
+  });
+  if (!res.ok || !res.data?.success) {
+    throw new Error(res.error || 'Failed to review combined subscription batch.');
+  }
+  return {
+    processedCount: res.data.processedCount || 0,
+    skippedCount: res.data.skippedCount || 0,
+  };
+}
+
+export async function adminUpdateShopSubscriptionDiscount(params: {
+  tenantId: string;
+  discountAmount: number;
+  discountNote: string;
+  priceOverride?: number;
+}): Promise<void> {
+  const user = auth.currentUser;
+  if (!user) throw new Error('Not signed in');
+  const patch: Record<string, unknown> = {
+    subscriptionDiscountAmount: clampNonNeg(params.discountAmount),
+    subscriptionDiscountNote: clampStr(params.discountNote, 240),
+    updatedAt: serverTimestamp(),
+  };
+  if (typeof params.priceOverride === 'number' && params.priceOverride >= 0) {
+    patch.subscriptionPriceOverride = clampNonNeg(params.priceOverride);
+  }
+  await updateDoc(doc(db, 'tenants', params.tenantId), patch);
+  await logAuditEvent({
+    tenantId: params.tenantId,
+    action: 'ADMIN_SUBSCRIPTION_DISCOUNT_UPDATE',
+    entityType: 'tenant',
+    entityId: params.tenantId,
+    summary: clampStr(
+      `Configured shop subscription discount TZS ${Math.round(params.discountAmount).toLocaleString()}${params.discountNote ? ` (${params.discountNote})` : ''}`,
+      400
+    ),
+    newValue: String(params.discountAmount),
+  });
+}
+
 
 
 

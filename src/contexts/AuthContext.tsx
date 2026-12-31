@@ -67,6 +67,7 @@ const PENDING_REG_INTENT_PREFIX = 'ferticare_pending_reg_intent_';
 const LAST_VERIFIED_TENANT_PREFIX = 'ferticare_last_tenant_';
 
 export type StaffAccessState = 'none' | 'active' | 'inactive' | 'unassigned';
+export type WorkspaceScope = 'single_shop' | 'all_shops';
 
 interface AuthContextValue {
   firebaseUser: User | null;
@@ -74,6 +75,11 @@ interface AuthContextValue {
   tenant: Tenant | null;
   employeeRecord: Employee | null;
   authorizedShops: AuthorizedShopSummary[];
+  ownedShops: AuthorizedShopSummary[];
+  workspaceScope: WorkspaceScope;
+  setWorkspaceScope: (scope: WorkspaceScope) => void;
+  enterAllShopsMode: () => void;
+  refreshAuthorizedShops: () => Promise<void>;
   myOwnershipRequests: OwnershipTransferRequest[];
   pendingInviteCode: string;
   setPendingInviteCode: (code: string) => void;
@@ -159,6 +165,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   const [contextError, setContextError] = useState<string | null>(null);
   const [staffAccessState, setStaffAccessState] = useState<StaffAccessState>('none');
   const [supportSession, setSupportSession] = useState<ActiveSupportSession | null>(null);
+  const [workspaceScope, setWorkspaceScopeState] = useState<WorkspaceScope>('single_shop');
   const loadSeqRef = useRef(0);
 
   const setPendingInviteCode = useCallback((code: string) => {
@@ -211,6 +218,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       setMyOwnershipRequests([]);
       setIsSuperAdmin(false);
       setStaffAccessState('none');
+      setWorkspaceScopeState('single_shop');
       setContextError(null);
       setContextResolvedForUid(null);
       setLoadingContext(false);
@@ -464,7 +472,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
               ...shops.map((s) => s.tenantId),
               ...(Array.isArray(loadedProfile.authorizedTenantIds) ? loadedProfile.authorizedTenantIds : []),
             ])
-          ).slice(0, 20);
+          ).slice(0, 50);
 
           updateDoc(userRef, {
             role: targetRole,
@@ -578,10 +586,30 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     }
   }, [loadAccountState]);
 
+  const setWorkspaceScope = useCallback((scope: WorkspaceScope) => {
+    setWorkspaceScopeState(scope);
+  }, []);
+
+  const enterAllShopsMode = useCallback(() => {
+    setWorkspaceScopeState('all_shops');
+  }, []);
+
+  const refreshAuthorizedShops = useCallback(async () => {
+    if (!auth.currentUser || !auth.currentUser.emailVerified) return;
+    const shops = await listAuthorizedShopsForUser(auth.currentUser.uid, profile);
+    setAuthorizedShops(shops);
+  }, [profile]);
+
   const switchShop = useCallback(
     async (targetTenantId: string) => {
       if (!auth.currentUser) throw new Error('Not signed in');
-      const target = authorizedShops.find((s) => s.tenantId === targetTenantId);
+      let currentShops = authorizedShops;
+      let target = currentShops.find((s) => s.tenantId === targetTenantId);
+      if (!target) {
+        currentShops = await listAuthorizedShopsForUser(auth.currentUser.uid, profile, [targetTenantId]);
+        setAuthorizedShops(currentShops);
+        target = currentShops.find((s) => s.tenantId === targetTenantId);
+      }
       if (!target) {
         throw new Error('You do not have active access to that shop.');
       }
@@ -590,14 +618,15 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       } catch {
         // ignore storage errors
       }
+      setWorkspaceScopeState('single_shop');
       await switchUserActiveTenant(
         target.tenantId,
         target.accessRole,
-        authorizedShops.map((s) => s.tenantId)
+        currentShops.map((s) => s.tenantId)
       );
       await loadAccountState(auth.currentUser);
     },
-    [authorizedShops, loadAccountState]
+    [authorizedShops, loadAccountState, profile]
   );
 
   const signInGoogle = async () => {
@@ -779,6 +808,32 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         setSupportSession((prev) =>
           prev && prev.tenant.id === snap.id ? { ...prev, tenant: freshTenant } : prev
         );
+        setAuthorizedShops((prev) =>
+          prev.map((s) =>
+            s.tenantId === snap.id
+              ? {
+                  ...s,
+                  name: freshTenant.name || s.name,
+                  businessType: freshTenant.businessType || s.businessType,
+                  address: freshTenant.address || '',
+                  region: freshTenant.region || '',
+                  district: freshTenant.district || '',
+                  currency: freshTenant.currency || 'TZS',
+                  shopStatus: freshTenant.shopStatus || 'active',
+                  subscriptionStatus: freshTenant.subscriptionStatus || 'trial',
+                  subscriptionPlanId: freshTenant.subscriptionPlanId || '',
+                  subscriptionPlanName: freshTenant.subscriptionPlanName || 'Free Trial',
+                  subscriptionExpiresAt: freshTenant.subscriptionExpiresAt,
+                  isSubscriptionExpired: Boolean(
+                    freshTenant.subscriptionStatus === 'expired' ||
+                      freshTenant.subscriptionStatus === 'suspended' ||
+                      isTimestampExpired(freshTenant.subscriptionExpiresAt)
+                  ),
+                  tenant: freshTenant,
+                }
+              : s
+          )
+        );
         setSubscriptionClockMs(Date.now());
       },
       () => {
@@ -832,15 +887,20 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         (tenantExpiryMs > 0 && tenantExpiryMs <= subscriptionClockMs))
   );
 
+  const ownedShops = authorizedShops.filter((s) => s.accessRole === 'shop_owner');
+
   const permissions: StaffPermissions = isSuperAdmin || isTenantOwner
     ? OWNER_FULL_PERMISSIONS
     : employeeRecord && employeeRecord.isActive
       ? {
           canViewDashboard: employeeRecord.canViewDashboard ?? true,
           canManageSales: employeeRecord.canManageSales,
+          canEditSales: employeeRecord.canEditSales ?? false,
           canManageOrders: employeeRecord.canManageOrders ?? employeeRecord.canManageSales,
           canManageMarketplace: employeeRecord.canManageMarketplace ?? false,
           canManageInventory: employeeRecord.canManageInventory,
+          canTransferStock: employeeRecord.canTransferStock ?? false,
+          canViewBuyingCosts: employeeRecord.canViewBuyingCosts ?? false,
           canManageExpenses: employeeRecord.canManageExpenses,
           canManageCustomers: employeeRecord.canManageCustomers,
           canManageSms: employeeRecord.canManageSms ?? employeeRecord.canManageCustomers,
@@ -873,6 +933,11 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         tenant: effectiveTenant,
         employeeRecord,
         authorizedShops,
+        ownedShops,
+        workspaceScope,
+        setWorkspaceScope,
+        enterAllShopsMode,
+        refreshAuthorizedShops,
         myOwnershipRequests,
         pendingInviteCode,
         setPendingInviteCode,

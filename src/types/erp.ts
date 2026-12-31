@@ -436,6 +436,13 @@ export interface Tenant {
   subscriptionStartAt: Timestamp | null;
   subscriptionExpiresAt: Timestamp | null;
   nextPaymentDueAt?: Timestamp | null;
+  /** Multi-shop operational lifecycle status (defaults to 'active' when omitted for backward compatibility). */
+  shopStatus?: 'active' | 'inactive' | 'archived';
+  archivedAtIso?: string;
+  /** Optional System Admin authorized per-shop subscription discount or custom price override. */
+  subscriptionDiscountAmount?: number;
+  subscriptionDiscountNote?: string;
+  subscriptionPriceOverride?: number;
   createdAt: Timestamp | null;
   updatedAt: Timestamp | null;
 }
@@ -443,9 +450,12 @@ export interface Tenant {
 export interface StaffPermissions {
   canViewDashboard?: boolean;
   canManageSales: boolean;
+  canEditSales?: boolean;
   canManageOrders?: boolean;
   canManageMarketplace?: boolean;
   canManageInventory: boolean;
+  canTransferStock?: boolean;
+  canViewBuyingCosts?: boolean;
   canManageExpenses: boolean;
   canManageCustomers: boolean;
   canManageSms?: boolean;
@@ -666,6 +676,9 @@ export interface StockTransfer {
   direction: 'outgoing' | 'incoming';
   sourceLocation: string;
   destinationLocation: string;
+  sourceTenantId?: string;
+  destinationTenantId?: string;
+  linkedTransferId?: string;
   items: StockTransferItem[];
   status: 'pending' | 'approved' | 'completed' | 'rejected' | 'cancelled';
   notes: string;
@@ -1328,6 +1341,12 @@ export interface SubscriptionPayment {
   status: 'pending' | 'approved' | 'rejected';
   adminNotes: string;
   reviewedByUid: string;
+  /** Optional multi-shop combined payment tracking fields (additive, backward compatible). */
+  paymentScope?: 'single_shop' | 'combined_multi_shop';
+  combinedBatchId?: string;
+  combinedTotalAmount?: number;
+  combinedShopCount?: number;
+  discountAmount?: number;
   createdAt: Timestamp | null;
   updatedAt: Timestamp | null;
 }

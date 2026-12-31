@@ -6489,6 +6489,1123 @@ ${JSON.stringify(compactCustomers)}`;
     }
   });
 
+  // =========================================================
+  // MULTI-SHOP OWNER OPERATIONS & COMBINED SUBSCRIPTION BILLING
+  // =========================================================
+
+  const makeMultiShopId = (prefix: string): string =>
+    `${prefix}_${Date.now().toString(36)}_${crypto.randomBytes(4).toString('hex')}`;
+
+  const clampServerStr = (val: unknown, max: number): string =>
+    typeof val === 'string' ? val.trim().slice(0, max) : '';
+
+  const isTenantExpiredServer = (tenantDoc: Record<string, unknown>): boolean => {
+    const status = typeof tenantDoc.subscriptionStatus === 'string' ? tenantDoc.subscriptionStatus : '';
+    if (status === 'expired' || status === 'suspended') return true;
+    const rawExp = tenantDoc.subscriptionExpiresAt;
+    if (typeof rawExp === 'string' && rawExp) {
+      const ms = Date.parse(rawExp);
+      if (Number.isFinite(ms) && ms <= Date.now()) return true;
+    }
+    return false;
+  };
+
+  // 1. Explicit, Authorized, Audited Cross-Shop Stock Transfer (Owner / Super Admin)
+  app.post('/api/owner/stock-transfer', async (req: Request, res: Response) => {
+    try {
+      const caller = await verifyFirebaseBearer(req);
+      if (!caller.emailVerified) {
+        res.status(403).json({ success: false, errorCode: 'EMAIL_UNVERIFIED', error: 'Verify your email before transferring stock.' });
+        return;
+      }
+
+      const body = (req.body ?? {}) as {
+        sourceTenantId?: string;
+        destinationTenantId?: string;
+        productId?: string;
+        quantity?: number;
+        notes?: string;
+      };
+
+      const sourceTenantId = clampServerStr(body.sourceTenantId, 128);
+      const destinationTenantId = clampServerStr(body.destinationTenantId, 128);
+      const productId = clampServerStr(body.productId, 128);
+      const quantity = Number(body.quantity);
+      const notes = clampServerStr(body.notes, 450);
+
+      if (!VALID_ID_REGEX.test(sourceTenantId) || !VALID_ID_REGEX.test(destinationTenantId) || !VALID_ID_REGEX.test(productId)) {
+        res.status(400).json({ success: false, errorCode: 'INVALID_PARAMS', error: 'Valid source shop, destination shop, and product ID are required.' });
+        return;
+      }
+      if (sourceTenantId === destinationTenantId) {
+        res.status(400).json({ success: false, errorCode: 'SAME_SHOP', error: 'Source and destination shops must be different.' });
+        return;
+      }
+      if (!Number.isFinite(quantity) || quantity <= 0 || quantity > 1_000_000) {
+        res.status(400).json({ success: false, errorCode: 'INVALID_QUANTITY', error: 'Transfer quantity must be greater than zero.' });
+        return;
+      }
+
+      const adminDiag = await evaluateSuperAdminCaller(caller);
+      const isAdminCaller = adminDiag.isSystemAdmin;
+
+      const [sourceTenant, destTenant] = await Promise.all([
+        fetchFirestoreDocAsUser(`tenants/${sourceTenantId}`, caller.token),
+        fetchFirestoreDocAsUser(`tenants/${destinationTenantId}`, caller.token),
+      ]);
+
+      if (!sourceTenant || !destTenant) {
+        res.status(404).json({ success: false, errorCode: 'SHOP_NOT_FOUND', error: 'One or both shops could not be found or accessed.' });
+        return;
+      }
+
+      if (!isAdminCaller && (sourceTenant.ownerId !== caller.uid || destTenant.ownerId !== caller.uid)) {
+        res.status(403).json({
+          success: false,
+          errorCode: 'OWNERSHIP_REQUIRED',
+          error: 'Only the verified owner of both source and destination shops can transfer stock between them.',
+        });
+        return;
+      }
+
+      const srcStatus = typeof sourceTenant.shopStatus === 'string' ? sourceTenant.shopStatus : 'active';
+      const dstStatus = typeof destTenant.shopStatus === 'string' ? destTenant.shopStatus : 'active';
+      if (srcStatus === 'archived' || dstStatus === 'archived') {
+        res.status(400).json({ success: false, errorCode: 'SHOP_ARCHIVED', error: 'Cannot transfer stock to or from an archived shop.' });
+        return;
+      }
+      if (!isAdminCaller && (isTenantExpiredServer(sourceTenant) || isTenantExpiredServer(destTenant))) {
+        res.status(403).json({
+          success: false,
+          errorCode: 'SUBSCRIPTION_EXPIRED',
+          error: 'Both shops must have an active subscription to complete a cross-shop stock transfer.',
+        });
+        return;
+      }
+
+      const sourceProduct = await fetchFirestoreDocAsUser(`tenants/${sourceTenantId}/products/${productId}`, caller.token);
+      if (!sourceProduct) {
+        res.status(404).json({ success: false, errorCode: 'PRODUCT_NOT_FOUND', error: 'Source product not found.' });
+        return;
+      }
+
+      const currentSourceStock = Number(sourceProduct.stockQuantity ?? 0);
+      if (!Number.isFinite(currentSourceStock) || currentSourceStock < quantity) {
+        res.status(400).json({
+          success: false,
+          errorCode: 'INSUFFICIENT_STOCK',
+          error: `Insufficient stock in ${String(sourceTenant.name || sourceTenantId)}. Available: ${currentSourceStock}, requested: ${quantity}.`,
+        });
+        return;
+      }
+
+      const destProducts = await fetchFirestoreCollectionAsUser(`tenants/${destinationTenantId}/products`, caller.token, 500);
+      const srcSku = String(sourceProduct.sku || '').trim().toLowerCase();
+      const srcName = String(sourceProduct.name || '').trim().toLowerCase();
+      const matchedDestProduct =
+        destProducts.find((p) => srcSku && String(p.sku || '').trim().toLowerCase() === srcSku) ||
+        destProducts.find((p) => srcName && String(p.name || '').trim().toLowerCase() === srcName) ||
+        null;
+
+      const sourceCostDoc = await fetchFirestoreDocAsUser(`tenants/${sourceTenantId}/productCosts/${productId}`, caller.token).catch(() => null);
+      const unitBuyingCost = Number(sourceCostDoc?.buyingPrice ?? sourceProduct.purchasePrice ?? 0) || 0;
+
+      const sourceRemainingStock = Math.max(0, Number((currentSourceStock - quantity).toFixed(4)));
+      const transferNumber = `TRF-${Date.now().toString(36).toUpperCase().slice(-6)}`;
+      const sourceTransferId = makeMultiShopId('trf');
+      const destinationTransferId = makeMultiShopId('trf');
+      const srcMoveId = makeMultiShopId('mov');
+      const dstMoveId = makeMultiShopId('mov');
+      const nowIso = new Date().toISOString();
+      const actorName = clampServerStr(caller.email.split('@')[0] || 'Shop Owner', 120) || 'Shop Owner';
+      const sourceShopLabel = clampServerStr(
+        `${String(sourceTenant.name || sourceTenantId)}${sourceTenant.region ? ` (${String(sourceTenant.region)})` : ''}`,
+        140
+      );
+      const destShopLabel = clampServerStr(
+        `${String(destTenant.name || destinationTenantId)}${destTenant.region ? ` (${String(destTenant.region)})` : ''}`,
+        140
+      );
+
+      const writes: FirestoreBatchWriteSpec[] = [];
+
+      // 1. Deduct stock in source shop
+      writes.push({
+        docPath: `tenants/${sourceTenantId}/products/${productId}`,
+        fields: { stockQuantity: sourceRemainingStock },
+        updateMaskFields: ['stockQuantity', 'updatedAt'],
+        serverTimestampFields: ['updatedAt'],
+      });
+
+      // 2. Add stock in destination shop (update matching SKU/name or create new isolated product)
+      let destProductId = '';
+      let destPrevStock = 0;
+      let destinationNewStock = quantity;
+
+      if (matchedDestProduct && typeof matchedDestProduct.id === 'string') {
+        destProductId = matchedDestProduct.id;
+        destPrevStock = Number(matchedDestProduct.stockQuantity ?? 0) || 0;
+        destinationNewStock = Number((destPrevStock + quantity).toFixed(4));
+        writes.push({
+          docPath: `tenants/${destinationTenantId}/products/${destProductId}`,
+          fields: { stockQuantity: destinationNewStock },
+          updateMaskFields: ['stockQuantity', 'updatedAt'],
+          serverTimestampFields: ['updatedAt'],
+        });
+      } else {
+        destProductId = makeMultiShopId('prod');
+        destPrevStock = 0;
+        destinationNewStock = quantity;
+        writes.push({
+          docPath: `tenants/${destinationTenantId}/products/${destProductId}`,
+          fields: {
+            tenantId: destinationTenantId,
+            sku: clampServerStr(sourceProduct.sku || `SKU-${destProductId.slice(-6)}`, 64) || 'SKU-TRF',
+            name: clampServerStr(sourceProduct.name || 'Transferred Product', 160) || 'Transferred Product',
+            category: clampServerStr(sourceProduct.category || 'General', 80) || 'General',
+            description: clampServerStr(sourceProduct.description || '', 800),
+            purchasePrice: unitBuyingCost,
+            sellingPrice: Math.max(0, Number(sourceProduct.sellingPrice ?? 0) || 0),
+            stockQuantity: destinationNewStock,
+            lowStockThreshold: Math.max(0, Number(sourceProduct.lowStockThreshold ?? 5) || 5),
+            expiryDate: clampServerStr(sourceProduct.expiryDate || '', 32),
+            unit: clampServerStr(sourceProduct.unit || 'pcs', 32) || 'pcs',
+            isPublic: false,
+            createdBy: caller.uid,
+          },
+          serverTimestampFields: ['createdAt', 'updatedAt'],
+          mustNotExist: true,
+        });
+        if (unitBuyingCost >= 0) {
+          writes.push({
+            docPath: `tenants/${destinationTenantId}/productCosts/${destProductId}`,
+            fields: {
+              tenantId: destinationTenantId,
+              productId: destProductId,
+              buyingPrice: unitBuyingCost,
+              suggestedBuyingPrice: unitBuyingCost,
+              updatedBy: caller.uid,
+            },
+            serverTimestampFields: ['updatedAt'],
+          });
+        }
+      }
+
+      const transferItems = [
+        {
+          productId,
+          productName: clampServerStr(sourceProduct.name || 'Product', 160),
+          sku: clampServerStr(sourceProduct.sku || '', 64),
+          quantity,
+          unitCost: unitBuyingCost,
+        },
+      ];
+
+      // 3. Outgoing transfer record in source shop
+      writes.push({
+        docPath: `tenants/${sourceTenantId}/stockTransfers/${sourceTransferId}`,
+        fields: {
+          tenantId: sourceTenantId,
+          transferNumber,
+          direction: 'outgoing',
+          sourceLocation: sourceShopLabel,
+          destinationLocation: destShopLabel,
+          sourceTenantId,
+          destinationTenantId,
+          linkedTransferId: destinationTransferId,
+          items: transferItems,
+          status: 'completed',
+          notes: notes || `Cross-shop transfer to ${destShopLabel}`,
+          approvedByUid: caller.uid,
+          approvedByName: actorName,
+          approvedAtIso: nowIso,
+          createdByUid: caller.uid,
+          createdByName: actorName,
+        },
+        serverTimestampFields: ['createdAt', 'updatedAt'],
+        mustNotExist: true,
+      });
+
+      // 4. Incoming transfer record in destination shop
+      writes.push({
+        docPath: `tenants/${destinationTenantId}/stockTransfers/${destinationTransferId}`,
+        fields: {
+          tenantId: destinationTenantId,
+          transferNumber,
+          direction: 'incoming',
+          sourceLocation: sourceShopLabel,
+          destinationLocation: destShopLabel,
+          sourceTenantId,
+          destinationTenantId,
+          linkedTransferId: sourceTransferId,
+          items: [{ ...transferItems[0], productId: destProductId }],
+          status: 'completed',
+          notes: notes || `Cross-shop transfer from ${sourceShopLabel}`,
+          approvedByUid: caller.uid,
+          approvedByName: actorName,
+          approvedAtIso: nowIso,
+          createdByUid: caller.uid,
+          createdByName: actorName,
+        },
+        serverTimestampFields: ['createdAt', 'updatedAt'],
+        mustNotExist: true,
+      });
+
+      // 5. Stock movements in BOTH shops
+      writes.push({
+        docPath: `tenants/${sourceTenantId}/stockMovements/${srcMoveId}`,
+        fields: {
+          tenantId: sourceTenantId,
+          productId,
+          productName: clampServerStr(sourceProduct.name || 'Product', 160),
+          type: 'transfer_out',
+          quantityChange: -quantity,
+          previousStock: currentSourceStock,
+          newStock: sourceRemainingStock,
+          reason: clampServerStr(`Cross-shop transfer ${transferNumber} to ${destShopLabel}`, 300),
+          unitCost: unitBuyingCost,
+          referenceId: sourceTransferId,
+          destinationShop: destShopLabel,
+          performedBy: caller.uid,
+          performedByName: actorName,
+        },
+        serverTimestampFields: ['createdAt'],
+        mustNotExist: true,
+      });
+
+      writes.push({
+        docPath: `tenants/${destinationTenantId}/stockMovements/${dstMoveId}`,
+        fields: {
+          tenantId: destinationTenantId,
+          productId: destProductId,
+          productName: clampServerStr(sourceProduct.name || 'Product', 160),
+          type: 'transfer_in',
+          quantityChange: quantity,
+          previousStock: destPrevStock,
+          newStock: destinationNewStock,
+          reason: clampServerStr(`Cross-shop transfer ${transferNumber} from ${sourceShopLabel}`, 300),
+          unitCost: unitBuyingCost,
+          referenceId: destinationTransferId,
+          destinationShop: sourceShopLabel,
+          performedBy: caller.uid,
+          performedByName: actorName,
+        },
+        serverTimestampFields: ['createdAt'],
+        mustNotExist: true,
+      });
+
+      // 6. Immutable audit logs in BOTH shops + global audit trail
+      const srcLogId = makeMultiShopId('log');
+      const dstLogId = makeMultiShopId('log');
+      const summaryText = clampServerStr(
+        `Cross-shop stock transfer ${transferNumber}: ${quantity} x ${String(sourceProduct.name || '')} from ${sourceShopLabel} to ${destShopLabel}`,
+        400
+      );
+      const baseAudit = {
+        actorUid: caller.uid,
+        actorEmail: clampServerStr(caller.email, 200),
+        actorName,
+        action: 'CROSS_SHOP_STOCK_TRANSFER',
+        entityType: 'stockTransfer',
+        summary: summaryText,
+        previousValue: `${currentSourceStock}`,
+        newValue: `${sourceRemainingStock} -> ${destinationNewStock}`,
+      };
+      writes.push({
+        docPath: `tenants/${sourceTenantId}/auditLogs/${srcLogId}`,
+        fields: { ...baseAudit, tenantId: sourceTenantId, entityId: sourceTransferId },
+        serverTimestampFields: ['createdAt'],
+      });
+      writes.push({
+        docPath: `tenants/${destinationTenantId}/auditLogs/${dstLogId}`,
+        fields: { ...baseAudit, tenantId: destinationTenantId, entityId: destinationTransferId },
+        serverTimestampFields: ['createdAt'],
+      });
+      writes.push({
+        docPath: `auditLogs/${srcLogId}`,
+        fields: { ...baseAudit, tenantId: sourceTenantId, entityId: sourceTransferId },
+        serverTimestampFields: ['createdAt'],
+      });
+
+      await commitFirestoreBatchAsUser(writes, caller.token);
+
+      res.json({
+        success: true,
+        transferNumber,
+        sourceTransferId,
+        destinationTransferId,
+        sourceRemainingStock,
+        destinationNewStock,
+      });
+    } catch (err) {
+      if (err instanceof FirestoreAccessError) {
+        res.status(err.httpStatus).json({ success: false, errorCode: 'FIRESTORE_DENIED', error: err.detail });
+        return;
+      }
+      const msg = err instanceof Error ? err.message : 'Cross-shop stock transfer failed.';
+      if (msg === 'UNAUTHENTICATED') {
+        res.status(401).json({ success: false, errorCode: 'UNAUTHENTICATED', error: 'Authentication required.' });
+        return;
+      }
+      res.status(400).json({ success: false, errorCode: 'STOCK_TRANSFER_ERROR', error: msg });
+    }
+  });
+
+  // 2. Central Multi-Shop Employee Assignment, Transfer, Suspension & Granular Permissions
+  app.post('/api/owner/employees/cross-shop-assign', async (req: Request, res: Response) => {
+    try {
+      const caller = await verifyFirebaseBearer(req);
+      if (!caller.emailVerified) {
+        res.status(403).json({ success: false, errorCode: 'EMAIL_UNVERIFIED', error: 'Verify your email before managing employees.' });
+        return;
+      }
+
+      const body = (req.body ?? {}) as {
+        action?: 'assign_to_shop' | 'transfer_shop' | 'suspend' | 'activate' | 'update_permissions';
+        sourceTenantId?: string;
+        targetTenantId?: string;
+        employeeUid?: string;
+        employeeEmail?: string;
+        fullName?: string;
+        role?: string;
+        permissions?: Record<string, unknown>;
+        deactivateSource?: boolean;
+        reason?: string;
+      };
+
+      const action = body.action;
+      const targetTenantId = clampServerStr(body.targetTenantId, 128);
+      const sourceTenantId = clampServerStr(body.sourceTenantId, 128);
+      const employeeUid = clampServerStr(body.employeeUid, 128);
+      const employeeEmail = clampServerStr(body.employeeEmail, 200);
+      const fullName = clampServerStr(body.fullName, 120) || employeeEmail.split('@')[0] || 'Staff Member';
+      const role = clampServerStr(body.role, 40) || 'sales_staff';
+      const reason = clampServerStr(body.reason, 240);
+
+      if (
+        !action ||
+        !['assign_to_shop', 'transfer_shop', 'suspend', 'activate', 'update_permissions'].includes(action) ||
+        !VALID_ID_REGEX.test(targetTenantId) ||
+        !VALID_ID_REGEX.test(employeeUid)
+      ) {
+        res.status(400).json({ success: false, errorCode: 'INVALID_PARAMS', error: 'Valid action, target shop, and employee UID are required.' });
+        return;
+      }
+
+      const adminDiag = await evaluateSuperAdminCaller(caller);
+      const isAdminCaller = adminDiag.isSystemAdmin;
+
+      const targetTenant = await fetchFirestoreDocAsUser(`tenants/${targetTenantId}`, caller.token);
+      if (!targetTenant) {
+        res.status(404).json({ success: false, errorCode: 'SHOP_NOT_FOUND', error: 'Target shop not found.' });
+        return;
+      }
+      if (!isAdminCaller && targetTenant.ownerId !== caller.uid) {
+        res.status(403).json({ success: false, errorCode: 'OWNERSHIP_REQUIRED', error: 'You do not own the target shop.' });
+        return;
+      }
+      if (!isAdminCaller && isTenantExpiredServer(targetTenant)) {
+        res.status(403).json({ success: false, errorCode: 'SUBSCRIPTION_EXPIRED', error: 'Target shop subscription is expired. Renew it to modify staff assignments.' });
+        return;
+      }
+
+      if (sourceTenantId && sourceTenantId !== targetTenantId) {
+        if (!VALID_ID_REGEX.test(sourceTenantId)) {
+          res.status(400).json({ success: false, errorCode: 'INVALID_SOURCE_SHOP', error: 'Invalid source shop ID.' });
+          return;
+        }
+        const sourceTenant = await fetchFirestoreDocAsUser(`tenants/${sourceTenantId}`, caller.token);
+        if (!sourceTenant || (!isAdminCaller && sourceTenant.ownerId !== caller.uid)) {
+          res.status(403).json({ success: false, errorCode: 'SOURCE_OWNERSHIP_REQUIRED', error: 'You do not own the source shop.' });
+          return;
+        }
+      }
+
+      const existingTargetEmp = await fetchFirestoreDocAsUser(
+        `tenants/${targetTenantId}/employees/${employeeUid}`,
+        caller.token
+      );
+      const p = (body.permissions ?? {}) as Record<string, unknown>;
+      const permFields: Record<string, unknown> = {
+        canViewDashboard: p.canViewDashboard !== false,
+        canManageSales: Boolean(p.canManageSales),
+        canEditSales: Boolean(p.canEditSales),
+        canManageOrders: Boolean(p.canManageOrders),
+        canManageMarketplace: Boolean(p.canManageMarketplace),
+        canManageInventory: Boolean(p.canManageInventory),
+        canTransferStock: Boolean(p.canTransferStock),
+        canViewBuyingCosts: Boolean(p.canViewBuyingCosts),
+        canManageExpenses: Boolean(p.canManageExpenses),
+        canManageCustomers: Boolean(p.canManageCustomers),
+        canManageSms: Boolean(p.canManageSms),
+        canManageFollowUps: Boolean(p.canManageFollowUps),
+        canManageDebts: Boolean(p.canManageDebts),
+        canManageSavings: Boolean(p.canManageSavings),
+        canManageSuppliers: Boolean(p.canManageSuppliers),
+        canViewReports: Boolean(p.canViewReports),
+        canManageTeam: Boolean(p.canManageTeam),
+        canViewAuditTrail: Boolean(p.canViewAuditTrail),
+        canManageSettings: Boolean(p.canManageSettings),
+        canManagePatients: Boolean(p.canManagePatients),
+        canManageTriage: Boolean(p.canManageTriage),
+        canManageConsultations: Boolean(p.canManageConsultations),
+        canManageLab: Boolean(p.canManageLab),
+        canManageDental: Boolean(p.canManageDental),
+        canManageRadiology: Boolean(p.canManageRadiology),
+        canManagePrescriptions: Boolean(p.canManagePrescriptions),
+        canManageInpatient: Boolean(p.canManageInpatient),
+        canManageInsurance: Boolean(p.canManageInsurance),
+        canManageMedicalCatalogue: Boolean(p.canManageMedicalCatalogue),
+      };
+
+      const writes: FirestoreBatchWriteSpec[] = [];
+      let message = 'Employee assignment updated.';
+
+      if (action === 'suspend' || action === 'activate') {
+        if (!existingTargetEmp) {
+          res.status(404).json({ success: false, errorCode: 'EMPLOYEE_NOT_FOUND', error: 'Employee record not found in target shop.' });
+          return;
+        }
+        const activeFlag = action === 'activate';
+        writes.push({
+          docPath: `tenants/${targetTenantId}/employees/${employeeUid}`,
+          fields: {
+            isActive: activeFlag,
+            status: activeFlag ? 'active' : 'suspended',
+            suspendedReason: activeFlag ? '' : reason || 'Suspended by shop owner',
+          },
+          updateMaskFields: ['isActive', 'status', 'suspendedReason', 'updatedAt'],
+          serverTimestampFields: ['updatedAt'],
+        });
+        message = activeFlag ? `${fullName} reactivated in ${String(targetTenant.name || '')}.` : `${fullName} suspended from ${String(targetTenant.name || '')}.`;
+      } else if (action === 'update_permissions') {
+        if (!existingTargetEmp) {
+          res.status(404).json({ success: false, errorCode: 'EMPLOYEE_NOT_FOUND', error: 'Employee record not found in target shop.' });
+          return;
+        }
+        const updateFields: Record<string, unknown> = {
+          fullName,
+          role,
+          ...permFields,
+        };
+        writes.push({
+          docPath: `tenants/${targetTenantId}/employees/${employeeUid}`,
+          fields: updateFields,
+          updateMaskFields: [...Object.keys(updateFields), 'updatedAt'],
+          serverTimestampFields: ['updatedAt'],
+        });
+        message = `Permissions updated for ${fullName} in ${String(targetTenant.name || '')}.`;
+      } else {
+        // assign_to_shop or transfer_shop
+        if (existingTargetEmp) {
+          const updateFields: Record<string, unknown> = {
+            fullName,
+            role,
+            isActive: true,
+            status: 'active',
+            suspendedReason: '',
+            ...permFields,
+          };
+          writes.push({
+            docPath: `tenants/${targetTenantId}/employees/${employeeUid}`,
+            fields: updateFields,
+            updateMaskFields: [...Object.keys(updateFields), 'updatedAt'],
+            serverTimestampFields: ['updatedAt'],
+          });
+        } else {
+          writes.push({
+            docPath: `tenants/${targetTenantId}/employees/${employeeUid}`,
+            fields: {
+              tenantId: targetTenantId,
+              userId: employeeUid,
+              inviteId: '',
+              email: employeeEmail || 'staff@ferticare.local',
+              fullName,
+              role,
+              isActive: true,
+              status: 'active',
+              ...permFields,
+            },
+            serverTimestampFields: ['createdAt', 'updatedAt'],
+            mustNotExist: true,
+          });
+        }
+
+        if (action === 'transfer_shop' && body.deactivateSource && sourceTenantId && sourceTenantId !== targetTenantId) {
+          const existingSrcEmp = await fetchFirestoreDocAsUser(
+            `tenants/${sourceTenantId}/employees/${employeeUid}`,
+            caller.token
+          );
+          if (existingSrcEmp) {
+            writes.push({
+              docPath: `tenants/${sourceTenantId}/employees/${employeeUid}`,
+              fields: {
+                isActive: false,
+                status: 'inactive',
+                suspendedReason: reason || `Transferred to ${String(targetTenant.name || targetTenantId)}`,
+              },
+              updateMaskFields: ['isActive', 'status', 'suspendedReason', 'updatedAt'],
+              serverTimestampFields: ['updatedAt'],
+            });
+          }
+        }
+        message =
+          action === 'transfer_shop'
+            ? `${fullName} transferred to ${String(targetTenant.name || targetTenantId)}.`
+            : `${fullName} assigned to ${String(targetTenant.name || targetTenantId)}.`;
+      }
+
+      const logId = makeMultiShopId('log');
+      const actorName = clampServerStr(caller.email.split('@')[0] || 'Shop Owner', 120) || 'Shop Owner';
+      const auditFields = {
+        tenantId: targetTenantId,
+        actorUid: caller.uid,
+        actorEmail: clampServerStr(caller.email, 200),
+        actorName,
+        action: `EMPLOYEE_${action.toUpperCase()}`,
+        entityType: 'employee',
+        entityId: employeeUid,
+        summary: clampServerStr(`${message}${reason ? ` — ${reason}` : ''}`, 400),
+        newValue: clampServerStr(`${role} @ ${String(targetTenant.name || targetTenantId)}`, 400),
+      };
+      writes.push({
+        docPath: `tenants/${targetTenantId}/auditLogs/${logId}`,
+        fields: auditFields,
+        serverTimestampFields: ['createdAt'],
+      });
+      writes.push({
+        docPath: `auditLogs/${logId}`,
+        fields: auditFields,
+        serverTimestampFields: ['createdAt'],
+      });
+
+      await commitFirestoreBatchAsUser(writes, caller.token);
+
+      // Best-effort append targetTenantId to employee's authorizedTenantIds so they discover the new shop immediately
+      if (action === 'assign_to_shop' || action === 'transfer_shop') {
+        try {
+          const transformUrl = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(PROJECT_ID)}/databases/${encodeURIComponent(DATABASE_ID)}/documents:commit`;
+          const userDocName = `projects/${PROJECT_ID}/databases/${DATABASE_ID}/documents/users/${employeeUid}`;
+          await fetch(transformUrl, {
+            method: 'POST',
+            headers: {
+              Authorization: `Bearer ${caller.token}`,
+              'Content-Type': 'application/json',
+            },
+            body: JSON.stringify({
+              writes: [
+                {
+                  transform: {
+                    document: userDocName,
+                    fieldTransforms: [
+                      {
+                        fieldPath: 'authorizedTenantIds',
+                        appendMissingElements: { values: [{ stringValue: targetTenantId }] },
+                      },
+                      {
+                        fieldPath: 'updatedAt',
+                        setToServerValue: 'REQUEST_TIME',
+                      },
+                    ],
+                  },
+                },
+              ],
+            }),
+          });
+        } catch {
+          // Non-blocking: employee may already have targetTenantId listed
+        }
+      }
+
+      res.json({ success: true, message });
+    } catch (err) {
+      if (err instanceof FirestoreAccessError) {
+        res.status(err.httpStatus).json({ success: false, errorCode: 'FIRESTORE_DENIED', error: err.detail });
+        return;
+      }
+      const msg = err instanceof Error ? err.message : 'Employee update failed.';
+      if (msg === 'UNAUTHENTICATED') {
+        res.status(401).json({ success: false, errorCode: 'UNAUTHENTICATED', error: 'Authentication required.' });
+        return;
+      }
+      res.status(400).json({ success: false, errorCode: 'EMPLOYEE_MANAGE_ERROR', error: msg });
+    }
+  });
+
+  // 3. Per-Shop & Combined Multi-Shop Subscription Payment Submission (Atomic Allocation + Duplicate Prevention)
+  app.post('/api/owner/subscriptions/submit-combined', async (req: Request, res: Response) => {
+    try {
+      const caller = await verifyFirebaseBearer(req);
+      if (!caller.emailVerified) {
+        res.status(403).json({ success: false, errorCode: 'EMAIL_UNVERIFIED', error: 'Verify your email before submitting subscription payments.' });
+        return;
+      }
+
+      const body = (req.body ?? {}) as {
+        allocations?: Array<{
+          tenantId?: string;
+          tenantName?: string;
+          planId?: string;
+          planName?: string;
+          amount?: number;
+          discountAmount?: number;
+          currency?: string;
+        }>;
+        paymentMethod?: string;
+        transactionReference?: string;
+        proofUrl?: string;
+      };
+
+      const rawAllocations = Array.isArray(body.allocations) ? body.allocations : [];
+      const paymentMethod = clampServerStr(body.paymentMethod, 32);
+      const transactionReference = clampServerStr(body.transactionReference, 120);
+      const proofUrl = clampServerStr(body.proofUrl, 200_000);
+
+      if (rawAllocations.length === 0 || rawAllocations.length > 50) {
+        res.status(400).json({ success: false, errorCode: 'INVALID_ALLOCATIONS', error: 'Select between 1 and 50 shops to pay for.' });
+        return;
+      }
+      if (!['mobile_money', 'bank_transfer', 'card', 'cash', 'other'].includes(paymentMethod)) {
+        res.status(400).json({ success: false, errorCode: 'INVALID_PAYMENT_METHOD', error: 'Select a valid payment method.' });
+        return;
+      }
+      if (transactionReference.length < 3) {
+        res.status(400).json({ success: false, errorCode: 'INVALID_REFERENCE', error: 'Enter a valid transaction reference (at least 3 characters).' });
+        return;
+      }
+
+      const seenTenants = new Set<string>();
+      for (const a of rawAllocations) {
+        const tid = clampServerStr(a.tenantId, 128);
+        const pid = clampServerStr(a.planId, 128);
+        if (!VALID_ID_REGEX.test(tid) || !VALID_ID_REGEX.test(pid)) {
+          res.status(400).json({ success: false, errorCode: 'INVALID_ALLOCATION_ITEM', error: 'Each selected shop must have a valid shop ID and package ID.' });
+          return;
+        }
+        if (seenTenants.has(tid)) {
+          res.status(400).json({ success: false, errorCode: 'DUPLICATE_SHOP_IN_BATCH', error: 'Each shop can only appear once in a single payment submission.' });
+          return;
+        }
+        seenTenants.add(tid);
+      }
+
+      const adminDiag = await evaluateSuperAdminCaller(caller);
+      const isAdminCaller = adminDiag.isSystemAdmin;
+
+      // Load active plans & verify every shop is owned by caller
+      const [planDocs, tenantDocs] = await Promise.all([
+        fetchFirestoreCollectionAsUser('subscriptionPlans', caller.token, 100),
+        Promise.all(rawAllocations.map((a) => fetchFirestoreDocAsUser(`tenants/${clampServerStr(a.tenantId, 128)}`, caller.token))),
+      ]);
+
+      const planMap = new Map<string, Record<string, unknown>>();
+      for (const p of planDocs) {
+        if (typeof p.id === 'string') planMap.set(p.id, p);
+      }
+
+      const verifiedAllocations: Array<{
+        tenantId: string;
+        tenantName: string;
+        planId: string;
+        planName: string;
+        amount: number;
+        discountAmount: number;
+        currency: string;
+      }> = [];
+
+      for (let i = 0; i < rawAllocations.length; i++) {
+        const reqItem = rawAllocations[i];
+        const tid = clampServerStr(reqItem.tenantId, 128);
+        const pid = clampServerStr(reqItem.planId, 128);
+        const tDoc = tenantDocs[i];
+        if (!tDoc) {
+          res.status(404).json({ success: false, errorCode: 'SHOP_NOT_FOUND', error: `Shop ${tid} was not found.` });
+          return;
+        }
+        if (!isAdminCaller && tDoc.ownerId !== caller.uid) {
+          res.status(403).json({
+            success: false,
+            errorCode: 'OWNERSHIP_REQUIRED',
+            error: `You are not authorized to submit subscription payments for ${String(tDoc.name || tid)}.`,
+          });
+          return;
+        }
+        const planDoc = planMap.get(pid);
+        if (!planDoc || planDoc.isActive === false) {
+          res.status(400).json({ success: false, errorCode: 'PLAN_NOT_FOUND', error: `Subscription package ${pid} is not active.` });
+          return;
+        }
+
+        const basePrice = Math.max(0, Number(planDoc.price ?? 0) || 0);
+        const authorizedDiscount = Math.max(0, Number(tDoc.subscriptionDiscountAmount ?? 0) || 0);
+        const priceOverride =
+          typeof tDoc.subscriptionPriceOverride === 'number' && tDoc.subscriptionPriceOverride > 0
+            ? tDoc.subscriptionPriceOverride
+            : undefined;
+        const authoritativeNet = Math.max(0, (priceOverride ?? basePrice) - authorizedDiscount);
+
+        verifiedAllocations.push({
+          tenantId: tid,
+          tenantName: clampServerStr(tDoc.name || reqItem.tenantName || tid, 120),
+          planId: pid,
+          planName: clampServerStr(planDoc.name || reqItem.planName || 'Subscription', 80),
+          amount: authoritativeNet,
+          discountAmount: authorizedDiscount,
+          currency: clampServerStr(planDoc.currency || reqItem.currency || 'TZS', 10) || 'TZS',
+        });
+      }
+
+      // Duplicate transaction reference prevention across caller's payments
+      const normRef = transactionReference.toLowerCase();
+      try {
+        const queryUrl = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(PROJECT_ID)}/databases/${encodeURIComponent(DATABASE_ID)}/documents:runQuery`;
+        const qResp = await fetch(queryUrl, {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${caller.token}`,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({
+            structuredQuery: {
+              from: [{ collectionId: 'subscriptionPayments' }],
+              where: {
+                fieldFilter: {
+                  field: { fieldPath: 'submittedByUid' },
+                  op: 'EQUAL',
+                  value: { stringValue: caller.uid },
+                },
+              },
+              limit: 200,
+            },
+          }),
+        });
+        if (qResp.ok) {
+          const rows = (await qResp.json()) as Array<{ document?: { name?: string; fields?: Record<string, Record<string, unknown>> } }>;
+          for (const r of rows) {
+            if (!r.document) continue;
+            const parsed = parseFirestoreDoc(r.document);
+            const existingRef = String(parsed.transactionReference || '').trim().toLowerCase();
+            const existingStatus = String(parsed.status || '');
+            if (existingRef === normRef && (existingStatus === 'pending' || existingStatus === 'approved')) {
+              res.status(409).json({
+                success: false,
+                errorCode: 'DUPLICATE_TRANSACTION_REFERENCE',
+                error: `Transaction reference "${transactionReference}" has already been submitted (${existingStatus}). Please use a unique payment reference.`,
+              });
+              return;
+            }
+          }
+        }
+      } catch {
+        // Continue if query unavailable; client-side also guards duplicates
+      }
+
+      const combinedBatchId = makeMultiShopId('batch');
+      const combinedTotalAmount = verifiedAllocations.reduce((s, a) => s + a.amount, 0);
+      const paymentScope = verifiedAllocations.length > 1 ? 'combined_multi_shop' : 'single_shop';
+      const paymentIds: string[] = [];
+      const writes: FirestoreBatchWriteSpec[] = [];
+      const actorName = clampServerStr(caller.email.split('@')[0] || 'Shop Owner', 120) || 'Shop Owner';
+
+      for (const alloc of verifiedAllocations) {
+        const payId = makeMultiShopId('pay');
+        paymentIds.push(payId);
+        const payFields: Record<string, unknown> = {
+          tenantId: alloc.tenantId,
+          tenantName: alloc.tenantName,
+          planId: alloc.planId,
+          planName: alloc.planName,
+          amount: alloc.amount,
+          currency: alloc.currency,
+          paymentMethod,
+          transactionReference,
+          submittedByUid: caller.uid,
+          status: 'pending',
+          adminNotes: '',
+          reviewedByUid: '',
+          paymentScope,
+          combinedBatchId,
+          combinedTotalAmount,
+          combinedShopCount: verifiedAllocations.length,
+          discountAmount: alloc.discountAmount,
+        };
+        if (proofUrl) payFields.proofUrl = proofUrl;
+
+        writes.push({
+          docPath: `subscriptionPayments/${payId}`,
+          fields: payFields,
+          serverTimestampFields: ['createdAt', 'updatedAt'],
+          mustNotExist: true,
+        });
+
+        const logId = makeMultiShopId('log');
+        const auditFields = {
+          tenantId: alloc.tenantId,
+          actorUid: caller.uid,
+          actorEmail: clampServerStr(caller.email, 200),
+          actorName,
+          action: paymentScope === 'combined_multi_shop' ? 'COMBINED_SUBSCRIPTION_PAYMENT_SUBMITTED' : 'SUBSCRIPTION_PAYMENT_SUBMITTED',
+          entityType: 'subscriptionPayment',
+          entityId: payId,
+          summary: clampServerStr(
+            `Submitted ${paymentScope === 'combined_multi_shop' ? `combined (${verifiedAllocations.length} shops)` : 'individual'} subscription payment for ${alloc.tenantName}: ${alloc.planName} (${alloc.currency} ${alloc.amount.toLocaleString()}) Ref: ${transactionReference}`,
+            400
+          ),
+          newValue: `${alloc.currency} ${alloc.amount}`,
+        };
+        writes.push({
+          docPath: `tenants/${alloc.tenantId}/auditLogs/${logId}`,
+          fields: auditFields,
+          serverTimestampFields: ['createdAt'],
+        });
+        writes.push({
+          docPath: `auditLogs/${logId}`,
+          fields: auditFields,
+          serverTimestampFields: ['createdAt'],
+        });
+      }
+
+      await commitFirestoreBatchAsUser(writes, caller.token);
+
+      res.json({
+        success: true,
+        combinedBatchId,
+        paymentIds,
+        combinedTotalAmount,
+        paymentScope,
+      });
+    } catch (err) {
+      if (err instanceof FirestoreAccessError) {
+        res.status(err.httpStatus).json({ success: false, errorCode: 'FIRESTORE_DENIED', error: err.detail });
+        return;
+      }
+      const msg = err instanceof Error ? err.message : 'Failed to submit subscription payment.';
+      if (msg === 'UNAUTHENTICATED') {
+        res.status(401).json({ success: false, errorCode: 'UNAUTHENTICATED', error: 'Authentication required.' });
+        return;
+      }
+      res.status(400).json({ success: false, errorCode: 'COMBINED_PAYMENT_ERROR', error: msg });
+    }
+  });
+
+  // 4. Super Admin Batch Review for Combined Multi-Shop Subscription Payments
+  app.post('/api/admin/subscriptions/review-combined', async (req: Request, res: Response) => {
+    try {
+      const admin = await requireSuperAdmin(req);
+      const body = (req.body ?? {}) as {
+        paymentIds?: string[];
+        decision?: 'approved' | 'rejected';
+        adminNotes?: string;
+      };
+
+      const rawIds = Array.isArray(body.paymentIds)
+        ? Array.from(new Set(body.paymentIds.map((id) => clampServerStr(id, 128)).filter((id) => VALID_ID_REGEX.test(id))))
+        : [];
+      const decision = body.decision;
+      const adminNotes = clampServerStr(body.adminNotes, 400);
+
+      if (rawIds.length === 0 || rawIds.length > 50) {
+        res.status(400).json({ success: false, errorCode: 'INVALID_PAYMENT_IDS', error: 'Provide between 1 and 50 valid payment IDs.' });
+        return;
+      }
+      if (decision !== 'approved' && decision !== 'rejected') {
+        res.status(400).json({ success: false, errorCode: 'INVALID_DECISION', error: 'Decision must be "approved" or "rejected".' });
+        return;
+      }
+
+      const [paymentDocs, planDocs] = await Promise.all([
+        Promise.all(rawIds.map((id) => fetchFirestoreDocAsUser(`subscriptionPayments/${id}`, admin.token))),
+        fetchFirestoreCollectionAsUser('subscriptionPlans', admin.token, 100),
+      ]);
+
+      const planMap = new Map<string, Record<string, unknown>>();
+      for (const p of planDocs) {
+        if (typeof p.id === 'string') planMap.set(p.id, p);
+      }
+
+      const writes: FirestoreBatchWriteSpec[] = [];
+      let processedCount = 0;
+      let skippedCount = 0;
+      const now = new Date();
+      const adminName = clampServerStr(admin.email.split('@')[0] || 'System Admin', 120) || 'System Admin';
+
+      for (let i = 0; i < rawIds.length; i++) {
+        const payId = rawIds[i];
+        const payDoc = paymentDocs[i];
+        if (!payDoc || payDoc.status !== 'pending') {
+          skippedCount += 1;
+          continue;
+        }
+
+        const tenantId = clampServerStr(payDoc.tenantId, 128);
+        const tenantName = clampServerStr(payDoc.tenantName || tenantId, 120);
+        const planId = clampServerStr(payDoc.planId, 128);
+        const planName = clampServerStr(payDoc.planName || 'Subscription', 80);
+        const txRef = clampServerStr(payDoc.transactionReference, 120);
+
+        writes.push({
+          docPath: `subscriptionPayments/${payId}`,
+          fields: {
+            status: decision,
+            adminNotes: adminNotes || (decision === 'approved' ? 'Approved in combined multi-shop batch' : 'Rejected by System Admin'),
+            reviewedByUid: admin.uid,
+          },
+          updateMaskFields: ['status', 'adminNotes', 'reviewedByUid', 'updatedAt'],
+          serverTimestampFields: ['updatedAt'],
+        });
+
+        const notifId = makeMultiShopId('notif');
+        const logId = makeMultiShopId('log');
+
+        if (decision === 'approved') {
+          const tDoc = await fetchFirestoreDocAsUser(`tenants/${tenantId}`, admin.token);
+          if (!tDoc) {
+            skippedCount += 1;
+            continue;
+          }
+          const planDoc = planMap.get(planId);
+          const durationDays = Math.max(1, Math.min(3650, Math.round(Number(planDoc?.durationDays ?? 30) || 30)));
+          const prevStart = typeof tDoc.subscriptionStartAt === 'string' && tDoc.subscriptionStartAt ? new Date(tDoc.subscriptionStartAt) : now;
+          const prevExp = typeof tDoc.subscriptionExpiresAt === 'string' && tDoc.subscriptionExpiresAt ? new Date(tDoc.subscriptionExpiresAt) : now;
+          const baseStartMs = Math.max(now.getTime(), Number.isFinite(prevExp.getTime()) ? prevExp.getTime() : now.getTime());
+          const newStartDate = baseStartMs > now.getTime() ? prevStart : now;
+          const newExpDate = new Date(baseStartMs + durationDays * 86_400_000);
+
+          writes.push({
+            docPath: `tenants/${tenantId}`,
+            fields: {
+              subscriptionStatus: 'active',
+              subscriptionPlanId: planId,
+              subscriptionPlanName: planName,
+              subscriptionStartAt: newStartDate,
+              subscriptionExpiresAt: newExpDate,
+              nextPaymentDueAt: newExpDate,
+            },
+            updateMaskFields: [
+              'subscriptionStatus',
+              'subscriptionPlanId',
+              'subscriptionPlanName',
+              'subscriptionStartAt',
+              'subscriptionExpiresAt',
+              'nextPaymentDueAt',
+              'updatedAt',
+            ],
+            serverTimestampFields: ['updatedAt'],
+          });
+
+          const histId = makeMultiShopId('subhist');
+          writes.push({
+            docPath: `subscriptionHistory/${histId}`,
+            fields: {
+              tenantId,
+              tenantName,
+              actionType: 'payment_approval',
+              previousPlanId: clampServerStr(tDoc.subscriptionPlanId || '', 128),
+              previousPlanName: clampServerStr(tDoc.subscriptionPlanName || 'Free Trial', 80),
+              newPlanId: planId,
+              newPlanName: planName,
+              previousStatus: ['trial', 'active', 'expired', 'suspended'].includes(String(tDoc.subscriptionStatus))
+                ? String(tDoc.subscriptionStatus)
+                : 'trial',
+              newStatus: 'active',
+              previousStartAt: prevStart,
+              previousExpiresAt: prevExp,
+              newStartAt: newStartDate,
+              newExpiresAt: newExpDate,
+              newNextPaymentDueAt: newExpDate,
+              durationDays,
+              paymentId: payId,
+              transactionReference: txRef,
+              adminUid: admin.uid,
+              adminEmail: clampServerStr(admin.email, 200),
+              adminName,
+              reason: clampServerStr(adminNotes || `Approved payment ${txRef} (${planName})`, 500),
+            },
+            serverTimestampFields: ['createdAt'],
+          });
+
+          writes.push({
+            docPath: `platformNotifications/${notifId}`,
+            fields: {
+              title: clampServerStr(`Subscription Activated — ${tenantName}`, 140),
+              message: clampServerStr(
+                `Your ${planName} subscription for ${tenantName} has been approved (Ref: ${txRef}). Active until ${newExpDate.toISOString().slice(0, 10)}.`,
+                800
+              ),
+              targetTenantId: tenantId,
+              severity: 'info',
+              createdBy: admin.uid,
+            },
+            serverTimestampFields: ['createdAt'],
+          });
+        } else {
+          writes.push({
+            docPath: `platformNotifications/${notifId}`,
+            fields: {
+              title: clampServerStr(`Subscription Payment Rejected — ${tenantName}`, 140),
+              message: clampServerStr(
+                `Your payment submission (Ref: ${txRef}) for ${tenantName} was rejected. ${adminNotes || 'Please verify your receipt and resubmit.'}`,
+                800
+              ),
+              targetTenantId: tenantId,
+              severity: 'warning',
+              createdBy: admin.uid,
+            },
+            serverTimestampFields: ['createdAt'],
+          });
+        }
+
+        const auditFields = {
+          tenantId,
+          actorUid: admin.uid,
+          actorEmail: clampServerStr(admin.email, 200),
+          actorName,
+          action: decision === 'approved' ? 'ADMIN_COMBINED_SUBSCRIPTION_APPROVED' : 'ADMIN_COMBINED_SUBSCRIPTION_REJECTED',
+          entityType: 'subscriptionPayment',
+          entityId: payId,
+          summary: clampServerStr(
+            `System Admin ${decision} subscription payment for ${tenantName} (${planName}, Ref: ${txRef}). ${adminNotes}`,
+            400
+          ),
+          newValue: decision,
+        };
+        writes.push({
+          docPath: `tenants/${tenantId}/auditLogs/${logId}`,
+          fields: auditFields,
+          serverTimestampFields: ['createdAt'],
+        });
+        writes.push({
+          docPath: `auditLogs/${logId}`,
+          fields: auditFields,
+          serverTimestampFields: ['createdAt'],
+        });
+
+        processedCount += 1;
+      }
+
+      if (writes.length > 0) {
+        await commitFirestoreBatchAsUser(writes, admin.token);
+      }
+
+      res.json({ success: true, processedCount, skippedCount });
+    } catch (err) {
+      if (err instanceof AdminAuthError) {
+        res.status(403).json({ success: false, errorCode: err.code, error: err.message });
+        return;
+      }
+      if (err instanceof FirestoreAccessError) {
+        res.status(err.httpStatus).json({ success: false, errorCode: 'FIRESTORE_DENIED', error: err.detail });
+        return;
+      }
+      const msg = err instanceof Error ? err.message : 'Batch review failed.';
+      if (msg === 'UNAUTHENTICATED') {
+        res.status(401).json({ success: false, errorCode: 'UNAUTHENTICATED', error: 'Authentication required.' });
+        return;
+      }
+      res.status(400).json({ success: false, errorCode: 'ADMIN_BATCH_REVIEW_ERROR', error: msg });
+    }
+  });
+
   // API 404 JSON catch-all: NEVER allow unmatched /api/* routes to fall through to Vite/index.html!
   app.all('/api/*', (req: Request, res: Response) => {
     res.status(404).json({
