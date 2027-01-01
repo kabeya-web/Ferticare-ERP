@@ -73,6 +73,22 @@ service cloud.firestore {
       return isVerified() && (isTenantOwnerUid(tenantId) || isActiveEmployeeUid(tenantId));
     }
 
+    function userTenantId() {
+      return exists(/databases/$(database)/documents/users/$(request.auth.uid))
+        ? get(/databases/$(database)/documents/users/$(request.auth.uid)).data.get('tenantId', '')
+        : '';
+    }
+
+    function myOwnedTenantId() {
+      let t = userTenantId();
+      return isValidId(t) && isTenantOwnerUid(t) ? t : '/';
+    }
+
+    function myMemberTenantId() {
+      let t = userTenantId();
+      return isValidId(t) && isTenantMember(t) ? t : '/';
+    }
+
     function canTenantRead(tenantId) {
       return isVerified() && (isTenantOwnerUid(tenantId) || isActiveEmployeeUid(tenantId) || isAdminUid());
     }
@@ -291,12 +307,21 @@ service cloud.firestore {
             chg.hasOnly(['authorizedTenantIds', 'updatedAt'])
             && nextT is list
             && nextT.size() <= 50
-            && nextT.size() == prevT.size() + 1
-            && nextT.hasAll(prevT)
-            && isTenantOwnerUid(nextT[nextT.size() - 1])
             && (
-              exists(/databases/$(database)/documents/tenants/$(nextT[nextT.size() - 1])/employees/$(userId))
-              || existsAfter(/databases/$(database)/documents/tenants/$(nextT[nextT.size() - 1])/employees/$(userId))
+              (
+                nextT == prevT
+                && myOwnedTenantId() != '/'
+                && exists(/databases/$(database)/documents/tenants/$(myOwnedTenantId())/employees/$(userId))
+              )
+              || (
+                nextT.size() == prevT.size() + 1
+                && nextT.hasAll(prevT)
+                && isTenantOwnerUid(nextT[nextT.size() - 1])
+                && (
+                  exists(/databases/$(database)/documents/tenants/$(nextT[nextT.size() - 1])/employees/$(userId))
+                  || existsAfter(/databases/$(database)/documents/tenants/$(nextT[nextT.size() - 1])/employees/$(userId))
+                )
+              )
             )
           )
         );
@@ -2637,8 +2662,11 @@ service cloud.firestore {
         && (
           isAdmin()
           || resource.data.createdBy == request.auth.uid
-          || isTenantOwner(resource.data.tenantId)
-          || (resource.data.status == 'pending' && inviteEmailMatches(resource.data))
+          || resource.data.tenantId == myOwnedTenantId()
+          || (
+            resource.data.status == 'pending'
+            && (resource.data.email == '' || (request.auth.token.email is string && resource.data.email == request.auth.token.email.lower()))
+          )
         );
       allow create: if isVerified()
         && isValidId(inviteId)
@@ -3536,7 +3564,8 @@ service cloud.firestore {
     match /subscriptionPayments/{paymentId} {
       allow get: if isVerified() && isValidId(paymentId)
         && (isAdmin() || existing().submittedByUid == request.auth.uid || isTenantOwner(existing().tenantId));
-      allow list: if isVerified() && (isAdmin() || resource.data.submittedByUid == request.auth.uid || isTenantOwner(resource.data.tenantId));
+      allow list: if isVerified()
+        && (isAdmin() || resource.data.submittedByUid == request.auth.uid || resource.data.tenantId == myOwnedTenantId());
       allow create: if isVerified()
         && isValidId(paymentId)
         && isValidSubscriptionPayment(incoming())
@@ -3563,7 +3592,8 @@ service cloud.firestore {
 
     // 6b. Immutable Subscription Change History (System Admin write-only; readable by System Admin & owning shop)
     match /subscriptionHistory/{historyId} {
-      allow read: if isVerified() && (isAdmin() || isTenantOwner(resource.data.tenantId));
+      allow get: if isVerified() && isValidId(historyId) && (isAdmin() || isTenantOwner(existing().tenantId));
+      allow list: if isVerified() && (isAdmin() || resource.data.tenantId == myOwnedTenantId());
       allow create: if isAdmin()
         && isValidId(historyId)
         && isValidSubscriptionHistory(incoming())
@@ -3610,8 +3640,10 @@ service cloud.firestore {
 
     // 9. Platform Notifications
     match /platformNotifications/{notifId} {
-      allow get: if isSignedIn() && isValidId(notifId);
-      allow list: if isSignedIn() && (isAdmin() || resource.data.targetTenantId == 'all' || isTenantMember(resource.data.targetTenantId));
+      allow get: if isSignedIn() && isValidId(notifId)
+        && (isAdmin() || existing().targetTenantId == 'all' || isTenantMember(existing().targetTenantId));
+      allow list: if isSignedIn()
+        && (isAdmin() || resource.data.targetTenantId == 'all' || resource.data.targetTenantId == myMemberTenantId());
       allow create: if isAdmin()
         && isValidId(notifId)
         && isValidPlatformNotification(incoming())
@@ -3725,7 +3757,8 @@ service cloud.firestore {
           || resource.data.requestedByUid == request.auth.uid
           || (
             resource.data.status == 'invited'
-            && resource.data.get('inviteeEmail', '').lower() == request.auth.token.get('email', '').lower()
+            && request.auth.token.email is string
+            && resource.data.inviteeEmail == request.auth.token.email.lower()
           )
         );
       allow create, update: if isVerified()

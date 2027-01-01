@@ -429,6 +429,32 @@ class FirestoreAccessError extends Error {
   }
 }
 
+function sanitizeFirestorePathForLog(rawPath: string): string {
+  return String(rawPath || '')
+    .split(',')
+    .map((part) => {
+      const segs = part.trim().split('/').filter(Boolean);
+      return segs
+        .map((seg, idx) => (idx % 2 === 1 && seg.length > 14 ? `${seg.slice(0, 6)}…` : seg))
+        .join('/');
+    })
+    .join(', ')
+    .slice(0, 180);
+}
+
+function logFirestoreAccessDenial(
+  operation: 'GET' | 'LIST' | 'QUERY' | 'WRITE' | 'BATCH',
+  rawPath: string,
+  httpStatus: number,
+  detail: string
+): void {
+  const safePath = sanitizeFirestorePathForLog(rawPath);
+  const safeDetail = String(detail || `HTTP ${httpStatus}`).replace(/[\r\n]+/g, ' ').slice(0, 220);
+  console.warn(
+    `[FirestoreAccessDenied] op=${operation} status=${httpStatus} path="${safePath}" detail="${safeDetail}"`
+  );
+}
+
 async function parseFirestoreHttpErrorDetail(resp: globalThis.Response): Promise<string> {
   const errBody = await resp.text().catch(() => '');
   let detail = errBody.slice(0, 320);
@@ -542,6 +568,7 @@ async function fetchFirestoreDocAsUser(docPath: string, idToken: string): Promis
   if (resp.status === 404) return null;
   if (resp.status === 403 || resp.status === 401) {
     const detail = await parseFirestoreHttpErrorDetail(resp);
+    logFirestoreAccessDenial('GET', docPath, resp.status, detail);
     throw new FirestoreAccessError(resp.status, docPath, detail);
   }
   if (!resp.ok) {
@@ -597,6 +624,7 @@ async function fetchFirestoreCollectionAsUser(collectionPath: string, idToken: s
   if (resp.status === 404) return [];
   if (resp.status === 403 || resp.status === 401) {
     const detail = await parseFirestoreHttpErrorDetail(resp);
+    logFirestoreAccessDenial('LIST', collectionPath, resp.status, detail);
     throw new FirestoreAccessError(resp.status, collectionPath, detail);
   }
   if (!resp.ok) {
@@ -604,6 +632,44 @@ async function fetchFirestoreCollectionAsUser(collectionPath: string, idToken: s
   }
   const json = (await resp.json()) as { documents?: Array<{ name?: string; fields?: Record<string, Record<string, unknown>> }> };
   return (json.documents ?? []).map(parseFirestoreDoc);
+}
+
+async function runFirestoreStructuredQueryAsUser(
+  collectionId: string,
+  whereClause: Record<string, unknown>,
+  idToken: string,
+  limitCount = 100
+): Promise<Record<string, unknown>[]> {
+  const queryUrl = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(PROJECT_ID)}/databases/${encodeURIComponent(DATABASE_ID)}/documents:runQuery`;
+  const resp = await fetch(queryUrl, {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${idToken}`,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({
+      structuredQuery: {
+        from: [{ collectionId }],
+        where: whereClause,
+        limit: limitCount,
+      },
+    }),
+  });
+  if (resp.status === 404) return [];
+  if (resp.status === 403 || resp.status === 401) {
+    const detail = await parseFirestoreHttpErrorDetail(resp);
+    logFirestoreAccessDenial('QUERY', collectionId, resp.status, detail);
+    throw new FirestoreAccessError(resp.status, collectionId, detail);
+  }
+  if (!resp.ok) {
+    throw new Error(`FIRESTORE_ERROR_${resp.status}`);
+  }
+  const rows = (await resp.json()) as Array<{ document?: { name?: string; fields?: Record<string, Record<string, unknown>> } }>;
+  const docs: Record<string, unknown>[] = [];
+  for (const r of rows) {
+    if (r.document) docs.push(parseFirestoreDoc(r.document));
+  }
+  return docs;
 }
 
 async function fetchFirestoreCollectionAllAsUser(
@@ -627,6 +693,7 @@ async function fetchFirestoreCollectionAllAsUser(
     if (resp.status === 404) break;
     if (resp.status === 403 || resp.status === 401) {
       const detail = await parseFirestoreHttpErrorDetail(resp);
+      logFirestoreAccessDenial('LIST', collectionPath, resp.status, detail);
       throw new FirestoreAccessError(resp.status, collectionPath, detail);
     }
     if (!resp.ok) {
@@ -686,6 +753,7 @@ async function commitFirestoreDocAsUser(
 
   if (resp.status === 403 || resp.status === 401) {
     const detail = await parseFirestoreHttpErrorDetail(resp);
+    logFirestoreAccessDenial('WRITE', docPath, resp.status, detail);
     throw new FirestoreAccessError(resp.status, docPath, detail);
   }
   if (!resp.ok) {
@@ -771,9 +839,11 @@ async function commitFirestoreBatchAsUser(
       .slice(0, 6)
       .join(', ');
     if (resp.status === 401) {
+      logFirestoreAccessDenial('BATCH', batchTargetSummary || 'batch', 401, detail);
       throw new FirestoreAccessError(401, batchTargetSummary || 'batch', detail);
     }
     if (resp.status === 403) {
+      logFirestoreAccessDenial('BATCH', batchTargetSummary || 'batch', 403, detail);
       throw new FirestoreAccessError(403, batchTargetSummary || 'batch', detail);
     }
     throw new Error(`FIRESTORE_BATCH_${resp.status}: ${detail}`);
@@ -3253,6 +3323,13 @@ ${JSON.stringify(result.snapshot)}`;
         roleScope,
       });
     } catch (err) {
+      if (err instanceof FirestoreAccessError) {
+        res.status(err.firestoreStatus).json({
+          errorCode: err.firestoreStatus === 401 ? 'FIRESTORE_UNAUTHENTICATED' : 'FIRESTORE_PERMISSION_DENIED',
+          error: `Database access denied while reading shop data (${err.firestoreDetail}). Please refresh your session and try again.`,
+        });
+        return;
+      }
       const msg = err instanceof Error ? err.message : 'Unexpected server error';
       if (msg === 'UNAUTHENTICATED') {
         res.status(401).json({ error: 'Authentication required.' });
@@ -4021,6 +4098,7 @@ ${JSON.stringify(compactCustomers)}`;
       if (resp.status === 404) break;
       if (resp.status === 403 || resp.status === 401) {
         const detail = await parseFirestoreHttpErrorDetail(resp);
+        logFirestoreAccessDenial('LIST', collectionPath, resp.status, detail);
         throw new FirestoreAccessError(resp.status, collectionPath, detail);
       }
       if (!resp.ok) break;
@@ -5152,7 +5230,11 @@ ${JSON.stringify(compactCustomers)}`;
         }
       }
 
-      await commitFirestoreBatchAsUser(writes, caller.token);
+      // Commit in chunks of up to 8 shops (24 writes) so unique Firestore security-rule get() lookups stay well below the 20-lookup batch ceiling
+      const WRITES_PER_CHUNK = 24;
+      for (let offset = 0; offset < writes.length; offset += WRITES_PER_CHUNK) {
+        await commitFirestoreBatchAsUser(writes.slice(offset, offset + WRITES_PER_CHUNK), caller.token);
+      }
       res.json({ success: true, requestId, status: 'cancelled' });
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Unable to cancel request.';
@@ -8110,7 +8192,7 @@ ${JSON.stringify(compactCustomers)}`;
         try {
           const transformUrl = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(PROJECT_ID)}/databases/${encodeURIComponent(DATABASE_ID)}/documents:commit`;
           const userDocName = `projects/${PROJECT_ID}/databases/${DATABASE_ID}/documents/users/${employeeUid}`;
-          await fetch(transformUrl, {
+          const tResp = await fetch(transformUrl, {
             method: 'POST',
             headers: {
               Authorization: `Bearer ${caller.token}`,
@@ -8136,6 +8218,10 @@ ${JSON.stringify(compactCustomers)}`;
               ],
             }),
           });
+          if (tResp.status === 401 || tResp.status === 403) {
+            const detail = await parseFirestoreHttpErrorDetail(tResp);
+            logFirestoreAccessDenial('WRITE', 'users/authorizedTenantIds', tResp.status, detail);
+          }
         } catch {
           // Non-blocking: employee may already have targetTenantId listed
         }
@@ -8431,7 +8517,11 @@ ${JSON.stringify(compactCustomers)}`;
         },
         ['createdAt', 'updatedAt'],
         caller.token
-      ).catch(() => {});
+      ).catch((e) => {
+        if (e instanceof FirestoreAccessError) {
+          logFirestoreAccessDenial('WRITE', 'users/new-staff-profile', e.firestoreStatus, e.firestoreDetail);
+        }
+      });
 
       // 4. Write phoneLoginIndex/{phoneKey} using the new staff member's own signed-in token
       if (phoneKey) {
@@ -8444,7 +8534,11 @@ ${JSON.stringify(compactCustomers)}`;
           },
           ['updatedAt'],
           newUserIdToken
-        ).catch(() => {});
+        ).catch((e) => {
+          if (e instanceof FirestoreAccessError) {
+            logFirestoreAccessDenial('WRITE', 'phoneLoginIndex/new-staff', e.firestoreStatus, e.firestoreDetail);
+          }
+        });
       }
 
       // 5. Trigger Firebase Verification Email + optional Password Reset Email when a real email was entered
@@ -8711,7 +8805,7 @@ ${JSON.stringify(compactCustomers)}`;
       try {
         const transformUrl = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(PROJECT_ID)}/databases/${encodeURIComponent(DATABASE_ID)}/documents:commit`;
         const userDocName = `projects/${PROJECT_ID}/databases/${DATABASE_ID}/documents/users/${foundUid}`;
-        await fetch(transformUrl, {
+        const tResp = await fetch(transformUrl, {
           method: 'POST',
           headers: {
             Authorization: `Bearer ${caller.token}`,
@@ -8737,6 +8831,10 @@ ${JSON.stringify(compactCustomers)}`;
             ],
           }),
         });
+        if (tResp.status === 401 || tResp.status === 403) {
+          const detail = await parseFirestoreHttpErrorDetail(tResp);
+          logFirestoreAccessDenial('WRITE', 'users/authorizedTenantIds', tResp.status, detail);
+        }
       } catch {
         // Non-blocking
       }
@@ -8909,6 +9007,14 @@ ${JSON.stringify(compactCustomers)}`;
         message: `Password reset link sent to ${maskEmailForUi(staffEmail)}.`,
       });
     } catch (err) {
+      if (err instanceof FirestoreAccessError) {
+        res.status(err.firestoreStatus).json({
+          success: false,
+          errorCode: err.firestoreStatus === 401 ? 'FIRESTORE_UNAUTHENTICATED' : 'FIRESTORE_PERMISSION_DENIED',
+          error: err.firestoreDetail,
+        });
+        return;
+      }
       const msg = err instanceof Error ? err.message : 'Failed to send password reset email.';
       if (msg === 'UNAUTHENTICATED') {
         res.status(401).json({ success: false, errorCode: 'UNAUTHENTICATED', error: 'Authentication required.' });
@@ -8978,9 +9084,20 @@ ${JSON.stringify(compactCustomers)}`;
       const adminDiag = await evaluateSuperAdminCaller(caller);
       const isAdminCaller = adminDiag.isSystemAdmin;
 
-      // Load active plans & verify every shop is owned by caller
+      // Load active plans (filtered by isActive == true to satisfy subscriptionPlans security rules for Shop Owners) & verify every shop
       const [planDocs, tenantDocs] = await Promise.all([
-        fetchFirestoreCollectionAsUser('subscriptionPlans', caller.token, 100),
+        runFirestoreStructuredQueryAsUser(
+          'subscriptionPlans',
+          {
+            fieldFilter: {
+              field: { fieldPath: 'isActive' },
+              op: 'EQUAL',
+              value: { booleanValue: true },
+            },
+          },
+          caller.token,
+          100
+        ),
         Promise.all(rawAllocations.map((a) => fetchFirestoreDocAsUser(`tenants/${clampServerStr(a.tenantId, 128)}`, caller.token))),
       ]);
 
@@ -11057,6 +11174,14 @@ ${JSON.stringify(compactCustomers)}`;
     } catch (err) {
       if (err instanceof AdminAuthError) {
         res.status(403).json({ success: false, errorCode: err.errorCode, error: err.diagnosticMessage });
+        return;
+      }
+      if (err instanceof FirestoreAccessError) {
+        res.status(err.firestoreStatus).json({
+          success: false,
+          errorCode: err.firestoreStatus === 401 ? 'FIRESTORE_UNAUTHENTICATED' : 'FIRESTORE_PERMISSION_DENIED',
+          error: err.firestoreDetail,
+        });
         return;
       }
       const msg = err instanceof Error ? err.message : 'Failed to record support session action.';

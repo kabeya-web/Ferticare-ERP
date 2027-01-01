@@ -106,12 +106,21 @@ export async function runSilentIncrementalSync(
   const nowMs = Date.now();
   const safeSinceMs = lastWatermarkMs > 0 ? lastWatermarkMs : nowMs;
 
+  const safeFetch = (subcollection: string, maxBatch: number) =>
+    fetchIncrementalCollection(tenantId, subcollection, safeSinceMs, maxBatch).catch((err) => {
+      const code = String((err as { code?: string })?.code || '').toLowerCase();
+      if (code === 'permission-denied') {
+        console.warn(`[BackgroundSync] Skipped incremental sync for "${subcollection}" (permission-denied).`);
+      }
+      return [];
+    });
+
   const [sales, products, expenses, debts, customers] = await Promise.all([
-    fetchIncrementalCollection(tenantId, 'sales', safeSinceMs, 50).catch(() => []),
-    fetchIncrementalCollection(tenantId, 'products', safeSinceMs, 50).catch(() => []),
-    fetchIncrementalCollection(tenantId, 'expenses', safeSinceMs, 40).catch(() => []),
-    fetchIncrementalCollection(tenantId, 'debts', safeSinceMs, 40).catch(() => []),
-    fetchIncrementalCollection(tenantId, 'customers', safeSinceMs, 40).catch(() => []),
+    safeFetch('sales', 50),
+    safeFetch('products', 50),
+    safeFetch('expenses', 40),
+    safeFetch('debts', 40),
+    safeFetch('customers', 40),
   ]);
 
   const allDocs = [...sales, ...products, ...expenses, ...debts, ...customers];

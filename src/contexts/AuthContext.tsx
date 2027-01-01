@@ -487,13 +487,16 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
             ])
           ).slice(0, 50);
 
-          updateDoc(userRef, {
+          await updateDoc(userRef, {
             role: targetRole,
             tenantId: resolvedTenant.id,
             authorizedTenantIds: mergedIds,
             updatedAt: serverTimestamp(),
-          }).catch(() => {
-            // Non-blocking background sync
+          }).catch((syncErr) => {
+            const syncCode = String((syncErr as { code?: string })?.code || '');
+            if (syncCode === 'permission-denied') {
+              console.warn('[AuthContext] Unable to sync active tenantId on user profile (permission-denied).');
+            }
           });
 
           loadedProfile = {
