@@ -949,7 +949,8 @@ export function SuperAdminView({ onEnteredSupportShop }: { onEnteredSupportShop?
 
       {/* MULTI-SHOP OWNERS, COMBINED BATCHES & PER-SHOP SUBSCRIPTION CONTROLS */}
       {activeTab === 'multi_shop_billing' && (() => {
-        const ownerSummaries = computeAdminOwnerSubscriptionSummary(tenants, payments, plans);
+        const ownerSummaryResult = computeAdminOwnerSubscriptionSummary(tenants, payments, plans);
+        const ownerGroups = ownerSummaryResult.groups;
         const pendingCombinedMap = new Map<string, SubscriptionPayment[]>();
         for (const p of payments) {
           if (p.status === 'pending' && p.combinedBatchId && p.paymentScope === 'combined_multi_shop') {
@@ -959,9 +960,12 @@ export function SuperAdminView({ onEnteredSupportShop }: { onEnteredSupportShop?
           }
         }
         const pendingCombinedBatches = Array.from(pendingCombinedMap.entries());
-        const totalApprovedPlatformRevenue = ownerSummaries.reduce((s, o) => s + o.totalApprovedRevenue, 0);
-        const totalExpectedCycleRevenue = ownerSummaries.reduce((s, o) => s + o.totalCycleCharges, 0);
-        const multiShopOwnersCount = ownerSummaries.filter((o) => o.totalShops >= 2).length;
+        const totalApprovedPlatformRevenue = ownerSummaryResult.totalConfirmedPlatformRevenue;
+        const totalExpectedCycleRevenue = ownerGroups.reduce(
+          (sum, o) => sum + o.shops.reduce((s2, sh) => s2 + sh.planPrice, 0),
+          0
+        );
+        const multiShopOwnersCount = ownerGroups.filter((o) => o.totalShops >= 2).length;
 
         const handleBatchDecision = async (batchId: string, batchPays: SubscriptionPayment[], decision: 'approved' | 'rejected') => {
           setBatchReviewBusyId(batchId);
@@ -1028,7 +1032,7 @@ export function SuperAdminView({ onEnteredSupportShop }: { onEnteredSupportShop?
               <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-4">
                 <div className="text-[11px] font-semibold uppercase text-slate-500">Account Owners</div>
                 <div className="text-2xl font-extrabold text-slate-900 dark:text-white mt-1 tabular-nums">
-                  {ownerSummaries.length}
+                  {ownerSummaryResult.totalOwners}
                 </div>
                 <div className="text-xs text-slate-500 mt-0.5">
                   {multiShopOwnersCount} own 2+ shops · {tenants.length} total shops
@@ -1141,119 +1145,124 @@ export function SuperAdminView({ onEnteredSupportShop }: { onEnteredSupportShop?
               </div>
 
               <div className="space-y-4">
-                {ownerSummaries.map((owner) => (
-                  <div
-                    key={owner.ownerId}
-                    className="border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden"
-                  >
-                    <div className="px-4 py-3 bg-slate-50 dark:bg-slate-800/60 flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 dark:border-slate-700">
-                      <div>
-                        <span className="text-xs font-extrabold text-slate-900 dark:text-white">
-                          {owner.ownerName}
-                        </span>
-                        <span className="text-[11px] font-mono text-slate-500 ml-2">({owner.ownerId.slice(0, 12)})</span>
-                        <span className="ml-2 px-2 py-0.5 rounded bg-[#132B67] text-white text-[10px] font-bold">
-                          {owner.totalShops} {owner.totalShops === 1 ? 'Shop' : 'Shops'}
-                        </span>
+                {ownerGroups.map((owner) => {
+                  const ownerTrialShops = owner.shops.filter((sh) => sh.subscriptionStatus === 'trial' && !sh.isExpired).length;
+                  const ownerCycleTotal = owner.shops.reduce((sum, sh) => sum + sh.planPrice, 0);
+                  return (
+                    <div
+                      key={owner.ownerId}
+                      className="border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden"
+                    >
+                      <div className="px-4 py-3 bg-slate-50 dark:bg-slate-800/60 flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 dark:border-slate-700">
+                        <div>
+                          <span className="text-xs font-extrabold text-slate-900 dark:text-white">
+                            {owner.ownerName}
+                          </span>
+                          <span className="text-[11px] font-mono text-slate-500 ml-2">({owner.ownerId.slice(0, 12)})</span>
+                          <span className="ml-2 px-2 py-0.5 rounded bg-[#132B67] text-white text-[10px] font-bold">
+                            {owner.totalShops} {owner.totalShops === 1 ? 'Shop' : 'Shops'}
+                          </span>
+                        </div>
+                        <div className="flex flex-wrap items-center gap-3 text-xs">
+                          <span className="text-emerald-700 font-semibold">{owner.activeShops} Active</span>
+                          <span className="text-amber-700 font-semibold">{ownerTrialShops} Trial</span>
+                          <span className="text-rose-700 font-semibold">{owner.expiredShops} Expired</span>
+                          <span className="text-slate-700 dark:text-slate-300">
+                            Owner Approved Rev: <strong>{formatMoney(owner.totalConfirmedRevenue, 'TZS')}</strong>
+                          </span>
+                          <span className="text-slate-600 dark:text-slate-400">
+                            Cycle Total: <strong>{formatMoney(ownerCycleTotal, 'TZS')}</strong>
+                          </span>
+                        </div>
                       </div>
-                      <div className="flex flex-wrap items-center gap-3 text-xs">
-                        <span className="text-emerald-700 font-semibold">{owner.activeShops} Active</span>
-                        <span className="text-amber-700 font-semibold">{owner.trialShops} Trial</span>
-                        <span className="text-rose-700 font-semibold">{owner.expiredShops} Expired</span>
-                        <span className="text-slate-700 dark:text-slate-300">
-                          Owner Approved Rev: <strong>{formatMoney(owner.totalApprovedRevenue, 'TZS')}</strong>
-                        </span>
-                        <span className="text-slate-600 dark:text-slate-400">
-                          Cycle Total: <strong>{formatMoney(owner.totalCycleCharges, 'TZS')}</strong>
-                        </span>
-                      </div>
-                    </div>
 
-                    <div className="overflow-x-auto">
-                      <table className="w-full text-xs text-left">
-                        <thead className="bg-white dark:bg-slate-900 border-b border-slate-100 dark:border-slate-800 text-[10px] uppercase font-bold text-slate-400">
-                          <tr>
-                            <th className="px-4 py-2">Shop & Location</th>
-                            <th className="px-3 py-2">Package</th>
-                            <th className="px-3 py-2">Status & Expiry</th>
-                            <th className="px-3 py-2 text-right">Per-Shop Rate</th>
-                            <th className="px-3 py-2 text-right">Discount</th>
-                            <th className="px-3 py-2 text-right">Approved Paid</th>
-                            <th className="px-4 py-2 text-right">Admin Controls</th>
-                          </tr>
-                        </thead>
-                        <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
-                          {owner.shops.map((s) => {
-                            const fullTenant = tenants.find((x) => x.id === s.tenantId);
-                            return (
-                              <tr key={s.tenantId}>
-                                <td className="px-4 py-2.5">
-                                  <div className="font-bold text-slate-900 dark:text-white">{s.tenantName}</div>
-                                  <div className="text-[11px] text-slate-500">
-                                    {fullTenant ? getShopLocationLabel(fullTenant) : s.location} · <span className="font-mono">{s.tenantId.slice(0, 14)}</span>
-                                  </div>
-                                </td>
-                                <td className="px-3 py-2.5 text-slate-700 dark:text-slate-300">{s.planName}</td>
-                                <td className="px-3 py-2.5">
-                                  <span
-                                    className={`px-2 py-0.5 rounded text-[10px] font-bold ${
-                                      s.isExpired
-                                        ? 'bg-rose-100 text-rose-700'
-                                        : s.subscriptionStatus === 'trial'
-                                          ? 'bg-amber-100 text-amber-800'
-                                          : 'bg-emerald-100 text-emerald-800'
-                                    }`}
-                                  >
-                                    {s.isExpired ? 'Expired' : s.subscriptionStatus}
-                                  </span>
-                                  <div className="text-[10px] text-slate-500 mt-0.5">
-                                    {s.expiresAtIso ? s.expiresAtIso.slice(0, 10) : '-'} ({s.daysRemaining}d)
-                                  </div>
-                                </td>
-                                <td className="px-3 py-2.5 text-right font-semibold tabular-nums">
-                                  {formatMoney(s.netPrice, s.currency)}
-                                </td>
-                                <td className="px-3 py-2.5 text-right text-emerald-700 tabular-nums">
-                                  {s.discountAmount > 0 ? `-${formatMoney(s.discountAmount, s.currency)}` : '-'}
-                                </td>
-                                <td className="px-3 py-2.5 text-right font-bold tabular-nums">
-                                  {formatMoney(s.totalPaid, s.currency)}
-                                </td>
-                                <td className="px-4 py-2.5 text-right">
-                                  {fullTenant && (
-                                    <div className="inline-flex items-center gap-1.5">
-                                      <button
-                                        type="button"
-                                        onClick={() => {
-                                          setDiscountModalTenant(fullTenant);
-                                          setDiscountAmountInput(String(fullTenant.subscriptionDiscountAmount ?? 0));
-                                          setDiscountOverrideInput(
-                                            fullTenant.subscriptionPriceOverride ? String(fullTenant.subscriptionPriceOverride) : ''
-                                          );
-                                          setDiscountNoteInput(fullTenant.subscriptionDiscountNote || '');
-                                        }}
-                                        className="px-2 py-1 rounded border border-slate-200 dark:border-slate-700 text-[11px] font-semibold hover:bg-slate-100 dark:hover:bg-slate-800"
-                                      >
-                                        Set Discount
-                                      </button>
-                                      <button
-                                        type="button"
-                                        onClick={() => setSubscriptionModalState({ tenant: fullTenant })}
-                                        className="px-2 py-1 rounded bg-[#132B67] text-white text-[11px] font-semibold hover:bg-[#0F2557]"
-                                      >
-                                        Dates / Plan
-                                      </button>
+                      <div className="overflow-x-auto">
+                        <table className="w-full text-xs text-left">
+                          <thead className="bg-white dark:bg-slate-900 border-b border-slate-100 dark:border-slate-800 text-[10px] uppercase font-bold text-slate-400">
+                            <tr>
+                              <th className="px-4 py-2">Shop & Location</th>
+                              <th className="px-3 py-2">Package</th>
+                              <th className="px-3 py-2">Status & Expiry</th>
+                              <th className="px-3 py-2 text-right">Per-Shop Rate</th>
+                              <th className="px-3 py-2 text-right">Discount</th>
+                              <th className="px-3 py-2 text-right">Approved Paid</th>
+                              <th className="px-4 py-2 text-right">Admin Controls</th>
+                            </tr>
+                          </thead>
+                          <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                            {owner.shops.map((s) => {
+                              const fullTenant = tenants.find((x) => x.id === s.tenantId);
+                              const shopCurrency = fullTenant?.currency || 'TZS';
+                              return (
+                                <tr key={s.tenantId}>
+                                  <td className="px-4 py-2.5">
+                                    <div className="font-bold text-slate-900 dark:text-white">{s.shopName}</div>
+                                    <div className="text-[11px] text-slate-500">
+                                      {fullTenant ? getShopLocationLabel(fullTenant) : s.locationLabel} · <span className="font-mono">{s.tenantId.slice(0, 14)}</span>
                                     </div>
-                                  )}
-                                </td>
-                              </tr>
-                            );
-                          })}
-                        </tbody>
-                      </table>
+                                  </td>
+                                  <td className="px-3 py-2.5 text-slate-700 dark:text-slate-300">{s.planName}</td>
+                                  <td className="px-3 py-2.5">
+                                    <span
+                                      className={`px-2 py-0.5 rounded text-[10px] font-bold ${
+                                        s.isExpired
+                                          ? 'bg-rose-100 text-rose-700'
+                                          : s.subscriptionStatus === 'trial'
+                                            ? 'bg-amber-100 text-amber-800'
+                                            : 'bg-emerald-100 text-emerald-800'
+                                      }`}
+                                    >
+                                      {s.isExpired ? 'Expired' : s.subscriptionStatus}
+                                    </span>
+                                    <div className="text-[10px] text-slate-500 mt-0.5">
+                                      {s.expiryDateIso || '-'}
+                                    </div>
+                                  </td>
+                                  <td className="px-3 py-2.5 text-right font-semibold tabular-nums">
+                                    {formatMoney(s.planPrice, shopCurrency)}
+                                  </td>
+                                  <td className="px-3 py-2.5 text-right text-emerald-700 tabular-nums">
+                                    {s.discountAmount > 0 ? `-${formatMoney(s.discountAmount, shopCurrency)}` : '-'}
+                                  </td>
+                                  <td className="px-3 py-2.5 text-right font-bold tabular-nums">
+                                    {formatMoney(s.confirmedRevenue, shopCurrency)}
+                                  </td>
+                                  <td className="px-4 py-2.5 text-right">
+                                    {fullTenant && (
+                                      <div className="inline-flex items-center gap-1.5">
+                                        <button
+                                          type="button"
+                                          onClick={() => {
+                                            setDiscountModalTenant(fullTenant);
+                                            setDiscountAmountInput(String(fullTenant.subscriptionDiscountAmount ?? 0));
+                                            setDiscountOverrideInput(
+                                              fullTenant.subscriptionPriceOverride ? String(fullTenant.subscriptionPriceOverride) : ''
+                                            );
+                                            setDiscountNoteInput(fullTenant.subscriptionDiscountNote || '');
+                                          }}
+                                          className="px-2 py-1 rounded border border-slate-200 dark:border-slate-700 text-[11px] font-semibold hover:bg-slate-100 dark:hover:bg-slate-800"
+                                        >
+                                          Set Discount
+                                        </button>
+                                        <button
+                                          type="button"
+                                          onClick={() => setSubscriptionModalState({ tenant: fullTenant })}
+                                          className="px-2 py-1 rounded bg-[#132B67] text-white text-[11px] font-semibold hover:bg-[#0F2557]"
+                                        >
+                                          Dates / Plan
+                                        </button>
+                                      </div>
+                                    )}
+                                  </td>
+                                </tr>
+                              );
+                            })}
+                          </tbody>
+                        </table>
+                      </div>
                     </div>
-                  </div>
-                ))}
+                  );
+                })}
               </div>
             </div>
 

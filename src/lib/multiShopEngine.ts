@@ -1047,8 +1047,11 @@ export function computeMultiShopEmployeePerformance(
   for (const ds of datasets) {
     const loc = getShopLocationLabel(ds.tenant);
     const salesByUid = new Map<string, { count: number; revenue: number }>();
+    const seenSales = new Set<string>();
 
     for (const s of ds.sales) {
+      if (!s.id || seenSales.has(s.id)) continue;
+      seenSales.add(s.id);
       if (isSaleExcludedFromCapital(s)) continue;
       if (s.approvalRequired === true && s.approvalStatus === 'pending_approval') continue;
       if ((periodFrom || periodTo) && !inDateRange(s.saleDate, periodFrom || '', periodTo || '')) {

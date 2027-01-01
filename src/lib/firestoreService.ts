@@ -4206,6 +4206,7 @@ export async function claimStaffInvite(inviteId: string): Promise<{
 
 export interface AuthorizedShopSummary {
   tenantId: string;
+  name: string;
   tenantName: string;
   businessType: BusinessType;
   address: string;
@@ -4269,6 +4270,7 @@ function buildShopSummaryFromTenant(
     (expMs > 0 && expMs <= Date.now());
   return {
     tenantId: tid,
+    name: fullTenant.name || 'My Shop',
     tenantName: fullTenant.name || 'My Shop',
     businessType: fullTenant.businessType || 'pharmacy',
     address: fullTenant.address || '',

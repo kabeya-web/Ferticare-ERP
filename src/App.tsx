@@ -213,6 +213,7 @@ import {
   type Supplier,
   type SupplierTransaction,
   type SupportTicket,
+  type Tenant,
   type TenantSettings,
   type AppointmentQueueItem,
   type ClinicalConsultation,

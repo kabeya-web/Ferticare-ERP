@@ -6839,7 +6839,7 @@ ${JSON.stringify(compactCustomers)}`;
       });
     } catch (err) {
       if (err instanceof FirestoreAccessError) {
-        res.status(err.httpStatus).json({ success: false, errorCode: 'FIRESTORE_DENIED', error: err.detail });
+        res.status(err.firestoreStatus).json({ success: false, errorCode: 'FIRESTORE_DENIED', error: err.firestoreDetail });
         return;
       }
       const msg = err instanceof Error ? err.message : 'Cross-shop stock transfer failed.';
@@ -7120,7 +7120,7 @@ ${JSON.stringify(compactCustomers)}`;
       res.json({ success: true, message });
     } catch (err) {
       if (err instanceof FirestoreAccessError) {
-        res.status(err.httpStatus).json({ success: false, errorCode: 'FIRESTORE_DENIED', error: err.detail });
+        res.status(err.firestoreStatus).json({ success: false, errorCode: 'FIRESTORE_DENIED', error: err.firestoreDetail });
         return;
       }
       const msg = err instanceof Error ? err.message : 'Employee update failed.';
@@ -7376,7 +7376,7 @@ ${JSON.stringify(compactCustomers)}`;
       });
     } catch (err) {
       if (err instanceof FirestoreAccessError) {
-        res.status(err.httpStatus).json({ success: false, errorCode: 'FIRESTORE_DENIED', error: err.detail });
+        res.status(err.firestoreStatus).json({ success: false, errorCode: 'FIRESTORE_DENIED', error: err.firestoreDetail });
         return;
       }
       const msg = err instanceof Error ? err.message : 'Failed to submit subscription payment.';
@@ -7559,7 +7559,7 @@ ${JSON.stringify(compactCustomers)}`;
           tenantId,
           actorUid: admin.uid,
           actorEmail: clampServerStr(admin.email, 200),
-          actorName,
+          actorName: adminName,
           action: decision === 'approved' ? 'ADMIN_COMBINED_SUBSCRIPTION_APPROVED' : 'ADMIN_COMBINED_SUBSCRIPTION_REJECTED',
           entityType: 'subscriptionPayment',
           entityId: payId,
@@ -7590,11 +7590,11 @@ ${JSON.stringify(compactCustomers)}`;
       res.json({ success: true, processedCount, skippedCount });
     } catch (err) {
       if (err instanceof AdminAuthError) {
-        res.status(403).json({ success: false, errorCode: err.code, error: err.message });
+        res.status(403).json({ success: false, errorCode: err.errorCode, error: err.diagnosticMessage });
         return;
       }
       if (err instanceof FirestoreAccessError) {
-        res.status(err.httpStatus).json({ success: false, errorCode: 'FIRESTORE_DENIED', error: err.detail });
+        res.status(err.firestoreStatus).json({ success: false, errorCode: 'FIRESTORE_DENIED', error: err.firestoreDetail });
         return;
       }
       const msg = err instanceof Error ? err.message : 'Batch review failed.';

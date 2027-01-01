@@ -44,7 +44,7 @@ import {
   submitCombinedSubscriptionPayments,
   updateOwnerShopLifecycleStatus,
 } from '../lib/firestoreService';
-import { formatDate, formatMoney } from '../lib/format';
+import { formatDate, formatMoney, todayIsoDate } from '../lib/format';
 import {
   EMPTY_STAFF_PERMISSIONS,
   INDUSTRY_PROFILES,
@@ -58,10 +58,13 @@ import {
   computeMultiShopEmployeePerformance,
   getShopEffectiveStatus,
   getShopLocationLabel,
-  type ConsolidatedFilter,
-  type MultiShopNotificationItem,
-  type ShopDataset,
+  type ConsolidatedDashboardFilter,
+  type MultiShopPeriodPreset,
+  type OwnerMultiShopNotification,
+  type TenantOperationalDataset,
 } from '../lib/multiShopEngine';
+import { resolveOfficialSubscriptionPlans } from '../lib/subscriptionPackages';
+import { isSaleExcludedFromCapital } from '../lib/supplementCapitalEngine';
 import type {
   BusinessType,
   Employee,
@@ -101,78 +104,17 @@ type ReportCategory =
   | 'subscriptions'
   | 'payments';
 
-const OFFICIAL_PLANS_FALLBACK: SubscriptionPlan[] = [
-  {
-    id: 'plan_1m',
-    name: '1 Month',
-    billingCycle: 'monthly',
-    price: 49900,
-    currency: 'TZS',
-    durationDays: 30,
-    trialDays: 14,
-    maxProducts: 5000,
-    maxEmployees: 20,
-    features: ['Full single-shop workspace', 'POS, inventory & reports'],
-    isActive: true,
-    createdAt: null,
-    updatedAt: null,
-  },
-  {
-    id: 'plan_3m',
-    name: '3 Months',
-    billingCycle: '3_months',
-    price: 119000,
-    currency: 'TZS',
-    durationDays: 90,
-    trialDays: 14,
-    maxProducts: 10000,
-    maxEmployees: 30,
-    features: ['3 months per-shop access', 'Save vs monthly rate'],
-    isActive: true,
-    createdAt: null,
-    updatedAt: null,
-  },
-  {
-    id: 'plan_6m',
-    name: '6 Months',
-    billingCycle: '6_months',
-    price: 249000,
-    currency: 'TZS',
-    durationDays: 180,
-    trialDays: 14,
-    maxProducts: 20000,
-    maxEmployees: 50,
-    features: ['6 months per-shop access', 'Priority support'],
-    isActive: true,
-    createdAt: null,
-    updatedAt: null,
-  },
-  {
-    id: 'plan_1y',
-    name: '1 Year',
-    billingCycle: 'annual',
-    price: 499000,
-    currency: 'TZS',
-    durationDays: 365,
-    trialDays: 14,
-    maxProducts: 50000,
-    maxEmployees: 100,
-    features: ['Full annual per-shop license', 'Best annual value'],
-    isActive: true,
-    createdAt: null,
-    updatedAt: null,
-  },
-];
+const OFFICIAL_PLANS_FALLBACK: SubscriptionPlan[] = resolveOfficialSubscriptionPlans([]);
 
 const STAFF_ROLES: Array<{ value: StaffRole; label: string }> = [
   { value: 'manager', label: 'Shop Manager' },
-  { value: 'sales_staff', label: 'Sales Staff / Cashier' },
+  { value: 'cashier', label: 'Cashier / Sales Staff' },
   { value: 'pharmacist', label: 'Pharmacist' },
-  { value: 'dispensing_staff', label: 'Dispensing Staff' },
-  { value: 'inventory_officer', label: 'Inventory Officer' },
+  { value: 'pharmacy_assistant', label: 'Pharmacy Assistant / Dispensing' },
+  { value: 'inventory_clerk', label: 'Inventory Clerk' },
   { value: 'accountant', label: 'Accountant' },
-  { value: 'cashier', label: 'Cashier' },
-  { value: 'viewer', label: 'Read-Only Viewer' },
+  { value: 'receptionist', label: 'Receptionist' },
+  { value: 'custom', label: 'Custom Role' },
 ];
 
 const PERM_CHECKBOXES: Array<{ key: keyof StaffPermissions; label: string }> = [
@@ -203,10 +145,12 @@ export const AllShopsDashboardView: React.FC<AllShopsDashboardViewProps> = ({
     refreshAuthorizedShops,
   } = useAuth();
 
+  const todayIso = useMemo(() => todayIsoDate(), []);
+
   const [activeTab, setActiveTab] = useState<AllShopsTab>(initialTab);
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
-  const [datasets, setDatasets] = useState<ShopDataset[]>([]);
+  const [datasets, setDatasets] = useState<TenantOperationalDataset[]>([]);
   const [plans, setPlans] = useState<SubscriptionPlan[]>(OFFICIAL_PLANS_FALLBACK);
   const [payments, setPayments] = useState<SubscriptionPayment[]>([]);
   const [platformSettings, setPlatformSettings] = useState<PlatformSettings | null>(null);
@@ -216,7 +160,7 @@ export const AllShopsDashboardView: React.FC<AllShopsDashboardViewProps> = ({
   const [filterShopId, setFilterShopId] = useState<string>('all');
   const [filterLocation, setFilterLocation] = useState<string>('all');
   const [filterBizType, setFilterBizType] = useState<string>('all');
-  const [filterPeriod, setFilterPeriod] = useState<ConsolidatedFilter['period']>('monthly');
+  const [filterPeriod, setFilterPeriod] = useState<MultiShopPeriodPreset>('monthly');
   const [customFrom, setCustomFrom] = useState<string>(() => {
     const d = new Date();
     d.setDate(1);
@@ -239,11 +183,11 @@ export const AllShopsDashboardView: React.FC<AllShopsDashboardViewProps> = ({
   const [inviteOpen, setInviteOpen] = useState(false);
   const [inviteEmail, setInviteEmail] = useState('');
   const [inviteName, setInviteName] = useState('');
-  const [inviteRole, setInviteRole] = useState<StaffRole>('sales_staff');
+  const [inviteRole, setInviteRole] = useState<StaffRole>('cashier');
   const [inviteShopIds, setInviteShopIds] = useState<string[]>([]);
   const [invitePerms, setInvitePerms] = useState<StaffPermissions>(() => ({
     ...EMPTY_STAFF_PERMISSIONS,
-    ...ROLE_PERMISSION_PRESETS.sales_staff,
+    ...ROLE_PERMISSION_PRESETS.cashier,
   }));
   const [inviteBusy, setInviteBusy] = useState(false);
 
@@ -253,7 +197,7 @@ export const AllShopsDashboardView: React.FC<AllShopsDashboardViewProps> = ({
     sourceTenant: Tenant;
   } | null>(null);
   const [manageTargetTenantId, setManageTargetTenantId] = useState<string>('');
-  const [manageRole, setManageRole] = useState<StaffRole>('sales_staff');
+  const [manageRole, setManageRole] = useState<StaffRole>('cashier');
   const [managePerms, setManagePerms] = useState<StaffPermissions>(EMPTY_STAFF_PERMISSIONS);
   const [manageDeactivateSource, setManageDeactivateSource] = useState(true);
   const [manageBusy, setManageBusy] = useState(false);
@@ -300,14 +244,13 @@ export const AllShopsDashboardView: React.FC<AllShopsDashboardViewProps> = ({
         ]);
 
         setDatasets(loadedDatasets);
-        const activePlans = loadedPlans.length > 0 ? loadedPlans : OFFICIAL_PLANS_FALLBACK;
+        const activePlans = resolveOfficialSubscriptionPlans(loadedPlans);
         setPlans(activePlans);
         setPayments(loadedPayments);
         setPlatformSettings(loadedSettings);
 
-        // Initialize default plan choice per shop
         const defaultPlanId =
-          activePlans.find((p) => p.billingCycle === 'monthly')?.id || activePlans[0]?.id || 'plan_1m';
+          activePlans.find((p) => p.billingCycle === 'monthly')?.id || activePlans[0]?.id || 'pkg_1m';
         setPlanChoiceByTenant((prev) => {
           const next = { ...prev };
           for (const t of ownedTenants) {
@@ -319,16 +262,14 @@ export const AllShopsDashboardView: React.FC<AllShopsDashboardViewProps> = ({
           return next;
         });
 
-        // Preselect expired / trial shops for billing convenience
         setSelectedPayShopIds((prev) => {
           if (prev.length > 0) return prev.filter((id) => ownedTenants.some((t) => t.id === id));
-          const needingRenewal = ownedTenants
+          const activeIds = ownedTenants
             .filter((t) => t.shopStatus !== 'archived')
             .map((t) => t.id);
-          return needingRenewal.slice(0, 1);
+          return activeIds.slice(0, 1);
         });
 
-        // Preselect source/destination for transfer
         if (ownedTenants.length >= 2) {
           setTransferSourceId((prev) => prev || ownedTenants[0].id);
           setTransferDestId((prev) => prev || ownedTenants[1].id);
@@ -350,7 +291,6 @@ export const AllShopsDashboardView: React.FC<AllShopsDashboardViewProps> = ({
     loadAllData(false);
   }, [loadAllData]);
 
-  // Distinct filter options
   const locationOptions = useMemo(() => {
     return Array.from(new Set(ownedTenants.map((t) => getShopLocationLabel(t)).filter(Boolean))).sort();
   }, [ownedTenants]);
@@ -361,16 +301,19 @@ export const AllShopsDashboardView: React.FC<AllShopsDashboardViewProps> = ({
 
   // Consolidated Overview computation
   const consolidated = useMemo(() => {
-    const filter: ConsolidatedFilter = {
+    const filter: ConsolidatedDashboardFilter = {
       tenantId: filterShopId,
       location: filterLocation,
-      businessType: filterBizType as BusinessType | 'all',
-      period: filterPeriod,
-      dateFrom: filterPeriod === 'custom' ? customFrom : undefined,
-      dateTo: filterPeriod === 'custom' ? customTo : undefined,
+      businessType: (filterBizType as BusinessType | 'all') || 'all',
+      periodPreset: filterPeriod,
+      todayIso,
+      customFrom: filterPeriod === 'custom' ? customFrom : undefined,
+      customTo: filterPeriod === 'custom' ? customTo : undefined,
+      includeArchived: false,
+      canViewFinancials: canViewAdminFinancials,
     };
-    return computeConsolidatedOwnerDashboard(datasets, filter, canViewAdminFinancials);
-  }, [datasets, filterShopId, filterLocation, filterBizType, filterPeriod, customFrom, customTo, canViewAdminFinancials]);
+    return computeConsolidatedOwnerDashboard(datasets, filter);
+  }, [datasets, filterShopId, filterLocation, filterBizType, filterPeriod, todayIso, customFrom, customTo, canViewAdminFinancials]);
 
   // Subscription overview computation
   const subOverview = useMemo(
@@ -388,14 +331,34 @@ export const AllShopsDashboardView: React.FC<AllShopsDashboardViewProps> = ({
     });
   }, [ownedTenants, selectedPayShopIds, planChoiceByTenant, plans]);
 
-  // Employee Performance across shops
+  // Employee Performance across shops (flattened per employee-shop pair for clear tabular display)
   const employeePerformance = useMemo(
     () => computeMultiShopEmployeePerformance(datasets),
     [datasets]
   );
 
+  const flatEmployeePerfRows = useMemo(() => {
+    return employeePerformance.flatMap((ep) =>
+      ep.shops.map((sh) => ({
+        key: `${sh.tenantId}::${ep.userId || ep.employeeKey}`,
+        fullName: ep.fullName,
+        email: ep.email,
+        tenantId: sh.tenantId,
+        shopName: sh.shopName,
+        locationLabel: sh.locationLabel,
+        role: sh.role,
+        isActive: sh.isActive,
+        salesCount: sh.salesCount,
+        salesRevenue: sh.salesRevenue,
+      }))
+    );
+  }, [employeePerformance]);
+
   // Aggregated Multi-Shop Notifications
-  const allNotifications = useMemo(() => collectOwnerMultiShopNotifications(datasets), [datasets]);
+  const allNotifications = useMemo(
+    () => collectOwnerMultiShopNotifications(datasets, todayIso),
+    [datasets, todayIso]
+  );
 
   const filteredNotifications = useMemo(() => {
     return allNotifications.filter((n) => {
@@ -609,7 +572,7 @@ export const AllShopsDashboardView: React.FC<AllShopsDashboardViewProps> = ({
           tenantName: a.tenantName,
           planId: a.planId,
           planName: a.planName,
-          amount: a.netPrice,
+          amount: a.allocatedAmount,
           discountAmount: a.discountAmount,
           currency: a.currency,
         })),
@@ -650,7 +613,7 @@ export const AllShopsDashboardView: React.FC<AllShopsDashboardViewProps> = ({
     if (reportCategory === 'sales') {
       return scopedDatasets.flatMap((ds) =>
         ds.sales
-          .filter((s) => s.status !== 'voided' && inDate(s.saleDate))
+          .filter((s) => !isSaleExcludedFromCapital(s) && inDate(s.saleDate))
           .map((s) => ({
             'Shop Name': ds.tenant.name,
             Location: getShopLocationLabel(ds.tenant),
@@ -668,31 +631,30 @@ export const AllShopsDashboardView: React.FC<AllShopsDashboardViewProps> = ({
     }
 
     if (reportCategory === 'pnl') {
-      const comp = computeConsolidatedOwnerDashboard(
-        scopedDatasets,
-        {
-          tenantId: reportShopId,
-          period: 'custom',
-          dateFrom: reportFrom,
-          dateTo: reportTo,
-        },
-        canViewAdminFinancials
-      );
-      return comp.shopComparisons.map((c) => {
+      const comp = computeConsolidatedOwnerDashboard(scopedDatasets, {
+        tenantId: reportShopId,
+        periodPreset: 'custom',
+        todayIso,
+        customFrom: reportFrom,
+        customTo: reportTo,
+        includeArchived: true,
+        canViewFinancials: canViewAdminFinancials,
+      });
+      return comp.shopRows.map((c) => {
         const base: Record<string, string | number> = {
-          'Shop Name': c.tenantName,
-          Location: c.location,
+          'Shop Name': c.shopName,
+          Location: c.locationLabel,
           'Business Type': INDUSTRY_PROFILES[c.businessType]?.shortTag || c.businessType,
           'Sales Count': c.salesCount,
-          'Total Revenue (TZS)': Math.round(c.revenue),
-          'Operating Expenses (TZS)': Math.round(c.expenses),
+          'Total Revenue (TZS)': Math.round(c.salesRevenue),
+          'Operating Expenses (TZS)': Math.round(c.operatingExpenses),
           'Payments Received (TZS)': Math.round(c.paymentsReceived),
           'Outstanding Debts (TZS)': Math.round(c.outstandingDebts),
         };
         if (canViewAdminFinancials) {
-          base['Buying Costs / Capital (TZS)'] = Math.round(c.buyingCost);
-          base['Gross Profit (TZS)'] = Math.round(c.grossProfit);
-          base['Net Profit (TZS)'] = Math.round(c.netProfit);
+          base['Buying Costs / Capital (TZS)'] = Math.round(c.buyingCostsCapital ?? 0);
+          base['Gross Profit (TZS)'] = Math.round(c.grossProfit ?? 0);
+          base['Net Profit (TZS)'] = Math.round(c.netProfit ?? 0);
         }
         return base;
       });
@@ -703,10 +665,10 @@ export const AllShopsDashboardView: React.FC<AllShopsDashboardViewProps> = ({
       return scopedDatasets.flatMap((ds) => {
         const finBySaleId = new Map(ds.saleFinancials.map((f) => [f.saleId, f]));
         return ds.sales
-          .filter((s) => s.status !== 'voided' && inDate(s.saleDate))
+          .filter((s) => !isSaleExcludedFromCapital(s) && inDate(s.saleDate))
           .map((s) => {
             const fin = finBySaleId.get(s.id);
-            const cost = fin ? Number(fin.totalCost || 0) : Number(s.totalCost || 0);
+            const cost = fin ? Number(fin.totalCost || 0) : Number(s.costOfGoods || 0);
             const rev = Number(s.totalAmount || 0);
             return {
               'Shop Name': ds.tenant.name,
@@ -757,28 +719,29 @@ export const AllShopsDashboardView: React.FC<AllShopsDashboardViewProps> = ({
         ds.customers.map((c) => ({
           'Shop Name': ds.tenant.name,
           Location: getShopLocationLabel(ds.tenant),
-          Customer: c.name,
+          Customer: c.fullName,
           Phone: c.phone || '-',
-          'Total Spent (TZS)': Math.round(Number(c.totalSpent || 0)),
-          'Outstanding Debt (TZS)': Math.round(Number(c.outstandingDebt || 0)),
-          'Last Purchase': c.lastPurchaseDate || '-',
+          'Total Purchases (TZS)': Math.round(Number(c.totalPurchases || 0)),
+          'Outstanding Debt (TZS)': Math.round(Number(c.totalDebt || 0)),
+          'Last Follow-Up': c.lastFollowUpDate || '-',
         }))
       );
     }
 
     if (reportCategory === 'employees') {
       const perf = computeMultiShopEmployeePerformance(scopedDatasets, reportFrom, reportTo);
-      return perf.map((e) => ({
-        'Shop Name': e.tenantName,
-        Location: e.location,
-        Employee: e.fullName,
-        Email: e.email,
-        Role: e.role,
-        Status: e.isActive ? 'Active' : 'Suspended',
-        'Sales Count': e.salesCount,
-        'Sales Revenue (TZS)': Math.round(e.totalSalesAmount),
-        'Pending Approvals': e.pendingApprovalsCount,
-      }));
+      return perf.flatMap((e) =>
+        e.shops.map((sh) => ({
+          'Shop Name': sh.shopName,
+          Location: sh.locationLabel,
+          Employee: e.fullName,
+          Email: e.email,
+          Role: sh.role,
+          Status: sh.isActive ? 'Active' : 'Suspended',
+          'Sales Count': sh.salesCount,
+          'Sales Revenue (TZS)': Math.round(sh.salesRevenue),
+        }))
+      );
     }
 
     if (reportCategory === 'debts') {
@@ -788,9 +751,9 @@ export const AllShopsDashboardView: React.FC<AllShopsDashboardViewProps> = ({
           Location: getShopLocationLabel(ds.tenant),
           Customer: d.customerName,
           Phone: d.customerPhone || '-',
-          'Total Debt (TZS)': Math.round(Number(d.totalAmount || 0)),
-          'Paid (TZS)': Math.round(Number(d.paidAmount || 0)),
-          'Remaining (TZS)': Math.round(Number(d.remainingAmount || 0)),
+          'Original Debt (TZS)': Math.round(Number(d.originalAmount || 0)),
+          'Paid (TZS)': Math.round(Number(d.amountPaid || 0)),
+          'Remaining Balance (TZS)': Math.round(Number(d.balance || 0)),
           'Due Date': d.dueDate || '-',
           Status: d.status,
         }))
@@ -814,24 +777,23 @@ export const AllShopsDashboardView: React.FC<AllShopsDashboardViewProps> = ({
     }
 
     if (reportCategory === 'subscriptions') {
-      return subOverview.shopSummaries
+      return subOverview.shopCards
         .filter((s) => reportShopId === 'all' || s.tenantId === reportShopId)
         .map((s) => ({
-          'Shop Name': s.tenantName,
-          Location: s.location,
+          'Shop Name': s.shopName,
+          Location: s.locationLabel,
           'Shop ID': s.tenantId,
           Package: s.planName,
-          'Base Price (TZS)': Math.round(s.basePrice),
+          'Standard Price (TZS)': Math.round(s.standardPrice),
           'Discount (TZS)': Math.round(s.discountAmount),
-          'Net Price (TZS)': Math.round(s.netPrice),
+          'Effective Price (TZS)': Math.round(s.effectivePrice),
           Status: s.isExpired ? 'Expired' : s.subscriptionStatus,
-          'Expiry Date': s.expiresAtIso ? s.expiresAtIso.slice(0, 10) : '-',
+          'Expiry Date': s.expiryDateIso || '-',
           'Days Left': s.daysRemaining,
-          'Total Paid (TZS)': Math.round(s.totalPaid),
+          'Total Paid (TZS)': Math.round(s.totalPaidAmount),
         }));
     }
 
-    // payments
     return payments
       .filter((p) => reportShopId === 'all' || p.tenantId === reportShopId)
       .map((p) => {
@@ -849,7 +811,7 @@ export const AllShopsDashboardView: React.FC<AllShopsDashboardViewProps> = ({
           Date: formatDate(p.createdAt),
         };
       });
-  }, [datasets, reportCategory, reportShopId, reportFrom, reportTo, canViewAdminFinancials, subOverview, payments, ownedTenants]);
+  }, [datasets, reportCategory, reportShopId, reportFrom, reportTo, todayIso, canViewAdminFinancials, subOverview, payments, ownedTenants]);
 
   const handleExportExcel = () => {
     if (reportRows.length === 0) {
@@ -875,7 +837,7 @@ export const AllShopsDashboardView: React.FC<AllShopsDashboardViewProps> = ({
       id: 'subscriptions',
       label: 'Subscriptions & Billing',
       icon: <CreditCard className="w-4 h-4" />,
-      badge: subOverview.expiredShopsCount || undefined,
+      badge: subOverview.expiredSubscriptions || undefined,
     },
     { id: 'reports', label: 'Multi-Shop Reports', icon: <FileSpreadsheet className="w-4 h-4" /> },
     {
@@ -886,7 +848,7 @@ export const AllShopsDashboardView: React.FC<AllShopsDashboardViewProps> = ({
     },
   ];
 
-  const handleAlertAction = async (item: MultiShopNotificationItem) => {
+  const handleAlertAction = async (item: OwnerMultiShopNotification) => {
     await onOpenShopWorkspace(item.tenantId, item.targetTab);
   };
 
@@ -1060,14 +1022,13 @@ export const AllShopsDashboardView: React.FC<AllShopsDashboardViewProps> = ({
                 <label className="block text-[11px] font-semibold text-slate-500 mb-1">Time Period</label>
                 <select
                   value={filterPeriod}
-                  onChange={(e) => setFilterPeriod(e.target.value as ConsolidatedFilter['period'])}
+                  onChange={(e) => setFilterPeriod(e.target.value as MultiShopPeriodPreset)}
                   className="w-full px-2.5 py-2 text-xs border border-slate-200 rounded-lg bg-white"
                 >
                   <option value="daily">Today (Daily)</option>
                   <option value="weekly">Last 7 Days (Weekly)</option>
                   <option value="monthly">This Month (Monthly)</option>
                   <option value="yearly">This Year (Yearly)</option>
-                  <option value="all">All Time</option>
                   <option value="custom">Custom Date Range</option>
                 </select>
               </div>
@@ -1104,8 +1065,8 @@ export const AllShopsDashboardView: React.FC<AllShopsDashboardViewProps> = ({
                 <h2 className="text-sm font-bold text-slate-900">Consolidated Financial Overview</h2>
               </div>
               <span className="text-[11px] text-slate-500">
-                Zero double-counting · {consolidated.dateFrom || 'All Time'}
-                {consolidated.dateTo ? ` → ${consolidated.dateTo}` : ''}
+                Zero double-counting · {consolidated.periodFrom || 'All Time'}
+                {consolidated.periodTo ? ` → ${consolidated.periodTo}` : ''}
               </span>
             </div>
 
@@ -1113,7 +1074,7 @@ export const AllShopsDashboardView: React.FC<AllShopsDashboardViewProps> = ({
               <div className="p-4 rounded-xl border border-slate-200 bg-slate-50/70">
                 <p className="text-[11px] font-semibold uppercase tracking-wide text-slate-500">Total Sales Revenue</p>
                 <p className="text-xl font-extrabold text-slate-900 mt-1 tabular-nums">
-                  {formatMoney(consolidated.financial.totalSalesRevenue, 'TZS')}
+                  {formatMoney(consolidated.totalSalesRevenue, consolidated.currency)}
                 </p>
               </div>
 
@@ -1121,7 +1082,7 @@ export const AllShopsDashboardView: React.FC<AllShopsDashboardViewProps> = ({
                 <div className="p-4 rounded-xl border border-slate-200 bg-slate-50/70">
                   <p className="text-[11px] font-semibold uppercase tracking-wide text-slate-500">Total Buying Costs / Capital</p>
                   <p className="text-xl font-extrabold text-slate-900 mt-1 tabular-nums">
-                    {formatMoney(consolidated.financial.totalBuyingCosts ?? 0, 'TZS')}
+                    {formatMoney(consolidated.totalBuyingCostsCapital ?? 0, consolidated.currency)}
                   </p>
                 </div>
               )}
@@ -1130,7 +1091,7 @@ export const AllShopsDashboardView: React.FC<AllShopsDashboardViewProps> = ({
                 <div className="p-4 rounded-xl border border-emerald-200 bg-emerald-50/60">
                   <p className="text-[11px] font-semibold uppercase tracking-wide text-emerald-800">Total Gross Profit</p>
                   <p className="text-xl font-extrabold text-emerald-900 mt-1 tabular-nums">
-                    {formatMoney(consolidated.financial.totalGrossProfit ?? 0, 'TZS')}
+                    {formatMoney(consolidated.totalGrossProfit ?? 0, consolidated.currency)}
                   </p>
                 </div>
               )}
@@ -1140,10 +1101,10 @@ export const AllShopsDashboardView: React.FC<AllShopsDashboardViewProps> = ({
                   <p className="text-[11px] font-semibold uppercase tracking-wide text-blue-900">Total Net Profit</p>
                   <p
                     className={`text-xl font-extrabold mt-1 tabular-nums ${
-                      (consolidated.financial.totalNetProfit ?? 0) >= 0 ? 'text-[#0F2557]' : 'text-rose-700'
+                      (consolidated.totalNetProfit ?? 0) >= 0 ? 'text-[#0F2557]' : 'text-rose-700'
                     }`}
                   >
-                    {formatMoney(consolidated.financial.totalNetProfit ?? 0, 'TZS')}
+                    {formatMoney(consolidated.totalNetProfit ?? 0, consolidated.currency)}
                   </p>
                 </div>
               )}
@@ -1151,45 +1112,38 @@ export const AllShopsDashboardView: React.FC<AllShopsDashboardViewProps> = ({
               <div className="p-4 rounded-xl border border-slate-200 bg-slate-50/70">
                 <p className="text-[11px] font-semibold uppercase tracking-wide text-slate-500">Total Operating Expenses</p>
                 <p className="text-xl font-extrabold text-slate-900 mt-1 tabular-nums">
-                  {formatMoney(consolidated.financial.totalOperatingExpenses, 'TZS')}
+                  {formatMoney(consolidated.totalOperatingExpenses, consolidated.currency)}
                 </p>
               </div>
 
               <div className="p-4 rounded-xl border border-amber-200 bg-amber-50/50">
                 <p className="text-[11px] font-semibold uppercase tracking-wide text-amber-800">Total Outstanding Debts</p>
                 <p className="text-xl font-extrabold text-amber-900 mt-1 tabular-nums">
-                  {formatMoney(consolidated.financial.totalOutstandingDebts, 'TZS')}
+                  {formatMoney(consolidated.totalOutstandingDebts, consolidated.currency)}
                 </p>
               </div>
 
               <div className="p-4 rounded-xl border border-slate-200 bg-slate-50/70">
                 <p className="text-[11px] font-semibold uppercase tracking-wide text-slate-500">Total Payments Received</p>
                 <p className="text-xl font-extrabold text-slate-900 mt-1 tabular-nums">
-                  {formatMoney(consolidated.financial.totalPaymentsReceived, 'TZS')}
+                  {formatMoney(consolidated.totalPaymentsReceived, consolidated.currency)}
                 </p>
               </div>
 
               <div className="p-4 rounded-xl border border-slate-200 bg-slate-50/70">
                 <p className="text-[11px] font-semibold uppercase tracking-wide text-slate-500">Total Savings</p>
                 <p className="text-xl font-extrabold text-slate-900 mt-1 tabular-nums">
-                  {formatMoney(consolidated.financial.totalSavings, 'TZS')}
+                  {formatMoney(consolidated.totalSavings, consolidated.currency)}
                 </p>
               </div>
 
               <div className="p-4 rounded-xl border border-slate-200 bg-slate-50/70">
                 <p className="text-[11px] font-semibold uppercase tracking-wide text-slate-500">
-                  Total Stock Value {canViewAdminFinancials ? '(At Cost / Retail)' : '(Retail)'}
+                  Total Stock Value {canViewAdminFinancials ? '(At Cost)' : '(Retail)'}
                 </p>
                 <p className="text-xl font-extrabold text-slate-900 mt-1 tabular-nums">
-                  {canViewAdminFinancials
-                    ? formatMoney(consolidated.financial.totalStockValueAtCost ?? 0, 'TZS')
-                    : formatMoney(consolidated.financial.totalStockValueAtSelling, 'TZS')}
+                  {formatMoney(consolidated.totalStockValue, consolidated.currency)}
                 </p>
-                {canViewAdminFinancials && (
-                  <p className="text-[11px] text-slate-500 mt-0.5 tabular-nums">
-                    Retail Value: {formatMoney(consolidated.financial.totalStockValueAtSelling, 'TZS')}
-                  </p>
-                )}
               </div>
             </div>
           </div>
@@ -1202,15 +1156,15 @@ export const AllShopsDashboardView: React.FC<AllShopsDashboardViewProps> = ({
             </div>
             <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-3">
               {[
-                { label: 'Total Shops', value: consolidated.business.totalShops },
-                { label: 'Active Shops', value: consolidated.business.activeShops, tone: 'text-emerald-700' },
-                { label: 'Total Customers', value: consolidated.business.totalCustomers },
-                { label: 'Total Products', value: consolidated.business.totalProducts },
-                { label: 'Sales Transactions', value: consolidated.business.totalSalesTransactions },
-                { label: 'Active Employees', value: consolidated.business.totalActiveEmployees },
-                { label: 'Pending Follow-ups', value: consolidated.business.pendingFollowUps, tone: 'text-amber-700' },
-                { label: 'Overdue Follow-ups', value: consolidated.business.overdueFollowUps, tone: 'text-rose-700' },
-                { label: 'Pending Approvals', value: consolidated.business.pendingApprovals, tone: 'text-indigo-700' },
+                { label: 'Total Shops', value: consolidated.totalShops },
+                { label: 'Active Shops', value: consolidated.activeShops, tone: 'text-emerald-700' },
+                { label: 'Total Customers', value: consolidated.totalCustomers },
+                { label: 'Total Products', value: consolidated.totalProducts },
+                { label: 'Sales Transactions', value: consolidated.totalTransactions },
+                { label: 'Active Employees', value: consolidated.totalActiveEmployees },
+                { label: 'Pending Follow-ups', value: consolidated.totalPendingFollowUps, tone: 'text-amber-700' },
+                { label: 'Overdue Follow-ups', value: consolidated.totalOverdueFollowUps, tone: 'text-rose-700' },
+                { label: 'Pending Approvals', value: consolidated.totalPendingApprovals, tone: 'text-indigo-700' },
               ].map((stat) => (
                 <div key={stat.label} className="p-3.5 rounded-xl border border-slate-200 bg-white">
                   <p className="text-[11px] font-semibold text-slate-500">{stat.label}</p>
@@ -1247,13 +1201,13 @@ export const AllShopsDashboardView: React.FC<AllShopsDashboardViewProps> = ({
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100">
-                  {consolidated.shopComparisons.map((row) => (
+                  {consolidated.shopRows.map((row) => (
                     <tr key={row.tenantId} className="hover:bg-slate-50/80">
                       <td className="px-4 py-3">
-                        <div className="font-bold text-slate-900">{row.tenantName}</div>
+                        <div className="font-bold text-slate-900">{row.shopName}</div>
                         <div className="text-[11px] text-slate-500 flex items-center gap-1 mt-0.5">
                           <MapPin className="w-3 h-3" />
-                          <span>{row.location}</span>
+                          <span>{row.locationLabel}</span>
                         </div>
                       </td>
                       <td className="px-3 py-3 text-slate-700 font-medium">
@@ -1264,7 +1218,7 @@ export const AllShopsDashboardView: React.FC<AllShopsDashboardViewProps> = ({
                           className={`inline-flex px-2 py-0.5 rounded text-[10px] font-bold ${
                             row.shopStatus === 'archived'
                               ? 'bg-slate-200 text-slate-700'
-                              : row.isSubscriptionExpired
+                              : row.subscriptionExpired
                                 ? 'bg-rose-100 text-rose-700'
                                 : row.subscriptionStatus === 'trial'
                                   ? 'bg-amber-100 text-amber-800'
@@ -1273,33 +1227,33 @@ export const AllShopsDashboardView: React.FC<AllShopsDashboardViewProps> = ({
                         >
                           {row.shopStatus === 'archived'
                             ? 'Archived'
-                            : row.isSubscriptionExpired
+                            : row.subscriptionExpired
                               ? 'Expired'
                               : row.subscriptionStatus}
                         </span>
                       </td>
                       <td className="px-3 py-3 text-right font-bold text-slate-900 tabular-nums">
-                        {formatMoney(row.revenue, 'TZS')}
+                        {formatMoney(row.salesRevenue, row.currency)}
                       </td>
                       {canViewAdminFinancials && (
                         <td className="px-3 py-3 text-right text-slate-700 tabular-nums">
-                          {formatMoney(row.buyingCost, 'TZS')}
+                          {formatMoney(row.buyingCostsCapital ?? 0, row.currency)}
                         </td>
                       )}
                       {canViewAdminFinancials && (
                         <td
                           className={`px-3 py-3 text-right font-bold tabular-nums ${
-                            row.netProfit >= 0 ? 'text-emerald-700' : 'text-rose-700'
+                            (row.netProfit ?? 0) >= 0 ? 'text-emerald-700' : 'text-rose-700'
                           }`}
                         >
-                          {formatMoney(row.netProfit, 'TZS')}
+                          {formatMoney(row.netProfit ?? 0, row.currency)}
                         </td>
                       )}
                       <td className="px-3 py-3 text-right text-slate-700 tabular-nums">
-                        {formatMoney(row.expenses, 'TZS')}
+                        {formatMoney(row.operatingExpenses, row.currency)}
                       </td>
                       <td className="px-3 py-3 text-right text-amber-800 font-semibold tabular-nums">
-                        {formatMoney(row.outstandingDebts, 'TZS')}
+                        {formatMoney(row.outstandingDebts, row.currency)}
                       </td>
                       <td className="px-3 py-3 text-right text-slate-600 tabular-nums">
                         {row.activeEmployeesCount} / {row.productsCount}
@@ -1316,7 +1270,7 @@ export const AllShopsDashboardView: React.FC<AllShopsDashboardViewProps> = ({
                       </td>
                     </tr>
                   ))}
-                  {consolidated.shopComparisons.length === 0 && (
+                  {consolidated.shopRows.length === 0 && (
                     <tr>
                       <td colSpan={10} className="px-4 py-8 text-center text-slate-500">
                         No shops match the selected filters.
@@ -1335,7 +1289,6 @@ export const AllShopsDashboardView: React.FC<AllShopsDashboardViewProps> = ({
       {/* =================================================================== */}
       {activeTab === 'shops' && (
         <div className="space-y-5">
-          {/* Shops Directory */}
           <div className="bg-white rounded-xl border border-slate-200 p-5">
             <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 mb-4">
               <div>
@@ -1358,7 +1311,7 @@ export const AllShopsDashboardView: React.FC<AllShopsDashboardViewProps> = ({
               {ownedTenants.map((t) => {
                 const effStatus = getShopEffectiveStatus(t);
                 const biz = INDUSTRY_PROFILES[t.businessType]?.label || t.businessType;
-                const subRow = subOverview.shopSummaries.find((s) => s.tenantId === t.id);
+                const subRow = subOverview.shopCards.find((s) => s.tenantId === t.id);
                 return (
                   <div key={t.id} className="p-4 rounded-xl border border-slate-200 bg-slate-50/40 flex flex-col justify-between gap-3">
                     <div>
@@ -1405,7 +1358,7 @@ export const AllShopsDashboardView: React.FC<AllShopsDashboardViewProps> = ({
                         </p>
                         <p className="text-[11px] text-slate-500">
                           Contact: {t.phone || '-'} · Currency: {t.currency || 'TZS'} · Expires:{' '}
-                          {subRow?.expiresAtIso ? subRow.expiresAtIso.slice(0, 10) : '-'}
+                          {subRow?.expiryDateIso || '-'}
                         </p>
                       </div>
                     </div>
@@ -1604,7 +1557,6 @@ export const AllShopsDashboardView: React.FC<AllShopsDashboardViewProps> = ({
               </button>
             </div>
 
-            {/* Multi-Shop Invite Form */}
             {inviteOpen && (
               <form
                 onSubmit={handleInviteMultiShopStaff}
@@ -1719,7 +1671,6 @@ export const AllShopsDashboardView: React.FC<AllShopsDashboardViewProps> = ({
               </form>
             )}
 
-            {/* Employee Directory Table */}
             <div className="overflow-x-auto border border-slate-200 rounded-xl">
               <table className="w-full text-xs text-left">
                 <thead className="bg-slate-50 border-b border-slate-200 text-[11px] font-bold uppercase text-slate-500">
@@ -1849,27 +1800,33 @@ export const AllShopsDashboardView: React.FC<AllShopsDashboardViewProps> = ({
                     <th className="px-3 py-2.5">Role</th>
                     <th className="px-3 py-2.5 text-right">Transactions</th>
                     <th className="px-3 py-2.5 text-right">Sales Revenue</th>
-                    <th className="px-4 py-2.5 text-right">Pending Approvals</th>
+                    <th className="px-4 py-2.5 text-right">Status</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100">
-                  {employeePerformance.map((ep) => (
-                    <tr key={`${ep.tenantId}::${ep.employeeUid}`}>
+                  {flatEmployeePerfRows.map((ep) => (
+                    <tr key={ep.key}>
                       <td className="px-4 py-2.5 font-semibold text-slate-900">{ep.fullName}</td>
                       <td className="px-3 py-2.5 text-slate-600">
-                        {ep.tenantName} · {ep.location}
+                        {ep.shopName} · {ep.locationLabel}
                       </td>
                       <td className="px-3 py-2.5 capitalize text-slate-600">{ep.role.replace(/_/g, ' ')}</td>
                       <td className="px-3 py-2.5 text-right font-semibold tabular-nums">{ep.salesCount}</td>
                       <td className="px-3 py-2.5 text-right font-bold text-slate-900 tabular-nums">
-                        {formatMoney(ep.totalSalesAmount, 'TZS')}
+                        {formatMoney(ep.salesRevenue, 'TZS')}
                       </td>
-                      <td className="px-4 py-2.5 text-right tabular-nums text-amber-700 font-semibold">
-                        {ep.pendingApprovalsCount}
+                      <td className="px-4 py-2.5 text-right">
+                        <span
+                          className={`px-2 py-0.5 rounded text-[10px] font-bold ${
+                            ep.isActive ? 'bg-emerald-100 text-emerald-800' : 'bg-rose-100 text-rose-700'
+                          }`}
+                        >
+                          {ep.isActive ? 'Active' : 'Inactive'}
+                        </span>
                       </td>
                     </tr>
                   ))}
-                  {employeePerformance.length === 0 && (
+                  {flatEmployeePerfRows.length === 0 && (
                     <tr>
                       <td colSpan={6} className="px-4 py-6 text-center text-slate-500">
                         No employee performance records yet.
@@ -2011,32 +1968,32 @@ export const AllShopsDashboardView: React.FC<AllShopsDashboardViewProps> = ({
               <p className="text-[11px] font-semibold text-slate-500">Total Shops</p>
               <p className="text-2xl font-extrabold text-slate-900 mt-1 tabular-nums">{subOverview.totalShops}</p>
               <p className="text-[11px] text-emerald-700 mt-0.5">
-                {subOverview.activeShopsCount} Active · {subOverview.expiredShopsCount} Expired
+                {subOverview.activeSubscriptions + subOverview.trialSubscriptions} Active/Trial · {subOverview.expiredSubscriptions} Expired
               </p>
             </div>
             <div className="bg-white rounded-xl border border-slate-200 p-4">
               <p className="text-[11px] font-semibold text-slate-500">Pending Payment Approvals</p>
               <p className="text-2xl font-extrabold text-amber-700 mt-1 tabular-nums">
-                {subOverview.pendingApprovalPaymentsCount}
+                {subOverview.pendingPaymentsCount}
               </p>
               <p className="text-[11px] text-slate-500 mt-0.5">
-                {subOverview.upcomingExpirationsCount} expiring within 7 days
+                {subOverview.upcomingExpirations.length} expiring soon / expired
               </p>
             </div>
             <div className="bg-white rounded-xl border border-slate-200 p-4">
               <p className="text-[11px] font-semibold text-slate-500">Combined Cycle Charges</p>
               <p className="text-xl font-extrabold text-slate-900 mt-1 tabular-nums">
-                {formatMoney(subOverview.totalCurrentSubscriptionCharges, 'TZS')}
+                {formatMoney(subOverview.totalSubscriptionCharges, subOverview.currency)}
               </p>
-              <p className="text-[11px] text-slate-500 mt-0.5">Sum of all active shops</p>
+              <p className="text-[11px] text-slate-500 mt-0.5">Sum of all shops per cycle</p>
             </div>
             <div className="bg-white rounded-xl border border-slate-200 p-4">
               <p className="text-[11px] font-semibold text-slate-500">Total Paid / Outstanding</p>
               <p className="text-xl font-extrabold text-emerald-700 mt-1 tabular-nums">
-                {formatMoney(subOverview.totalPaidSubscriptions, 'TZS')}
+                {formatMoney(subOverview.totalAmountPaid, subOverview.currency)}
               </p>
               <p className="text-[11px] text-rose-700 font-semibold mt-0.5">
-                Due now: {formatMoney(subOverview.totalOutstandingBalance, 'TZS')}
+                Due now: {formatMoney(subOverview.outstandingSubscriptionBalance, subOverview.currency)}
               </p>
             </div>
           </div>
@@ -2045,7 +2002,7 @@ export const AllShopsDashboardView: React.FC<AllShopsDashboardViewProps> = ({
           <div className="bg-white rounded-xl border border-slate-200 p-5">
             <h2 className="text-sm font-bold text-slate-900 mb-3">Individual Shop Subscription Status</h2>
             <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3.5">
-              {subOverview.shopSummaries.map((s) => (
+              {subOverview.shopCards.map((s) => (
                 <div
                   key={s.tenantId}
                   className={`p-4 rounded-xl border flex flex-col justify-between gap-3 ${
@@ -2055,8 +2012,8 @@ export const AllShopsDashboardView: React.FC<AllShopsDashboardViewProps> = ({
                   <div>
                     <div className="flex items-start justify-between gap-2">
                       <div>
-                        <h3 className="text-xs font-extrabold text-slate-900">{s.tenantName}</h3>
-                        <p className="text-[11px] text-slate-500">{s.location}</p>
+                        <h3 className="text-xs font-extrabold text-slate-900">{s.shopName}</h3>
+                        <p className="text-[11px] text-slate-500">{s.locationLabel}</p>
                       </div>
                       <span
                         className={`px-2 py-0.5 rounded text-[10px] font-bold ${
@@ -2072,7 +2029,7 @@ export const AllShopsDashboardView: React.FC<AllShopsDashboardViewProps> = ({
                     </div>
                     <div className="mt-2.5 space-y-1 text-xs text-slate-700">
                       <p>
-                        Package: <strong>{s.planName}</strong> ({formatMoney(s.netPrice, s.currency)}/cycle)
+                        Package: <strong>{s.planName}</strong> ({formatMoney(s.effectivePrice, s.currency)}/cycle)
                       </p>
                       {s.discountAmount > 0 && (
                         <p className="text-[11px] text-emerald-700 font-semibold">
@@ -2080,10 +2037,10 @@ export const AllShopsDashboardView: React.FC<AllShopsDashboardViewProps> = ({
                         </p>
                       )}
                       <p className="text-[11px] text-slate-500">
-                        Expiry: {s.expiresAtIso ? s.expiresAtIso.slice(0, 10) : 'Not set'} ({s.daysRemaining}d left)
+                        Expiry: {s.expiryDateIso || 'Not set'} ({s.daysRemaining}d left)
                       </p>
                       <p className="text-[11px] text-slate-500">
-                        Total Paid: {formatMoney(s.totalPaid, s.currency)}
+                        Total Paid: {formatMoney(s.totalPaidAmount, s.currency)}
                         {s.pendingPaymentsCount > 0 ? ` · ${s.pendingPaymentsCount} pending` : ''}
                       </p>
                     </div>
@@ -2150,11 +2107,10 @@ export const AllShopsDashboardView: React.FC<AllShopsDashboardViewProps> = ({
               </div>
             </div>
 
-            {/* Shop Selection & Per-Shop Package Picker */}
             <div className="space-y-2">
               {ownedTenants.map((t) => {
                 const checked = selectedPayShopIds.includes(t.id);
-                const chosenPlanId = planChoiceByTenant[t.id] || plans[0]?.id || 'plan_1m';
+                const chosenPlanId = planChoiceByTenant[t.id] || plans[0]?.id || 'pkg_1m';
                 const chosenPlan = plans.find((p) => p.id === chosenPlanId) || plans[0];
                 const discount = Math.max(0, Number(t.subscriptionDiscountAmount || 0));
                 const override =
@@ -2210,7 +2166,6 @@ export const AllShopsDashboardView: React.FC<AllShopsDashboardViewProps> = ({
               })}
             </div>
 
-            {/* Payment Instructions & Summary */}
             <div className="grid grid-cols-1 lg:grid-cols-2 gap-4 pt-2">
               <div className="p-4 rounded-xl bg-slate-50 border border-slate-200 text-xs space-y-1.5">
                 <p className="font-bold text-slate-900 flex items-center gap-1.5">
@@ -2235,12 +2190,12 @@ export const AllShopsDashboardView: React.FC<AllShopsDashboardViewProps> = ({
                 <div className="flex items-center justify-between">
                   <span className="text-xs font-semibold text-slate-700">
                     Selected Shops ({combinedAlloc.allocations.length}) ·{' '}
-                    {combinedAlloc.paymentScope === 'combined_multi_shop'
+                    {combinedAlloc.allocations.length > 1
                       ? 'Combined Multi-Shop Payment'
                       : 'Individual Shop Payment'}
                   </span>
                   <span className="text-lg font-extrabold text-[#0F2557] tabular-nums">
-                    {formatMoney(combinedAlloc.combinedTotalAmount, 'TZS')}
+                    {formatMoney(combinedAlloc.combinedTotalAmount, combinedAlloc.currency)}
                   </span>
                 </div>
 
@@ -2272,7 +2227,7 @@ export const AllShopsDashboardView: React.FC<AllShopsDashboardViewProps> = ({
                 >
                   {paySubmitting ? <Loader2 className="w-4 h-4 animate-spin" /> : <CheckCircle2 className="w-4 h-4" />}
                   Submit {combinedAlloc.allocations.length > 1 ? `Combined Payment (${combinedAlloc.allocations.length} Shops)` : 'Individual Payment'} —{' '}
-                  {formatMoney(combinedAlloc.combinedTotalAmount, 'TZS')}
+                  {formatMoney(combinedAlloc.combinedTotalAmount, combinedAlloc.currency)}
                 </button>
               </div>
             </div>
@@ -2434,7 +2389,6 @@ export const AllShopsDashboardView: React.FC<AllShopsDashboardViewProps> = ({
               </div>
             </div>
 
-            {/* Report Preview Table */}
             <div className="overflow-x-auto border border-slate-200 rounded-xl">
               {reportRows.length === 0 ? (
                 <div className="p-8 text-center text-xs text-slate-500">
@@ -2497,6 +2451,7 @@ export const AllShopsDashboardView: React.FC<AllShopsDashboardViewProps> = ({
               >
                 <option value="all">All Alert Types</option>
                 <option value="subscription_expiry">Subscription Expiry</option>
+                <option value="overdue_payment">Overdue Payments</option>
                 <option value="low_stock">Low Stock</option>
                 <option value="expiring_product">Expiring Products</option>
                 <option value="pending_approval">Pending Sales Approvals</option>
@@ -2547,10 +2502,10 @@ export const AllShopsDashboardView: React.FC<AllShopsDashboardViewProps> = ({
                       <div className="flex flex-wrap items-center gap-2">
                         <span className="text-xs font-extrabold text-slate-900">{item.title}</span>
                         <span className="px-2 py-0.5 rounded bg-white border border-slate-200 text-[10px] font-bold text-slate-700">
-                          {item.tenantName} · {item.location}
+                          {item.tenantName} · {item.locationLabel}
                         </span>
                       </div>
-                      <p className="text-xs text-slate-600 mt-0.5">{item.message}</p>
+                      <p className="text-xs text-slate-600 mt-0.5">{item.detail}</p>
                     </div>
                   </div>
                   <button
