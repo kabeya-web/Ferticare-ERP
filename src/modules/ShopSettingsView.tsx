@@ -10,7 +10,9 @@ import {
   Phone,
   PiggyBank,
   Receipt,
+  RotateCcw,
   Save,
+  Sparkles,
   Store,
   Upload,
   User,
@@ -39,6 +41,7 @@ import {
   type BusinessType,
   type FulfilmentMethod,
   type SavingsAccountConfig,
+  type ShopAiKnowledge,
   type Tenant,
   type TenantSettings,
   type UserProfile,
@@ -121,6 +124,25 @@ export function ShopSettingsView({
     getConfiguredSavingsAccounts(settings?.savingsAccounts)
   );
 
+  // Per-Shop AI Business Knowledge / Training (strictly isolated to this shop)
+  const buildEmptyAiKnowledge = (src?: ShopAiKnowledge): ShopAiKnowledge => ({
+    businessDescription: src?.businessDescription || '',
+    productsAndCategories: src?.productsAndCategories || '',
+    operatingProcedures: src?.operatingProcedures || '',
+    customerServiceGuidelines: src?.customerServiceGuidelines || '',
+    pricingPolicies: src?.pricingPolicies || '',
+    salesProcedures: src?.salesProcedures || '',
+    stockManagementProcedures: src?.stockManagementProcedures || '',
+    staffResponsibilities: src?.staffResponsibilities || '',
+    faqs: src?.faqs || '',
+    customInstructions: src?.customInstructions || '',
+    preferredLanguage: src?.preferredLanguage || 'bilingual',
+    additionalInfo: src?.additionalInfo || '',
+  });
+  const [aiKnowledge, setAiKnowledge] = useState<ShopAiKnowledge>(() =>
+    buildEmptyAiKnowledge(settings?.aiKnowledge)
+  );
+
   // Account Login Mobile Phone Number
   const [loginPhoneInput, setLoginPhoneInput] = useState(profile?.phone || '');
   const [savingLoginPhone, setSavingLoginPhone] = useState(false);
@@ -154,6 +176,7 @@ export function ShopSettingsView({
     setWhatsappBusinessAccountId(settings.whatsappBusinessAccountId || '');
     setFollowUpDays(String(settings.followUpDays ?? 14));
     setSavingsAccounts(getConfiguredSavingsAccounts(settings.savingsAccounts));
+    setAiKnowledge(buildEmptyAiKnowledge(settings.aiKnowledge));
   }, [settings]);
 
   useEffect(() => {
@@ -163,6 +186,8 @@ export function ShopSettingsView({
   const hasUnsavedChanges = useMemo(() => {
     const savedServices = JSON.stringify([...(tenant.servicesOffered || ['Over-the-counter medicines'])].sort());
     const currServices = JSON.stringify([...servicesOffered].sort());
+    const savedAi = JSON.stringify(buildEmptyAiKnowledge(settings?.aiKnowledge));
+    const currAi = JSON.stringify(aiKnowledge);
     return (
       name !== (tenant.name || '') ||
       tagline !== (tenant.tagline || '') ||
@@ -183,7 +208,8 @@ export function ShopSettingsView({
       isPublicStorefront !== Boolean(tenant.isPublicStorefront) ||
       savedServices !== currServices ||
       receiptFooter !== (settings?.receiptFooter ?? 'Thank you for choosing us. Get well and stay healthy.') ||
-      followUpDays !== String(settings?.followUpDays ?? 14)
+      followUpDays !== String(settings?.followUpDays ?? 14) ||
+      savedAi !== currAi
     );
   }, [
     name,
@@ -206,6 +232,7 @@ export function ShopSettingsView({
     servicesOffered,
     receiptFooter,
     followUpDays,
+    aiKnowledge,
     tenant,
     settings,
   ]);
@@ -275,11 +302,25 @@ export function ShopSettingsView({
           name: clampStr(acc.name.trim() || `Savings Account ${idx + 1}`, 80),
           description: clampStr(acc.description.trim(), 240),
         })),
+        aiKnowledge: {
+          businessDescription: clampStr(aiKnowledge.businessDescription || '', 2000),
+          productsAndCategories: clampStr(aiKnowledge.productsAndCategories || '', 2000),
+          operatingProcedures: clampStr(aiKnowledge.operatingProcedures || '', 2500),
+          customerServiceGuidelines: clampStr(aiKnowledge.customerServiceGuidelines || '', 2000),
+          pricingPolicies: clampStr(aiKnowledge.pricingPolicies || '', 2000),
+          salesProcedures: clampStr(aiKnowledge.salesProcedures || '', 2000),
+          stockManagementProcedures: clampStr(aiKnowledge.stockManagementProcedures || '', 2000),
+          staffResponsibilities: clampStr(aiKnowledge.staffResponsibilities || '', 2000),
+          faqs: clampStr(aiKnowledge.faqs || '', 2500),
+          customInstructions: clampStr(aiKnowledge.customInstructions || '', 2000),
+          preferredLanguage: aiKnowledge.preferredLanguage || 'bilingual',
+          additionalInfo: clampStr(aiKnowledge.additionalInfo || '', 2000),
+        },
       });
 
       setBanner({
         type: 'success',
-        text: 'Shop profile, 3 savings accounts, receipt settings, and marketplace configuration saved.',
+        text: 'Shop profile, savings accounts, receipt settings, AI business knowledge, and marketplace configuration saved.',
       });
       await onRefresh();
     } catch (err) {
@@ -953,6 +994,254 @@ export function ShopSettingsView({
                   </div>
                 </div>
               ))}
+            </div>
+          </div>
+
+          {/* G. Per-Shop AI Assistant Business Knowledge & Training (Strictly Isolated per Shop) */}
+          <div className="pt-6 border-t border-slate-200 dark:border-slate-800 space-y-4">
+            <div className="flex flex-wrap items-start justify-between gap-3">
+              <div>
+                <div className="flex items-center gap-2 text-sm font-bold text-slate-900 dark:text-white">
+                  <Sparkles className="w-4 h-4 text-[#0EA5E9]" />
+                  AI Assistant Business Knowledge &amp; Training
+                </div>
+                <p className="text-xs text-slate-500 dark:text-slate-400 mt-1 max-w-2xl">
+                  Train the FERTICARE AI Assistant on <strong>{name || tenant.name}</strong>&apos;s policies, SOPs, product guidelines, pricing rules, and FAQs. This knowledge is stored strictly inside this shop&apos;s private database and is never shared with other shops.
+                </p>
+              </div>
+              {canWrite && (
+                <button
+                  type="button"
+                  onClick={() => setAiKnowledge(buildEmptyAiKnowledge())}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-slate-600 dark:text-slate-300 bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 rounded-lg"
+                >
+                  <RotateCcw className="w-3.5 h-3.5" />
+                  Clear AI Knowledge
+                </button>
+              )}
+            </div>
+
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+              <div className="md:col-span-2 grid grid-cols-1 sm:grid-cols-3 gap-4">
+                <div className="sm:col-span-2">
+                  <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                    Business Description &amp; Core Identity
+                  </label>
+                  <textarea
+                    rows={2}
+                    maxLength={2000}
+                    disabled={!canWrite}
+                    value={aiKnowledge.businessDescription || ''}
+                    onChange={(e) =>
+                      setAiKnowledge((prev) => ({ ...prev, businessDescription: e.target.value }))
+                    }
+                    placeholder="Describe your shop, target customers, clinic/pharmacy specialization, delivery areas, and mission..."
+                    className="w-full px-3 py-2 text-xs bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                    Preferred AI Response Language
+                  </label>
+                  <select
+                    disabled={!canWrite}
+                    value={aiKnowledge.preferredLanguage || 'bilingual'}
+                    onChange={(e) =>
+                      setAiKnowledge((prev) => ({
+                        ...prev,
+                        preferredLanguage: e.target.value as 'en' | 'sw' | 'bilingual',
+                      }))
+                    }
+                    className="w-full px-3 py-2 text-xs bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl"
+                  >
+                    <option value="bilingual">Bilingual (Match User — EN / SW)</option>
+                    <option value="sw">Kiswahili Preferred</option>
+                    <option value="en">English Preferred</option>
+                  </select>
+                  <p className="text-[11px] text-slate-400 mt-1.5">
+                    Guides tone &amp; language when answering staff or drafting customer follow-ups.
+                  </p>
+                </div>
+              </div>
+
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                  Products &amp; Categories Sold
+                </label>
+                <textarea
+                  rows={3}
+                  maxLength={2000}
+                  disabled={!canWrite}
+                  value={aiKnowledge.productsAndCategories || ''}
+                  onChange={(e) =>
+                    setAiKnowledge((prev) => ({ ...prev, productsAndCategories: e.target.value }))
+                  }
+                  placeholder="Key supplement lines, medicines, dosage packs, flagship brands, or product bundles..."
+                  className="w-full px-3 py-2 text-xs bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl"
+                />
+              </div>
+
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                  Pricing, Credit &amp; Discount Policies
+                </label>
+                <textarea
+                  rows={3}
+                  maxLength={2000}
+                  disabled={!canWrite}
+                  value={aiKnowledge.pricingPolicies || ''}
+                  onChange={(e) =>
+                    setAiKnowledge((prev) => ({ ...prev, pricingPolicies: e.target.value }))
+                  }
+                  placeholder="Max discount allowed for staff, wholesale tiers, credit approval limits, return/refund policy..."
+                  className="w-full px-3 py-2 text-xs bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl"
+                />
+              </div>
+
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                  Standard Operating Procedures (SOPs)
+                </label>
+                <textarea
+                  rows={3}
+                  maxLength={2500}
+                  disabled={!canWrite}
+                  value={aiKnowledge.operatingProcedures || ''}
+                  onChange={(e) =>
+                    setAiKnowledge((prev) => ({
+                      ...prev,
+                      operatingProcedures: e.target.value,
+                    }))
+                  }
+                  placeholder="Opening/closing routines, daily cash reconciliation, prescription verification, escalation steps..."
+                  className="w-full px-3 py-2 text-xs bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl"
+                />
+              </div>
+
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                  Customer Service &amp; Follow-Up Guidelines
+                </label>
+                <textarea
+                  rows={3}
+                  maxLength={2000}
+                  disabled={!canWrite}
+                  value={aiKnowledge.customerServiceGuidelines || ''}
+                  onChange={(e) =>
+                    setAiKnowledge((prev) => ({
+                      ...prev,
+                      customerServiceGuidelines: e.target.value,
+                    }))
+                  }
+                  placeholder="Greeting style, 10/20/30-day dosage check-in tone, debt reminder etiquette, WhatsApp/SMS rules..."
+                  className="w-full px-3 py-2 text-xs bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl"
+                />
+              </div>
+
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                  Sales Procedures
+                </label>
+                <textarea
+                  rows={2}
+                  maxLength={2000}
+                  disabled={!canWrite}
+                  value={aiKnowledge.salesProcedures || ''}
+                  onChange={(e) =>
+                    setAiKnowledge((prev) => ({ ...prev, salesProcedures: e.target.value }))
+                  }
+                  placeholder="How cash, mobile money, and partial credit sales are recorded and receipted..."
+                  className="w-full px-3 py-2 text-xs bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl"
+                />
+              </div>
+
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                  Stock &amp; Restock Procedures
+                </label>
+                <textarea
+                  rows={2}
+                  maxLength={2000}
+                  disabled={!canWrite}
+                  value={aiKnowledge.stockManagementProcedures || ''}
+                  onChange={(e) =>
+                    setAiKnowledge((prev) => ({
+                      ...prev,
+                      stockManagementProcedures: e.target.value,
+                    }))
+                  }
+                  placeholder="Preferred suppliers, reorder lead times, expiry FEFO rules, weekly stock counts..."
+                  className="w-full px-3 py-2 text-xs bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl"
+                />
+              </div>
+
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                  Staff Roles &amp; Responsibilities
+                </label>
+                <textarea
+                  rows={2}
+                  maxLength={2000}
+                  disabled={!canWrite}
+                  value={aiKnowledge.staffResponsibilities || ''}
+                  onChange={(e) =>
+                    setAiKnowledge((prev) => ({ ...prev, staffResponsibilities: e.target.value }))
+                  }
+                  placeholder="Duties for salespersons, cashiers, inventory managers, customer service, and branch managers..."
+                  className="w-full px-3 py-2 text-xs bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl"
+                />
+              </div>
+
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                  Frequently Asked Questions (FAQs)
+                </label>
+                <textarea
+                  rows={2}
+                  maxLength={2500}
+                  disabled={!canWrite}
+                  value={aiKnowledge.faqs || ''}
+                  onChange={(e) =>
+                    setAiKnowledge((prev) => ({ ...prev, faqs: e.target.value }))
+                  }
+                  placeholder="Common customer or staff questions and your shop's official answers..."
+                  className="w-full px-3 py-2 text-xs bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl"
+                />
+              </div>
+
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                  Custom AI Instructions &amp; Guardrails
+                </label>
+                <textarea
+                  rows={2}
+                  maxLength={2000}
+                  disabled={!canWrite}
+                  value={aiKnowledge.customInstructions || ''}
+                  onChange={(e) =>
+                    setAiKnowledge((prev) => ({ ...prev, customInstructions: e.target.value }))
+                  }
+                  placeholder="Special rules for how the AI should advise your team (e.g. always recommend consulting a clinician for dosage changes)..."
+                  className="w-full px-3 py-2 text-xs bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl"
+                />
+              </div>
+
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                  Additional Business Information
+                </label>
+                <textarea
+                  rows={2}
+                  maxLength={2000}
+                  disabled={!canWrite}
+                  value={aiKnowledge.additionalInfo || ''}
+                  onChange={(e) =>
+                    setAiKnowledge((prev) => ({ ...prev, additionalInfo: e.target.value }))
+                  }
+                  placeholder="Payment numbers (Lipa Namba / M-Pesa / Tigo Pesa), delivery charges, branch notes..."
+                  className="w-full px-3 py-2 text-xs bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl"
+                />
+              </div>
             </div>
           </div>
 

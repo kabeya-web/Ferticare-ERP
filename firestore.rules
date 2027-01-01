@@ -632,6 +632,7 @@ service cloud.firestore {
         'manager', 'hospital_admin', 'clinic_manager', 'receptionist', 'records_officer',
         'nurse', 'doctor', 'specialist_doctor', 'dentist', 'lab_scientist',
         'radiology_staff', 'pharmacist', 'pharmacy_assistant', 'cashier',
+        'salesperson', 'inventory_manager', 'customer_service',
         'inventory_clerk', 'accountant', 'insurance_officer', 'ward_manager', 'custom',
         // Legacy role identifiers preserved for backward compatibility
         'clinical_officer', 'dental_assistant', 'lab_technician', 'radiologist',
@@ -1576,7 +1577,7 @@ service cloud.firestore {
           'showOutOfStock', 'hiddenExpenseCategories', 'savingsAccounts',
           'pharmacyApprovalSettings', 'pharmacyCustomRoles',
           'pharmacyOfficePosEnabled', 'pharmacyOfficePosUpdatedAt',
-          'dosageReminderMode', 'dosageDefaultLanguage'
+          'dosageReminderMode', 'dosageDefaultLanguage', 'aiKnowledge'
         ])
         && data.tenantId == tenantId
         && data.whatsappProvider in ['whatsapp_cloud_api', 'twilio', 'wa_me_direct']
@@ -1595,6 +1596,7 @@ service cloud.firestore {
         && isOptString(data, 'pharmacyOfficePosUpdatedAt', 60)
         && isOptEnum(data, 'dosageReminderMode', ['admin_approval', 'automatic'])
         && isOptEnum(data, 'dosageDefaultLanguage', ['sw', 'en'])
+        && (!('aiKnowledge' in data) || (data.aiKnowledge is map && data.aiKnowledge.size() <= 16))
         && data.updatedAt is timestamp;
     }
 
@@ -2535,6 +2537,7 @@ service cloud.firestore {
         && (
           (isOwnerUid(userId) && incoming().role in ['customer', 'shop_owner', 'shop_staff'] && incoming().tenantId == '')
           || (isOwnerUid(userId) && incoming().role == 'shop_staff' && isValidId(incoming().tenantId) && isActiveEmployeeAfter(incoming().tenantId))
+          || (isValidId(incoming().tenantId) && isTenantOwner(incoming().tenantId) && incoming().role == 'shop_staff' && exists(/databases/$(database)/documents/tenants/$(incoming().tenantId)/employees/$(userId)))
           || isAdmin()
         );
       allow update: if canUpdateUserDoc(userId);

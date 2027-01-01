@@ -66,7 +66,7 @@ const RECIPIENT_METHODS: Array<{
   { id: 'specific_shops', label: 'Specific Shops', hint: 'Recipients belonging to chosen shops' },
   { id: 'staff_members', label: 'Staff Members', hint: 'Employees from selected or all shops' },
   { id: 'all_users', label: 'All Users', hint: 'All eligible registered users' },
-  { id: 'custom_selection', label: 'Custom Selection', hint: 'Manual multi-select across directory' },
+  { id: 'custom_selection', label: 'Combine Groups', hint: 'Mix multiple groups & numbers' },
 ];
 
 export const SuperAdminCommunicationView: React.FC<{
@@ -110,6 +110,11 @@ export const SuperAdminCommunicationView: React.FC<{
   const [selectedStaffKeys, setSelectedStaffKeys] = useState<string[]>([]);
 
   const [customSelectedKeys, setCustomSelectedKeys] = useState<string[]>([]);
+  const [multiIncludeOwners, setMultiIncludeOwners] = useState(true);
+  const [multiIncludeStaff, setMultiIncludeStaff] = useState(false);
+  const [multiIncludeCustomers, setMultiIncludeCustomers] = useState(false);
+  const [multiIncludeAllUsers, setMultiIncludeAllUsers] = useState(false);
+  const [showRecipientPreview, setShowRecipientPreview] = useState(false);
   const [directorySearch, setDirectorySearch] = useState('');
 
   // Message fields
@@ -272,8 +277,23 @@ export const SuperAdminCommunicationView: React.FC<{
       broadcastAllTenants = true;
       raw = [...directory.allUsers, ...directory.shopOwners, ...directory.staffMembers];
     } else if (recipientMethod === 'custom_selection') {
-      const selectedSet = new Set(customSelectedKeys);
-      raw = combinedDirectoryPool.filter((r) => selectedSet.has(r.key));
+      if (multiIncludeOwners) {
+        raw.push(...directory.shopOwners);
+      }
+      if (multiIncludeStaff) {
+        raw.push(...filteredStaffPool);
+      }
+      if (multiIncludeCustomers) {
+        raw.push(...filteredCustomersPool);
+      }
+      if (multiIncludeAllUsers) {
+        broadcastAllTenants = true;
+        raw.push(...directory.allUsers);
+      }
+      if (customSelectedKeys.length > 0) {
+        const selectedSet = new Set(customSelectedKeys);
+        raw.push(...combinedDirectoryPool.filter((r) => selectedSet.has(r.key)));
+      }
       if (parsedPastedBatch.valid.length > 0) {
         raw.push(
           ...parsedPastedBatch.valid.map((p) => ({
@@ -282,7 +302,7 @@ export const SuperAdminCommunicationView: React.FC<{
             phone: p.raw,
             normalizedPhone: p.normalized,
             role: 'external' as const,
-            groupLabel: 'Added Number',
+            groupLabel: p.format === 'tanzania' ? 'Tanzania Mobile' : 'International',
           }))
         );
       }
@@ -322,6 +342,10 @@ export const SuperAdminCommunicationView: React.FC<{
     filteredStaffPool,
     selectedStaffKeys,
     customSelectedKeys,
+    multiIncludeOwners,
+    multiIncludeStaff,
+    multiIncludeCustomers,
+    multiIncludeAllUsers,
     combinedDirectoryPool,
   ]);
 
@@ -1149,9 +1173,73 @@ export const SuperAdminCommunicationView: React.FC<{
               </div>
             )}
 
-            {/* Method 7: Custom Selection */}
+            {/* Method 7: Combine Multiple Groups & Custom Selection */}
             {recipientMethod === 'custom_selection' && (
-              <div className="space-y-3">
+              <div className="space-y-4">
+                <div className="p-3.5 rounded-xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700 space-y-2.5">
+                  <div className="text-xs font-bold text-slate-900 dark:text-white">
+                    Combine Multiple Recipient Groups Simultaneously
+                  </div>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 text-xs">
+                    <label className="flex items-center justify-between gap-2 p-2.5 rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 cursor-pointer">
+                      <span className="inline-flex items-center gap-2 font-semibold text-slate-800 dark:text-slate-200">
+                        <input
+                          type="checkbox"
+                          checked={multiIncludeOwners}
+                          onChange={(e) => setMultiIncludeOwners(e.target.checked)}
+                          className="rounded text-[#132B67]"
+                        />
+                        All Shop Owners
+                      </span>
+                      <span className="text-[11px] font-mono tabular-nums text-slate-500">
+                        {directory.shopOwners.length}
+                      </span>
+                    </label>
+                    <label className="flex items-center justify-between gap-2 p-2.5 rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 cursor-pointer">
+                      <span className="inline-flex items-center gap-2 font-semibold text-slate-800 dark:text-slate-200">
+                        <input
+                          type="checkbox"
+                          checked={multiIncludeStaff}
+                          onChange={(e) => setMultiIncludeStaff(e.target.checked)}
+                          className="rounded text-[#132B67]"
+                        />
+                        Staff Members
+                      </span>
+                      <span className="text-[11px] font-mono tabular-nums text-slate-500">
+                        {filteredStaffPool.length}
+                      </span>
+                    </label>
+                    <label className="flex items-center justify-between gap-2 p-2.5 rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 cursor-pointer">
+                      <span className="inline-flex items-center gap-2 font-semibold text-slate-800 dark:text-slate-200">
+                        <input
+                          type="checkbox"
+                          checked={multiIncludeCustomers}
+                          onChange={(e) => setMultiIncludeCustomers(e.target.checked)}
+                          className="rounded text-[#132B67]"
+                        />
+                        Customers
+                      </span>
+                      <span className="text-[11px] font-mono tabular-nums text-slate-500">
+                        {filteredCustomersPool.length}
+                      </span>
+                    </label>
+                    <label className="flex items-center justify-between gap-2 p-2.5 rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 cursor-pointer">
+                      <span className="inline-flex items-center gap-2 font-semibold text-slate-800 dark:text-slate-200">
+                        <input
+                          type="checkbox"
+                          checked={multiIncludeAllUsers}
+                          onChange={(e) => setMultiIncludeAllUsers(e.target.checked)}
+                          className="rounded text-[#132B67]"
+                        />
+                        All Registered Users
+                      </span>
+                      <span className="text-[11px] font-mono tabular-nums text-slate-500">
+                        {directory.allUsers.length}
+                      </span>
+                    </label>
+                  </div>
+                </div>
+
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div className="relative flex-1 min-w-[200px]">
                     <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
@@ -1159,7 +1247,7 @@ export const SuperAdminCommunicationView: React.FC<{
                       type="text"
                       value={directorySearch}
                       onChange={(e) => setDirectorySearch(e.target.value)}
-                      placeholder="Search any shop owner, staff, customer, or registered user..."
+                      placeholder="Also pick individual owners, staff, customers, or users..."
                       className="w-full pl-8 pr-3 py-2 text-xs bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-lg"
                     />
                   </div>
@@ -1168,11 +1256,11 @@ export const SuperAdminCommunicationView: React.FC<{
                     onClick={() => setCustomSelectedKeys([])}
                     className="text-xs text-slate-500 hover:underline px-2 py-1"
                   >
-                    Clear selection ({customSelectedKeys.length})
+                    Clear manual picks ({customSelectedKeys.length})
                   </button>
                 </div>
 
-                <div className="max-h-56 overflow-y-auto divide-y divide-slate-100 dark:divide-slate-800 border border-slate-200 dark:border-slate-800 rounded-lg">
+                <div className="max-h-52 overflow-y-auto divide-y divide-slate-100 dark:divide-slate-800 border border-slate-200 dark:border-slate-800 rounded-lg">
                   {combinedDirectoryPool.filter(matchesSearch).slice(0, 200).map((entry) => {
                     const checked = customSelectedKeys.includes(entry.key);
                     return (
@@ -1200,22 +1288,64 @@ export const SuperAdminCommunicationView: React.FC<{
                       </label>
                     );
                   })}
+                  {combinedDirectoryPool.filter(matchesSearch).length === 0 && (
+                    <div className="p-4 text-center text-xs text-slate-500">No matching contacts found.</div>
+                  )}
                 </div>
 
                 <div>
                   <label className="block text-[11px] font-semibold text-slate-600 dark:text-slate-400 mb-1">
-                    Optional Additional Phone Numbers (comma, space, or newline separated)
+                    Add Extra Phone Numbers (Tanzanian 07/06/+255/255 or International)
                   </label>
                   <textarea
                     rows={2}
                     value={pastedPhonesText}
                     onChange={(e) => setPastedPhonesText(e.target.value)}
-                    placeholder="Add any extra numbers not in the directory..."
+                    placeholder="0712345678, +255754111222..."
                     className="w-full px-3 py-2 text-xs font-mono bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-lg"
                   />
                 </div>
               </div>
             )}
+
+            {/* Live Validated Recipient Preview Bar (All Methods) */}
+            <div className="pt-3 border-t border-slate-200 dark:border-slate-800 space-y-2">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="text-xs font-semibold text-slate-700 dark:text-slate-300">
+                  Validated Audience Preview ({resolvedAudience.recipients.length} unique · {resolvedAudience.smsEligibleCount} SMS-ready)
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setShowRecipientPreview((v) => !v)}
+                  className="inline-flex items-center gap-1 text-xs font-semibold text-[#132B67] dark:text-sky-400 hover:underline"
+                >
+                  <Eye className="w-3.5 h-3.5" />
+                  {showRecipientPreview ? 'Hide List' : 'Inspect Recipients'}
+                </button>
+              </div>
+              {showRecipientPreview && (
+                <div className="max-h-48 overflow-y-auto divide-y divide-slate-100 dark:divide-slate-800 border border-slate-200 dark:border-slate-800 rounded-lg">
+                  {resolvedAudience.recipients.slice(0, 100).map((r) => (
+                    <div key={r.key} className="px-3 py-1.5 flex items-center justify-between gap-2 text-[11px]">
+                      <div className="min-w-0">
+                        <span className="font-semibold text-slate-900 dark:text-white">{r.name}</span>
+                        <span className="text-slate-500 ml-1.5">
+                          {r.tenantName ? `${r.tenantName} · ` : ''}{r.role.replace('_', ' ')}
+                        </span>
+                      </div>
+                      <span className="font-mono tabular-nums text-slate-600 dark:text-slate-300 shrink-0">
+                        {r.normalizedPhone || 'In-App only'}
+                      </span>
+                    </div>
+                  ))}
+                  {resolvedAudience.recipients.length === 0 && (
+                    <div className="p-3 text-center text-xs text-slate-500">
+                      No recipients validated yet. Select at least one group, shop, or valid phone number.
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
           </div>
 
           {/* RIGHT COLUMN (5 cols): Message Composer, Templates, Channel & Preview */}

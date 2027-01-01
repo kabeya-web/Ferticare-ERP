@@ -33,6 +33,7 @@ import {
   Wallet,
 } from 'lucide-react';
 import { useAuth } from '../contexts/AuthContext';
+import { AnimatedMoney } from '../components/AnimatedMoney';
 import {
   createStaffInvite,
   executeCrossShopStockTransfer,
@@ -1074,7 +1075,7 @@ export const AllShopsDashboardView: React.FC<AllShopsDashboardViewProps> = ({
               <div className="p-4 rounded-xl border border-slate-200 bg-slate-50/70">
                 <p className="text-[11px] font-semibold uppercase tracking-wide text-slate-500">Total Sales Revenue</p>
                 <p className="text-xl font-extrabold text-slate-900 mt-1 tabular-nums">
-                  {formatMoney(consolidated.totalSalesRevenue, consolidated.currency)}
+                  <AnimatedMoney amount={consolidated.totalSalesRevenue} currency={consolidated.currency} />
                 </p>
               </div>
 
@@ -1082,7 +1083,7 @@ export const AllShopsDashboardView: React.FC<AllShopsDashboardViewProps> = ({
                 <div className="p-4 rounded-xl border border-slate-200 bg-slate-50/70">
                   <p className="text-[11px] font-semibold uppercase tracking-wide text-slate-500">Total Buying Costs / Capital</p>
                   <p className="text-xl font-extrabold text-slate-900 mt-1 tabular-nums">
-                    {formatMoney(consolidated.totalBuyingCostsCapital ?? 0, consolidated.currency)}
+                    <AnimatedMoney amount={consolidated.totalBuyingCostsCapital ?? 0} currency={consolidated.currency} />
                   </p>
                 </div>
               )}
@@ -1091,7 +1092,7 @@ export const AllShopsDashboardView: React.FC<AllShopsDashboardViewProps> = ({
                 <div className="p-4 rounded-xl border border-emerald-200 bg-emerald-50/60">
                   <p className="text-[11px] font-semibold uppercase tracking-wide text-emerald-800">Total Gross Profit</p>
                   <p className="text-xl font-extrabold text-emerald-900 mt-1 tabular-nums">
-                    {formatMoney(consolidated.totalGrossProfit ?? 0, consolidated.currency)}
+                    <AnimatedMoney amount={consolidated.totalGrossProfit ?? 0} currency={consolidated.currency} />
                   </p>
                 </div>
               )}
@@ -1104,7 +1105,7 @@ export const AllShopsDashboardView: React.FC<AllShopsDashboardViewProps> = ({
                       (consolidated.totalNetProfit ?? 0) >= 0 ? 'text-[#0F2557]' : 'text-rose-700'
                     }`}
                   >
-                    {formatMoney(consolidated.totalNetProfit ?? 0, consolidated.currency)}
+                    <AnimatedMoney amount={consolidated.totalNetProfit ?? 0} currency={consolidated.currency} />
                   </p>
                 </div>
               )}
@@ -1112,28 +1113,28 @@ export const AllShopsDashboardView: React.FC<AllShopsDashboardViewProps> = ({
               <div className="p-4 rounded-xl border border-slate-200 bg-slate-50/70">
                 <p className="text-[11px] font-semibold uppercase tracking-wide text-slate-500">Total Operating Expenses</p>
                 <p className="text-xl font-extrabold text-slate-900 mt-1 tabular-nums">
-                  {formatMoney(consolidated.totalOperatingExpenses, consolidated.currency)}
+                  <AnimatedMoney amount={consolidated.totalOperatingExpenses} currency={consolidated.currency} />
                 </p>
               </div>
 
               <div className="p-4 rounded-xl border border-amber-200 bg-amber-50/50">
                 <p className="text-[11px] font-semibold uppercase tracking-wide text-amber-800">Total Outstanding Debts</p>
                 <p className="text-xl font-extrabold text-amber-900 mt-1 tabular-nums">
-                  {formatMoney(consolidated.totalOutstandingDebts, consolidated.currency)}
+                  <AnimatedMoney amount={consolidated.totalOutstandingDebts} currency={consolidated.currency} />
                 </p>
               </div>
 
               <div className="p-4 rounded-xl border border-slate-200 bg-slate-50/70">
                 <p className="text-[11px] font-semibold uppercase tracking-wide text-slate-500">Total Payments Received</p>
                 <p className="text-xl font-extrabold text-slate-900 mt-1 tabular-nums">
-                  {formatMoney(consolidated.totalPaymentsReceived, consolidated.currency)}
+                  <AnimatedMoney amount={consolidated.totalPaymentsReceived} currency={consolidated.currency} />
                 </p>
               </div>
 
               <div className="p-4 rounded-xl border border-slate-200 bg-slate-50/70">
                 <p className="text-[11px] font-semibold uppercase tracking-wide text-slate-500">Total Savings</p>
                 <p className="text-xl font-extrabold text-slate-900 mt-1 tabular-nums">
-                  {formatMoney(consolidated.totalSavings, consolidated.currency)}
+                  <AnimatedMoney amount={consolidated.totalSavings} currency={consolidated.currency} />
                 </p>
               </div>
 
@@ -1142,7 +1143,7 @@ export const AllShopsDashboardView: React.FC<AllShopsDashboardViewProps> = ({
                   Total Stock Value {canViewAdminFinancials ? '(At Cost)' : '(Retail)'}
                 </p>
                 <p className="text-xl font-extrabold text-slate-900 mt-1 tabular-nums">
-                  {formatMoney(consolidated.totalStockValue, consolidated.currency)}
+                  <AnimatedMoney amount={consolidated.totalStockValue} currency={consolidated.currency} />
                 </p>
               </div>
             </div>

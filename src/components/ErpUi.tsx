@@ -1,5 +1,6 @@
 import React from 'react';
 import { ChevronLeft, ChevronRight, Inbox } from 'lucide-react';
+import { AnimatedFinancialValue } from './AnimatedMoney';
 
 /**
  * Unified Base44-inspired FertiCare ERP visual system primitives.
@@ -118,7 +119,7 @@ export function ErpStatCard({
           )}
         </div>
         <div className="mt-2 text-2xl sm:text-[26px] font-kpi-num font-extrabold tracking-tight text-white">
-          {value}
+          <AnimatedFinancialValue value={value} />
         </div>
         {sub && <div className="mt-2 text-xs text-sky-100/80">{sub}</div>}
       </div>
@@ -147,7 +148,7 @@ export function ErpStatCard({
       <div
         className={`mt-2 text-2xl sm:text-[26px] font-kpi-num font-extrabold tracking-tight ${TONE_VALUE_STYLES[tone]}`}
       >
-        {value}
+        <AnimatedFinancialValue value={value} />
       </div>
       {sub && <div className="mt-2 text-xs text-slate-500 dark:text-slate-400">{sub}</div>}
     </div>
@@ -257,7 +258,7 @@ export function ErpEmptyState({ icon, title, description, action }: ErpEmptyStat
 
 export function ErpTableSkeleton({ rows = 6, cols = 5 }: { rows?: number; cols?: number }) {
   return (
-    <div className="p-4 space-y-3 animate-pulse">
+    <div className="p-4 space-y-3">
       {Array.from({ length: rows }).map((_, r) => (
         <div key={r} className="grid gap-3" style={{ gridTemplateColumns: `repeat(${cols}, minmax(0, 1fr))` }}>
           {Array.from({ length: cols }).map((__, c) => (

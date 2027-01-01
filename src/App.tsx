@@ -107,6 +107,12 @@ import {
 import { detectNonPurchasingCustomers72h, getDueDosageReminders } from './lib/followUpEngine';
 import { formatMoney, isSafeMediaUrl, todayIsoDate } from './lib/format';
 import {
+  BACKGROUND_SYNC_INTERVAL_MS,
+  flushIdempotentRetryQueue,
+  mergeIncrementalRecordsById,
+  runSilentIncrementalSync,
+} from './lib/backgroundSyncEngine';
+import {
   getTabasamuCatalogMissingCount,
   isTabasamuTenant,
   syncTabasamuProductCatalog,
@@ -938,15 +944,77 @@ export default function App() {
         }
       }
     } finally {
+      lastSyncWatermarkRef.current = Date.now();
       setLoadingTenantData(false);
     }
   }, [tenant, firebaseUser, canViewAdminFinancials, isTenantOwner, employeeRecord, settings?.pharmacyCustomRoles, permissions.canManageSavings, permissions.canManageSuppliers, permissions.canViewAuditTrail]);
 
+  const lastSyncWatermarkRef = useRef<number>(0);
+  const silentSyncInFlightRef = useRef<boolean>(false);
+
   useEffect(() => {
     if (tenant && mode === 'shop') {
+      lastSyncWatermarkRef.current = 0;
       loadTenantData();
     }
   }, [tenant, mode, loadTenantData]);
+
+  // Silent 5-second incremental background synchronization (no banners, no spinners, no full reloads)
+  useEffect(() => {
+    if (mode !== 'shop' || workspaceScope !== 'single_shop' || !tenant?.id || !firebaseUser) {
+      return;
+    }
+    let cancelled = false;
+    const tenantId = tenant.id;
+
+    const tick = async () => {
+      if (cancelled || silentSyncInFlightRef.current) return;
+      if (typeof document !== 'undefined' && document.hidden) return;
+      if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
+      const sinceTs = lastSyncWatermarkRef.current;
+      if (!sinceTs) return;
+
+      silentSyncInFlightRef.current = true;
+      try {
+        // Silently retry any queued idempotent offline operations
+        await flushIdempotentRetryQueue(() => firebaseUser.getIdToken()).catch(() => undefined);
+
+        const delta = await runSilentIncrementalSync(tenantId, sinceTs);
+        if (cancelled) return;
+        lastSyncWatermarkRef.current = delta.watermarkMs;
+        if (!delta.hasChanges) return;
+
+        if (delta.sales.length > 0) {
+          setSales((prev) => mergeIncrementalRecordsById(prev, delta.sales as unknown as Sale[], true).merged);
+        }
+        if (delta.products.length > 0) {
+          setProducts((prev) => mergeIncrementalRecordsById(prev, delta.products as unknown as Product[], true).merged);
+        }
+        if (delta.expenses.length > 0) {
+          setExpenses((prev) => mergeIncrementalRecordsById(prev, delta.expenses as unknown as Expense[], true).merged);
+        }
+        if (delta.debts.length > 0) {
+          setDebts((prev) => mergeIncrementalRecordsById(prev, delta.debts as unknown as Debt[], true).merged);
+        }
+        if (delta.customers.length > 0) {
+          setCustomers((prev) => mergeIncrementalRecordsById(prev, delta.customers as unknown as Customer[], true).merged);
+        }
+      } catch {
+        // Completely silent on transient network hiccups — next 5-second cycle retries cleanly.
+      } finally {
+        silentSyncInFlightRef.current = false;
+      }
+    };
+
+    const intervalId = window.setInterval(() => {
+      void tick();
+    }, BACKGROUND_SYNC_INTERVAL_MS);
+
+    return () => {
+      cancelled = true;
+      window.clearInterval(intervalId);
+    };
+  }, [mode, workspaceScope, tenant?.id, firebaseUser]);
 
   const handleRefreshAll = useCallback(async () => {
     await refreshAccount();
@@ -2164,46 +2232,57 @@ export default function App() {
               <Menu className="w-5 h-5" />
             </button>
 
-            {mode === 'shop' && authorizedShops.length > 0 && (
+            {mode === 'shop' && authorizedShops.length > 0 ? (
               <div className="flex items-center gap-2.5 min-w-0">
-                <WorkspaceSelector
-                  authorizedShops={authorizedShops}
-                  ownedShops={ownedShops}
-                  activeTenantId={tenant?.id || ''}
-                  workspaceScope={workspaceScope}
-                  isSuperAdmin={isSuperAdmin}
-                  onSelectShop={async (targetTid) => {
-                    setWorkspaceScope('single_shop');
-                    setMode('shop');
-                    if (tenant?.id !== targetTid) {
-                      await switchShop(targetTid);
-                    }
-                    setActiveTab('dashboard');
-                  }}
-                  onSelectAllShops={(tab = 'overview') => {
-                    setMode('shop');
-                    setAllShopsInitialTab(tab);
-                    enterAllShopsMode();
-                  }}
-                  onOpenAddShop={() =>
-                    setShopModalState({ open: true, mode: 'create', tenant: null })
-                  }
-                />
-                {workspaceScope === 'single_shop' && tenant && (
-                  <div className="hidden xl:block min-w-0 leading-tight pl-1 border-l border-slate-200 dark:border-slate-700">
-                    <div className="text-[11px] font-bold uppercase tracking-[0.12em] text-[#C81E2B] dark:text-rose-400 truncate">
-                      {BUSINESS_TYPE_LABELS[tenant.businessType]}
+                {workspaceScope === 'all_shops' ? (
+                  <>
+                    <div className="w-9 h-9 rounded-xl bg-[#0F265C] text-white flex items-center justify-center shrink-0 shadow-xs">
+                      <Layers className="w-4 h-4" />
                     </div>
-                    {tenant.tagline && (
-                      <div className="text-[11px] text-slate-500 dark:text-slate-400 truncate max-w-[180px]">
-                        {tenant.tagline}
+                    <div className="min-w-0 leading-tight">
+                      <div className="text-sm font-extrabold text-[#0F265C] dark:text-white truncate">
+                        ALL MY SHOPS
+                      </div>
+                      <div className="text-[11px] font-semibold text-emerald-700 dark:text-emerald-400 truncate">
+                        Consolidated Owner Dashboard · {ownedShops.length}{' '}
+                        {ownedShops.length === 1 ? 'Shop' : 'Shops'}
+                      </div>
+                    </div>
+                  </>
+                ) : tenant ? (
+                  <>
+                    {tenant.logoUrl && isSafeMediaUrl(tenant.logoUrl) ? (
+                      <img
+                        src={tenant.logoUrl}
+                        alt={tenant.name}
+                        className="w-9 h-9 rounded-xl object-cover border border-slate-200 dark:border-slate-700 shrink-0"
+                      />
+                    ) : (
+                      <div className="w-9 h-9 rounded-xl bg-[#0F265C] text-white font-extrabold text-xs flex items-center justify-center shrink-0">
+                        {(tenant.name || 'SH').slice(0, 2).toUpperCase()}
                       </div>
                     )}
-                  </div>
+                    <div className="min-w-0 leading-tight">
+                      <div className="text-sm font-extrabold text-slate-900 dark:text-white truncate max-w-[180px] sm:max-w-[240px]">
+                        {tenant.name}
+                      </div>
+                      <div className="flex items-center gap-1.5 text-[11px] truncate">
+                        <span className="font-bold uppercase tracking-[0.08em] text-[#C81E2B] dark:text-rose-400 truncate">
+                          {BUSINESS_TYPE_LABELS[tenant.businessType]}
+                        </span>
+                        {tenant.tagline && (
+                          <span className="hidden xl:inline text-slate-400 dark:text-slate-500 truncate max-w-[170px]">
+                            · {tenant.tagline}
+                          </span>
+                        )}
+                      </div>
+                    </div>
+                  </>
+                ) : (
+                  <BrandMark size="sm" showSubtitle />
                 )}
               </div>
-            )}
-            {!(mode === 'shop' && authorizedShops.length > 0) && (
+            ) : (
               <BrandMark size="sm" showSubtitle />
             )}
           </div>
@@ -2705,6 +2784,35 @@ export default function App() {
                 </div>
               )}
             </div>
+
+            {/* Right-Side Prominent Multi-Shop Workspace Switcher */}
+            {mode === 'shop' && authorizedShops.length > 0 && (
+              <div className="pl-2 ml-0.5 border-l border-slate-200 dark:border-slate-700">
+                <WorkspaceSelector
+                  authorizedShops={authorizedShops}
+                  ownedShops={ownedShops}
+                  activeTenantId={tenant?.id || ''}
+                  workspaceScope={workspaceScope}
+                  isSuperAdmin={isSuperAdmin}
+                  onSelectShop={async (targetTid) => {
+                    setWorkspaceScope('single_shop');
+                    setMode('shop');
+                    if (tenant?.id !== targetTid) {
+                      await switchShop(targetTid);
+                    }
+                    setActiveTab('dashboard');
+                  }}
+                  onSelectAllShops={(tab = 'overview') => {
+                    setMode('shop');
+                    setAllShopsInitialTab(tab);
+                    enterAllShopsMode();
+                  }}
+                  onOpenAddShop={() =>
+                    setShopModalState({ open: true, mode: 'create', tenant: null })
+                  }
+                />
+              </div>
+            )}
           </div>
         </div>
 
@@ -3366,7 +3474,19 @@ export default function App() {
                   />
                 )}
 
-                {!isRetailPharmacy && activeTab === 'ai' && <AiAssistantView tenant={tenant} />}
+                {!isRetailPharmacy && activeTab === 'ai' && (
+                  <AiAssistantView
+                    tenant={tenant}
+                    ownedShops={ownedShops}
+                    workspaceScope={workspaceScope}
+                    isSuperAdmin={isSuperAdmin}
+                    canViewAdminFinancials={canViewAdminFinancials}
+                    permissions={permissions}
+                    userId={firebaseUser.uid}
+                    onOpenSettings={() => setActiveTab('settings')}
+                    onNavigateTab={(tab) => handleNavigate(tab as ShopModuleId)}
+                  />
+                )}
 
                 {!isRetailPharmacy && activeTab === 'employees' && (
                   <EmployeesView
@@ -3375,6 +3495,7 @@ export default function App() {
                     invites={invites}
                     sales={sales}
                     auditLogs={auditLogs}
+                    ownedShops={ownedShops}
                     canWrite={!isSubscriptionExpired && canViewAdminFinancials}
                     readOnlyReason={readOnlyReason}
                     onRefresh={loadTenantData}

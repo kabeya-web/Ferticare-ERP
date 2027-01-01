@@ -746,6 +746,7 @@
         "pharmacyOfficePosUpdatedAt": { "type": "string", "maxLength": 60 },
         "dosageReminderMode": { "type": "string", "enum": ["admin_approval", "automatic"] },
         "dosageDefaultLanguage": { "type": "string", "enum": ["sw", "en"] },
+        "aiKnowledge": { "type": "object" },
         "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["tenantId", "whatsappProvider", "whatsappPhoneNumberId", "whatsappBusinessAccountId", "senderDisplayName", "receiptFooter", "defaultTaxRate", "followUpDays", "updatedAt"]

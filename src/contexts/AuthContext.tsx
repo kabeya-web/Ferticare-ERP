@@ -137,6 +137,16 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   const [myOwnershipRequests, setMyOwnershipRequests] = useState<OwnershipTransferRequest[]>([]);
   const [pendingInviteCode, setPendingInviteCodeState] = useState<string>(() => {
     try {
+      if (typeof window !== 'undefined') {
+        const url = new URL(window.location.href);
+        const queryInvite = (url.searchParams.get('invite') || '').trim();
+        if (queryInvite) {
+          sessionStorage.setItem(PENDING_INVITE_STORAGE_KEY, queryInvite);
+          url.searchParams.delete('invite');
+          window.history.replaceState({}, '', url.pathname + url.search + url.hash);
+          return queryInvite;
+        }
+      }
       return sessionStorage.getItem(PENDING_INVITE_STORAGE_KEY) || '';
     } catch {
       return '';

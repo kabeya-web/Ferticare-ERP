@@ -95,6 +95,7 @@ const __dirname = path.dirname(__filename);
 interface FirebaseAppletConfig {
   projectId: string;
   firestoreDatabaseId: string;
+  apiKey?: string;
 }
 
 function loadFirebaseConfig(): FirebaseAppletConfig {
@@ -112,6 +113,7 @@ function loadFirebaseConfig(): FirebaseAppletConfig {
     return {
       projectId: process.env.FIREBASE_PROJECT_ID,
       firestoreDatabaseId: process.env.FIREBASE_DATABASE_ID || '(default)',
+      apiKey: process.env.FIREBASE_API_KEY || '',
     };
   }
   throw new Error('Missing firebase-applet-config.json (or FIREBASE_PROJECT_ID environment variable).');
@@ -121,6 +123,7 @@ const firebaseConfig: FirebaseAppletConfig = loadFirebaseConfig();
 
 const PROJECT_ID = firebaseConfig.projectId;
 const DATABASE_ID = firebaseConfig.firestoreDatabaseId || '(default)';
+const FIREBASE_API_KEY = (firebaseConfig.apiKey || process.env.FIREBASE_API_KEY || '').trim();
 const PORT = Number(process.env.PORT) || 3000;
 const IS_SERVERLESS = Boolean(process.env.VERCEL || process.env.AWS_LAMBDA_FUNCTION_NAME);
 
@@ -594,6 +597,45 @@ async function fetchFirestoreCollectionAsUser(collectionPath: string, idToken: s
   }
   const json = (await resp.json()) as { documents?: Array<{ name?: string; fields?: Record<string, Record<string, unknown>> }> };
   return (json.documents ?? []).map(parseFirestoreDoc);
+}
+
+async function fetchFirestoreCollectionAllAsUser(
+  collectionPath: string,
+  idToken: string,
+  pageSize = 200,
+  maxDocs = 1000
+): Promise<Record<string, unknown>[]> {
+  const collected: Record<string, unknown>[] = [];
+  let pageToken = '';
+  let guard = 0;
+
+  while (collected.length < maxDocs && guard < 15) {
+    guard += 1;
+    const qs = new URLSearchParams({ pageSize: String(Math.min(pageSize, maxDocs - collected.length)) });
+    if (pageToken) qs.set('pageToken', pageToken);
+    const url = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(PROJECT_ID)}/databases/${encodeURIComponent(DATABASE_ID)}/documents/${collectionPath}?${qs.toString()}`;
+    const resp = await fetch(url, {
+      headers: { Authorization: `Bearer ${idToken}` },
+    });
+    if (resp.status === 404) break;
+    if (resp.status === 403 || resp.status === 401) {
+      const detail = await parseFirestoreHttpErrorDetail(resp);
+      throw new FirestoreAccessError(resp.status, collectionPath, detail);
+    }
+    if (!resp.ok) {
+      throw new Error(`FIRESTORE_ERROR_${resp.status}`);
+    }
+    const json = (await resp.json()) as {
+      documents?: Array<{ name?: string; fields?: Record<string, Record<string, unknown>> }>;
+      nextPageToken?: string;
+    };
+    const docs = (json.documents ?? []).map(parseFirestoreDoc);
+    collected.push(...docs);
+    if (!json.nextPageToken || docs.length === 0) break;
+    pageToken = json.nextPageToken;
+  }
+
+  return collected;
 }
 
 // Atomically write a Firestore document with server-side REQUEST_TIME timestamp transforms
@@ -2101,13 +2143,22 @@ export function createApiApp(): express.Express {
         return;
       }
 
-      const { tenantId, question, history } = req.body as {
+      const { tenantId, scope: rawScope, ownedShopIds: rawOwnedShopIds, question, history } = req.body as {
         tenantId?: unknown;
+        scope?: unknown;
+        ownedShopIds?: unknown;
         question?: unknown;
         history?: unknown;
       };
 
-      if (typeof tenantId !== 'string' || !VALID_ID_REGEX.test(tenantId)) {
+      const requestedScope: 'single_shop' | 'all_shops' | 'platform_admin' =
+        rawScope === 'all_shops'
+          ? 'all_shops'
+          : rawScope === 'platform_admin'
+            ? 'platform_admin'
+            : 'single_shop';
+
+      if (requestedScope !== 'platform_admin' && (typeof tenantId !== 'string' || !VALID_ID_REGEX.test(tenantId))) {
         res.status(400).json({ error: 'Invalid tenant identifier.' });
         return;
       }
@@ -2120,167 +2171,9 @@ export function createApiApp(): express.Express {
         return;
       }
 
-      const [tenant, products, sales, expenses, debts, customers, savingsActivities] = await Promise.all([
-        fetchFirestoreDocAsUser(`tenants/${tenantId}`, caller.token),
-        fetchFirestoreCollectionAsUser(`tenants/${tenantId}/products`, caller.token, 150),
-        fetchFirestoreCollectionAsUser(`tenants/${tenantId}/sales`, caller.token, 150),
-        fetchFirestoreCollectionAsUser(`tenants/${tenantId}/expenses`, caller.token, 150),
-        fetchFirestoreCollectionAsUser(`tenants/${tenantId}/debts`, caller.token, 150),
-        fetchFirestoreCollectionAsUser(`tenants/${tenantId}/customers`, caller.token, 100),
-        fetchFirestoreCollectionAsUser(`tenants/${tenantId}/savingsActivities`, caller.token, 50).catch(() => []),
-      ]);
-
-      if (!tenant) {
-        res.status(404).json({ error: 'Tenant shop not found.' });
-        return;
-      }
-      if (!(await isTenantSubscriptionActive(tenant, caller))) {
-        res.status(402).json({
-          error: 'Shop subscription is expired or suspended. Renew your plan to use the AI Business Assistant.',
-        });
-        return;
-      }
-
-      // Admin-only financial data isolation: attempt to fetch /productCosts & /saleFinancials.
-      // Firestore Security Rules strictly allow ONLY Shop Owner & Super Admin to read these collections!
-      let canSeeFinancialCosts = false;
-      let productCosts: Record<string, unknown>[] = [];
-      let saleFinancials: Record<string, unknown>[] = [];
-      try {
-        [productCosts, saleFinancials] = await Promise.all([
-          fetchFirestoreCollectionAsUser(`tenants/${tenantId}/productCosts`, caller.token, 200),
-          fetchFirestoreCollectionAsUser(`tenants/${tenantId}/saleFinancials`, caller.token, 200),
-        ]);
-        canSeeFinancialCosts = true;
-      } catch {
-        canSeeFinancialCosts = false;
-      }
-
-      const costByProductId: Record<string, number> = {};
-      for (const pc of productCosts) {
-        costByProductId[String(pc.productId || pc.id)] = Number(pc.buyingPrice || 0);
-      }
-      const finBySaleId: Record<string, { totalCost: number; profit: number }> = {};
-      for (const sf of saleFinancials) {
-        finBySaleId[String(sf.saleId || sf.id)] = {
-          totalCost: Number(sf.totalCost || 0),
-          profit: Number(sf.profit || 0),
-        };
-      }
-
-      const currency = String(tenant.currency || 'TZS');
-      const activeSales = sales.filter((s) => s.status !== 'cancelled');
-      const activeExpenses = expenses.filter((e) => e.status !== 'voided');
-      const totalRevenue = activeSales.reduce((acc, s) => acc + Number(s.totalAmount || 0), 0);
-      const totalExpenses = activeExpenses.reduce((acc, e) => acc + Number(e.amount || 0), 0);
-      const outstandingDebts = debts
-        .filter((d) => d.status !== 'settled')
-        .reduce((acc, d) => acc + Number(d.balance || 0), 0);
-
-      let totalCogs = 0;
-      let grossProfit = 0;
-      let inventoryValuation = 0;
-      if (canSeeFinancialCosts) {
-        for (const s of activeSales) {
-          const fin = finBySaleId[String(s.id)];
-          const saleCost = fin ? fin.totalCost : Number(s.costOfGoods || 0);
-          totalCogs += saleCost;
-        }
-        grossProfit = totalRevenue - totalCogs;
-        inventoryValuation = products.reduce((acc, p) => {
-          const buy = costByProductId[String(p.id)] ?? Number(p.purchasePrice || 0);
-          return acc + buy * Number(p.stockQuantity || 0);
-        }, 0);
-      }
-
-      const lowStockProducts = products
-        .filter((p) => Number(p.stockQuantity || 0) <= Number(p.lowStockThreshold || 5))
-        .map((p) => ({
-          name: p.name,
-          stock: p.stockQuantity,
-          threshold: p.lowStockThreshold,
-          unit: p.unit,
-        }));
-
-      const todayIso = new Date().toISOString().slice(0, 10);
-      const ninetyDaysLater = new Date(Date.now() + 90 * 86400_000).toISOString().slice(0, 10);
-      const expiringSoon = products
-        .filter((p) => typeof p.expiryDate === 'string' && p.expiryDate.length >= 8 && p.expiryDate <= ninetyDaysLater)
-        .map((p) => ({ name: p.name, expiryDate: p.expiryDate, stock: p.stockQuantity, expired: String(p.expiryDate) < todayIso }));
-
-      const productStats: Record<string, { name: string; qtySold: number; revenue: number }> = {};
-      for (const s of activeSales) {
-        const items = Array.isArray(s.items) ? s.items : [];
-        for (const rawItem of items) {
-          const item = rawItem as Record<string, unknown>;
-          const key = String(item.productId || item.name || 'unknown');
-          if (!productStats[key]) {
-            productStats[key] = { name: String(item.name || 'Item'), qtySold: 0, revenue: 0 };
-          }
-          productStats[key].qtySold += Number(item.qty || 0);
-          productStats[key].revenue += Number(item.total || 0);
-        }
-      }
-      const rankedProducts = Object.values(productStats).sort((a, b) => b.revenue - a.revenue);
-
-      const expenseByCategory: Record<string, number> = {};
-      for (const e of activeExpenses) {
-        const cat = String(e.category || 'Other');
-        expenseByCategory[cat] = (expenseByCategory[cat] || 0) + Number(e.amount || 0);
-      }
-
-      const metrics: Record<string, unknown> = {
-        totalSalesCount: activeSales.length,
-        totalRevenue,
-        totalExpenses,
-        outstandingDebts,
-        openDebtCount: debts.filter((d) => d.status !== 'settled').length,
-        totalCustomers: customers.length,
-        totalProducts: products.length,
-      };
-      if (canSeeFinancialCosts) {
-        metrics.totalCostOfGoodsSold = totalCogs;
-        metrics.grossProfit = grossProfit;
-        metrics.netOperatingProfit = grossProfit - totalExpenses;
-        metrics.inventoryValuationAtCost = inventoryValuation;
-      }
-
-      const businessSnapshot = {
-        shopName: tenant.name,
-        businessType: tenant.businessType,
-        currency,
-        asOfDate: todayIso,
-        viewerCanSeeBuyingPricesAndProfit: canSeeFinancialCosts,
-        metrics,
-        topProducts: rankedProducts.slice(0, 10),
-        lowStockProducts: lowStockProducts.slice(0, 15),
-        expiringSoonProducts: expiringSoon.slice(0, 15),
-        expenseByCategory,
-        savingsActivitiesCount: savingsActivities.length,
-        savingsTotalBalance: savingsActivities.reduce((acc, a) => acc + Number(a.outstandingBalance || 0), 0),
-        recentSalesSample: activeSales.slice(0, 15).map((s) => ({
-          date: s.saleDate,
-          receipt: s.receiptNumber,
-          total: s.totalAmount,
-          paid: s.amountPaid,
-          status: s.status,
-          customer: s.customerName,
-          staff: s.soldByName,
-        })),
-        openDebtsSample: debts
-          .filter((d) => d.status !== 'settled')
-          .slice(0, 15)
-          .map((d) => ({
-            customer: d.customerName,
-            balance: d.balance,
-            dueDate: d.dueDate,
-            status: d.status,
-          })),
-      };
-
       const safeHistory: Array<{ role: 'user' | 'model'; text: string }> = [];
       if (Array.isArray(history)) {
-        for (const h of history.slice(-8)) {
+        for (const h of history.slice(-10)) {
           if (
             h &&
             typeof h === 'object' &&
@@ -2295,18 +2188,567 @@ export function createApiApp(): express.Express {
         }
       }
 
-      const systemInstruction = `You are Msaidizi, the FertiCare ERP Business Intelligence Assistant for "${String(tenant.name)}".
-You ONLY analyze and answer based on the authenticated tenant's real business data provided below.
-Never fabricate sales, products, or numbers. Savings & Investment (Akiba na Uwekezaji) are separate asset movements and NOT operating expenses or sales revenue.
-${canSeeFinancialCosts ? 'This user is an authorized Administrator and may view buying costs, stock valuation, and profit.' : 'STRICT PRIVACY RULE: This user is NOT an administrator. Do NOT estimate, reveal, or speculate about buying prices, cost of goods, stock valuation at cost, or profit margins. Explain clearly that buying cost and profit figures are restricted to Administrators.'}
-Format currency amounts cleanly in ${currency}. Keep answers concise, structured, and actionable.
+      const now = new Date();
+      const todayIso = now.toISOString().slice(0, 10);
+      const thisMonthPrefix = todayIso.slice(0, 7);
+      const prevMonthDate = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() - 1, 1));
+      const lastMonthPrefix = prevMonthDate.toISOString().slice(0, 7);
+      const ninetyDaysLater = new Date(Date.now() + 90 * 86400_000).toISOString().slice(0, 10);
 
+      const adminEval = await evaluateSuperAdminCaller(caller);
+
+      const extractShopAiKnowledge = (settingsDoc: Record<string, unknown> | null) => {
+        const raw =
+          settingsDoc && typeof settingsDoc.aiKnowledge === 'object' && settingsDoc.aiKnowledge !== null
+            ? (settingsDoc.aiKnowledge as Record<string, unknown>)
+            : null;
+        if (!raw) return { knowledge: null as Record<string, string> | null, hasCustomKnowledge: false };
+        const fields = [
+          'businessDescription',
+          'productsAndCategories',
+          'operatingProcedures',
+          'customerServiceGuidelines',
+          'pricingPolicies',
+          'salesProcedures',
+          'stockManagementProcedures',
+          'staffResponsibilities',
+          'faqs',
+          'customInstructions',
+          'preferredLanguage',
+          'additionalInfo',
+        ];
+        const out: Record<string, string> = {};
+        let nonEmptyCount = 0;
+        for (const f of fields) {
+          const v = typeof raw[f] === 'string' ? raw[f].trim().slice(0, 2500) : '';
+          if (v) {
+            out[f] = v;
+            if (f !== 'preferredLanguage') nonEmptyCount += 1;
+          }
+        }
+        return { knowledge: nonEmptyCount > 0 || out.preferredLanguage ? out : null, hasCustomKnowledge: nonEmptyCount > 0 };
+      };
+
+      const computeShopAnalytics = async (
+        tid: string,
+        tenantDoc: Record<string, unknown>,
+        perms: {
+          canSeeFinancialCosts: boolean;
+          canSeeSales: boolean;
+          canSeeInventory: boolean;
+          canSeeExpenses: boolean;
+          canSeeDebts: boolean;
+          canSeeCustomers: boolean;
+          canSeeFollowUps: boolean;
+          canSeeSavings: boolean;
+        }
+      ) => {
+        const [
+          settingsDoc,
+          products,
+          sales,
+          expenses,
+          debts,
+          customers,
+          followUps,
+          savingsActivities,
+          productCosts,
+          saleFinancials,
+        ] = await Promise.all([
+          fetchFirestoreDocAsUser(`tenants/${tid}/settings/default`, caller.token).catch(() => null),
+          perms.canSeeInventory
+            ? fetchFirestoreCollectionAsUser(`tenants/${tid}/products`, caller.token, 200).catch(() => [])
+            : Promise.resolve([] as Record<string, unknown>[]),
+          perms.canSeeSales
+            ? fetchFirestoreCollectionAsUser(`tenants/${tid}/sales`, caller.token, 250).catch(() => [])
+            : Promise.resolve([] as Record<string, unknown>[]),
+          perms.canSeeExpenses
+            ? fetchFirestoreCollectionAsUser(`tenants/${tid}/expenses`, caller.token, 200).catch(() => [])
+            : Promise.resolve([] as Record<string, unknown>[]),
+          perms.canSeeDebts
+            ? fetchFirestoreCollectionAsUser(`tenants/${tid}/debts`, caller.token, 200).catch(() => [])
+            : Promise.resolve([] as Record<string, unknown>[]),
+          perms.canSeeCustomers
+            ? fetchFirestoreCollectionAsUser(`tenants/${tid}/customers`, caller.token, 200).catch(() => [])
+            : Promise.resolve([] as Record<string, unknown>[]),
+          perms.canSeeFollowUps
+            ? fetchFirestoreCollectionAsUser(`tenants/${tid}/followUps`, caller.token, 100).catch(() => [])
+            : Promise.resolve([] as Record<string, unknown>[]),
+          perms.canSeeSavings
+            ? fetchFirestoreCollectionAsUser(`tenants/${tid}/savingsActivities`, caller.token, 50).catch(() => [])
+            : Promise.resolve([] as Record<string, unknown>[]),
+          perms.canSeeFinancialCosts
+            ? fetchFirestoreCollectionAsUser(`tenants/${tid}/productCosts`, caller.token, 200).catch(() => [])
+            : Promise.resolve([] as Record<string, unknown>[]),
+          perms.canSeeFinancialCosts
+            ? fetchFirestoreCollectionAsUser(`tenants/${tid}/saleFinancials`, caller.token, 250).catch(() => [])
+            : Promise.resolve([] as Record<string, unknown>[]),
+        ]);
+
+        const costByProductId: Record<string, number> = {};
+        for (const pc of productCosts) {
+          costByProductId[String(pc.productId || pc.id)] = Number(pc.buyingPrice || 0);
+        }
+        const finBySaleId: Record<string, { totalCost: number; profit: number }> = {};
+        for (const sf of saleFinancials) {
+          finBySaleId[String(sf.saleId || sf.id)] = {
+            totalCost: Number(sf.totalCost || 0),
+            profit: Number(sf.profit || 0),
+          };
+        }
+
+        const currency = String(tenantDoc.currency || 'TZS');
+        const activeSales = sales.filter((s) => s.status !== 'cancelled');
+        const activeExpenses = expenses.filter((e) => e.status !== 'voided');
+
+        const getSaleDateStr = (s: Record<string, unknown>) =>
+          String(s.saleDate || s.createdAt || '').slice(0, 10);
+        const getExpDateStr = (e: Record<string, unknown>) =>
+          String(e.expenseDate || e.date || e.createdAt || '').slice(0, 10);
+
+        const todaySales = activeSales.filter((s) => getSaleDateStr(s) === todayIso);
+        const thisMonthSales = activeSales.filter((s) => getSaleDateStr(s).startsWith(thisMonthPrefix));
+        const lastMonthSales = activeSales.filter((s) => getSaleDateStr(s).startsWith(lastMonthPrefix));
+
+        const totalRevenue = activeSales.reduce((acc, s) => acc + Number(s.totalAmount || 0), 0);
+        const todayRevenue = todaySales.reduce((acc, s) => acc + Number(s.totalAmount || 0), 0);
+        const thisMonthRevenue = thisMonthSales.reduce((acc, s) => acc + Number(s.totalAmount || 0), 0);
+        const lastMonthRevenue = lastMonthSales.reduce((acc, s) => acc + Number(s.totalAmount || 0), 0);
+
+        const totalExpenses = activeExpenses.reduce((acc, e) => acc + Number(e.amount || 0), 0);
+        const thisMonthExpenses = activeExpenses
+          .filter((e) => getExpDateStr(e).startsWith(thisMonthPrefix))
+          .reduce((acc, e) => acc + Number(e.amount || 0), 0);
+        const lastMonthExpenses = activeExpenses
+          .filter((e) => getExpDateStr(e).startsWith(lastMonthPrefix))
+          .reduce((acc, e) => acc + Number(e.amount || 0), 0);
+
+        const openDebts = debts.filter((d) => d.status !== 'settled' && Number(d.balance || 0) > 0);
+        const outstandingDebts = openDebts.reduce((acc, d) => acc + Number(d.balance || 0), 0);
+
+        const computeCostOfSales = (list: Record<string, unknown>[]) =>
+          list.reduce((acc, s) => {
+            const fin = finBySaleId[String(s.id)];
+            return acc + (fin ? fin.totalCost : Number(s.costOfGoods || 0));
+          }, 0);
+
+        let totalCogs = 0;
+        let grossProfit = 0;
+        let thisMonthGrossProfit = 0;
+        let thisMonthNetProfit = 0;
+        let lastMonthGrossProfit = 0;
+        let lastMonthNetProfit = 0;
+        let inventoryValuation = 0;
+
+        if (perms.canSeeFinancialCosts) {
+          totalCogs = computeCostOfSales(activeSales);
+          grossProfit = totalRevenue - totalCogs;
+          const thisMonthCogs = computeCostOfSales(thisMonthSales);
+          const lastMonthCogs = computeCostOfSales(lastMonthSales);
+          thisMonthGrossProfit = thisMonthRevenue - thisMonthCogs;
+          thisMonthNetProfit = thisMonthGrossProfit - thisMonthExpenses;
+          lastMonthGrossProfit = lastMonthRevenue - lastMonthCogs;
+          lastMonthNetProfit = lastMonthGrossProfit - lastMonthExpenses;
+          inventoryValuation = products.reduce((acc, p) => {
+            const buy = costByProductId[String(p.id)] ?? Number(p.purchasePrice || 0);
+            return acc + buy * Number(p.stockQuantity || 0);
+          }, 0);
+        }
+
+        const productStats: Record<string, { productId: string; name: string; qtySold: number; revenue: number }> = {};
+        for (const s of activeSales) {
+          const items = Array.isArray(s.items) ? s.items : [];
+          for (const rawItem of items) {
+            const item = rawItem as Record<string, unknown>;
+            const pid = String(item.productId || item.name || 'unknown');
+            if (!productStats[pid]) {
+              productStats[pid] = { productId: pid, name: String(item.name || 'Item'), qtySold: 0, revenue: 0 };
+            }
+            productStats[pid].qtySold += Number(item.qty || 0);
+            productStats[pid].revenue += Number(item.total || 0);
+          }
+        }
+        const fastestSellingProducts = Object.values(productStats)
+          .sort((a, b) => b.qtySold - a.qtySold || b.revenue - a.revenue)
+          .slice(0, 10);
+
+        const lowStockProducts = products
+          .filter((p) => Number(p.stockQuantity || 0) <= Number(p.lowStockThreshold || 5))
+          .map((p) => ({
+            name: p.name,
+            stock: Number(p.stockQuantity || 0),
+            threshold: Number(p.lowStockThreshold || 5),
+            unit: p.unit || 'pcs',
+            recentUnitsSold: productStats[String(p.id)]?.qtySold || 0,
+          }))
+          .sort((a, b) => b.recentUnitsSold - a.recentUnitsSold || a.stock - b.stock);
+
+        const outOfStockProducts = lowStockProducts.filter((p) => p.stock <= 0);
+        const expiringSoon = products
+          .filter((p) => typeof p.expiryDate === 'string' && p.expiryDate.length >= 8 && p.expiryDate <= ninetyDaysLater)
+          .map((p) => ({
+            name: p.name,
+            expiryDate: p.expiryDate,
+            stock: Number(p.stockQuantity || 0),
+            expired: String(p.expiryDate) < todayIso,
+          }));
+
+        const expThisMonthByCat: Record<string, number> = {};
+        const expLastMonthByCat: Record<string, number> = {};
+        const expAllByCat: Record<string, number> = {};
+        if (perms.canSeeExpenses) {
+          for (const e of activeExpenses) {
+            const cat = String(e.category || 'Other');
+            const amt = Number(e.amount || 0);
+            expAllByCat[cat] = (expAllByCat[cat] || 0) + amt;
+            const dStr = getExpDateStr(e);
+            if (dStr.startsWith(thisMonthPrefix)) expThisMonthByCat[cat] = (expThisMonthByCat[cat] || 0) + amt;
+            else if (dStr.startsWith(lastMonthPrefix)) expLastMonthByCat[cat] = (expLastMonthByCat[cat] || 0) + amt;
+          }
+        }
+        const expenseCategoryComparison = perms.canSeeExpenses
+          ? Object.keys({ ...expThisMonthByCat, ...expLastMonthByCat })
+              .map((cat) => {
+                const thisM = expThisMonthByCat[cat] || 0;
+                const lastM = expLastMonthByCat[cat] || 0;
+                return { category: cat, thisMonth: thisM, lastMonth: lastM, change: thisM - lastM };
+              })
+              .sort((a, b) => b.change - a.change)
+              .slice(0, 10)
+          : [];
+
+        const topCustomerDebts = perms.canSeeDebts
+          ? [...openDebts]
+              .sort((a, b) => Number(b.balance || 0) - Number(a.balance || 0))
+              .slice(0, 15)
+              .map((d) => ({
+                customer: d.customerName || 'Customer',
+                phone: d.customerPhone || '',
+                balance: Number(d.balance || 0),
+                dueDate: d.dueDate || '',
+                overdue: Boolean(typeof d.dueDate === 'string' && d.dueDate.length >= 8 && d.dueDate < todayIso),
+              }))
+          : [];
+
+        const pendingFollowUps = followUps.filter((f) => f.status !== 'completed');
+        const overdueFollowUps = pendingFollowUps.filter(
+          (f) => typeof f.dueDate === 'string' && f.dueDate.length >= 8 && f.dueDate <= todayIso
+        );
+
+        const metrics: Record<string, unknown> = {};
+        if (perms.canSeeSales) {
+          metrics.todaySalesCount = todaySales.length;
+          metrics.todayRevenue = todayRevenue;
+          metrics.thisMonthSalesCount = thisMonthSales.length;
+          metrics.thisMonthRevenue = thisMonthRevenue;
+          metrics.lastMonthSalesCount = lastMonthSales.length;
+          metrics.lastMonthRevenue = lastMonthRevenue;
+          metrics.monthOverMonthRevenueChangePct =
+            lastMonthRevenue > 0
+              ? Number((((thisMonthRevenue - lastMonthRevenue) / lastMonthRevenue) * 100).toFixed(1))
+              : null;
+          metrics.totalSalesCount = activeSales.length;
+          metrics.totalRevenue = totalRevenue;
+        }
+        if (perms.canSeeExpenses) {
+          metrics.thisMonthExpenses = thisMonthExpenses;
+          metrics.lastMonthExpenses = lastMonthExpenses;
+          metrics.totalExpenses = totalExpenses;
+        }
+        if (perms.canSeeDebts) {
+          metrics.outstandingDebts = outstandingDebts;
+          metrics.openDebtCount = openDebts.length;
+        }
+        if (perms.canSeeCustomers) {
+          metrics.totalCustomers = customers.length;
+        }
+        if (perms.canSeeInventory) {
+          metrics.totalProducts = products.length;
+          metrics.lowStockCount = lowStockProducts.length;
+          metrics.outOfStockCount = outOfStockProducts.length;
+        }
+        if (perms.canSeeFollowUps) {
+          metrics.pendingFollowUpsCount = pendingFollowUps.length;
+          metrics.overdueFollowUpsCount = overdueFollowUps.length;
+        }
+        if (perms.canSeeFinancialCosts) {
+          metrics.totalCostOfGoodsSold = totalCogs;
+          metrics.grossProfit = grossProfit;
+          metrics.netOperatingProfit = grossProfit - totalExpenses;
+          metrics.thisMonthGrossProfit = thisMonthGrossProfit;
+          metrics.thisMonthNetProfit = thisMonthNetProfit;
+          metrics.lastMonthGrossProfit = lastMonthGrossProfit;
+          metrics.lastMonthNetProfit = lastMonthNetProfit;
+          metrics.inventoryValuationAtCost = inventoryValuation;
+        }
+
+        const { knowledge, hasCustomKnowledge } = extractShopAiKnowledge(settingsDoc);
+
+        return {
+          currency,
+          metrics,
+          hasCustomKnowledge,
+          shopAiKnowledge: knowledge,
+          snapshot: {
+            shopId: tid,
+            shopName: tenantDoc.name,
+            location: [tenantDoc.district, tenantDoc.region].filter(Boolean).join(', ') || tenantDoc.address || '',
+            businessType: tenantDoc.businessType,
+            currency,
+            asOfDate: todayIso,
+            thisMonth: thisMonthPrefix,
+            lastMonth: lastMonthPrefix,
+            metrics,
+            fastestSellingProducts: perms.canSeeSales ? fastestSellingProducts : [],
+            lowStockAndRestockPriority: perms.canSeeInventory ? lowStockProducts.slice(0, 15) : [],
+            expiringSoonProducts: perms.canSeeInventory ? expiringSoon.slice(0, 12) : [],
+            expenseByCategoryAllTime: perms.canSeeExpenses ? expAllByCat : {},
+            expenseCategoryMonthOverMonth: expenseCategoryComparison,
+            topCustomerDebts,
+            savingsSummary: perms.canSeeSavings
+              ? {
+                  accountsCount: savingsActivities.length,
+                  totalBalance: savingsActivities.reduce((acc, a) => acc + Number(a.outstandingBalance || 0), 0),
+                }
+              : undefined,
+            followUpsDueSample: perms.canSeeFollowUps
+              ? overdueFollowUps.slice(0, 10).map((f) => ({
+                  customer: f.customerName,
+                  dueDate: f.dueDate,
+                  notes: f.notes || f.reason || '',
+                }))
+              : [],
+            recentSalesSample: perms.canSeeSales
+              ? activeSales.slice(0, 12).map((s) => ({
+                  date: getSaleDateStr(s),
+                  receipt: s.receiptNumber,
+                  total: s.totalAmount,
+                  paid: s.amountPaid,
+                  status: s.status,
+                  customer: s.customerName,
+                  staff: s.soldByName,
+                }))
+              : [],
+          },
+        };
+      };
+
+      let systemInstruction = '';
+      let snapshotSummary: Record<string, unknown> = {};
+      let hasCustomKnowledge = false;
+      let roleScope = 'shop_staff';
+
+      if (requestedScope === 'platform_admin') {
+        if (!adminEval.isSystemAdmin) {
+          res.status(403).json({ error: 'Platform Admin scope is restricted to Super Administrators.' });
+          return;
+        }
+        roleScope = 'super_admin';
+        const [allTenants, allUsers] = await Promise.all([
+          fetchFirestoreCollectionAllAsUser('tenants', caller.token, 200, 500),
+          fetchFirestoreCollectionAllAsUser('users', caller.token, 200, 800),
+        ]);
+        const activeTenants = allTenants.filter((t) => t.subscriptionStatus === 'active').length;
+        const trialTenants = allTenants.filter((t) => t.subscriptionStatus === 'trial').length;
+        const expiredTenants = allTenants.filter(
+          (t) => t.subscriptionStatus === 'expired' || t.subscriptionStatus === 'suspended'
+        ).length;
+        const byType: Record<string, number> = {};
+        for (const t of allTenants) {
+          const bt = String(t.businessType || 'unknown');
+          byType[bt] = (byType[bt] || 0) + 1;
+        }
+        snapshotSummary = {
+          totalShops: allTenants.length,
+          activeShops: activeTenants,
+          trialShops: trialTenants,
+          expiredOrSuspendedShops: expiredTenants,
+          totalRegisteredUsers: allUsers.length,
+          businessTypeBreakdown: byType,
+        };
+        systemInstruction = `You are Msaidizi, the FERTICARE ERP Platform Intelligence Assistant for the Super Administrator.
+Answer strictly from the real platform summary below. Never fabricate shops, revenue, or user counts.
+When drafting announcements or SMS broadcasts, wrap ready-to-send text inside ---DRAFT--- and ---END DRAFT--- markers so the admin can review and confirm before sending.
+
+LIVE PLATFORM SNAPSHOT (JSON):
+${JSON.stringify({
+  asOfDate: todayIso,
+  summary: snapshotSummary,
+  shopsSample: allTenants.slice(0, 40).map((t) => ({
+    name: t.name,
+    owner: t.ownerName,
+    businessType: t.businessType,
+    region: t.region,
+    subscriptionStatus: t.subscriptionStatus,
+    subscriptionEndDate: t.subscriptionEndDate,
+  })),
+})}`;
+      } else if (requestedScope === 'all_shops') {
+        const candidateIds = Array.isArray(rawOwnedShopIds)
+          ? Array.from(
+              new Set(
+                rawOwnedShopIds
+                  .filter((id): id is string => typeof id === 'string' && VALID_ID_REGEX.test(id))
+                  .slice(0, 15)
+              )
+            )
+          : [];
+        if (typeof tenantId === 'string' && VALID_ID_REGEX.test(tenantId) && !candidateIds.includes(tenantId)) {
+          candidateIds.unshift(tenantId);
+        }
+
+        const verifiedShops: Array<{ id: string; doc: Record<string, unknown> }> = [];
+        for (const sid of candidateIds.slice(0, 12)) {
+          const tDoc = await fetchFirestoreDocAsUser(`tenants/${sid}`, caller.token).catch(() => null);
+          if (!tDoc) continue;
+          const isOwnerOfShop = adminEval.isSystemAdmin || String(tDoc.ownerId || '') === caller.uid;
+          if (!isOwnerOfShop) continue;
+          verifiedShops.push({ id: sid, doc: tDoc });
+        }
+
+        if (verifiedShops.length === 0) {
+          res.status(403).json({
+            error: 'ALL MY SHOPS analysis is restricted to verified Shop Owners and Super Administrators.',
+          });
+          return;
+        }
+
+        roleScope = adminEval.isSystemAdmin ? 'super_admin' : 'shop_owner';
+        const fullOwnerPerms = {
+          canSeeFinancialCosts: true,
+          canSeeSales: true,
+          canSeeInventory: true,
+          canSeeExpenses: true,
+          canSeeDebts: true,
+          canSeeCustomers: true,
+          canSeeFollowUps: true,
+          canSeeSavings: true,
+        };
+
+        const shopResults = await Promise.all(
+          verifiedShops.map((s) => computeShopAnalytics(s.id, s.doc, fullOwnerPerms))
+        );
+
+        const primaryCurrency = shopResults[0]?.currency || 'TZS';
+        const consolidated = {
+          totalShopsAnalyzed: shopResults.length,
+          currency: primaryCurrency,
+          todayRevenue: shopResults.reduce((acc, r) => acc + Number(r.metrics.todayRevenue || 0), 0),
+          thisMonthRevenue: shopResults.reduce((acc, r) => acc + Number(r.metrics.thisMonthRevenue || 0), 0),
+          lastMonthRevenue: shopResults.reduce((acc, r) => acc + Number(r.metrics.lastMonthRevenue || 0), 0),
+          thisMonthExpenses: shopResults.reduce((acc, r) => acc + Number(r.metrics.thisMonthExpenses || 0), 0),
+          thisMonthNetProfit: shopResults.reduce((acc, r) => acc + Number(r.metrics.thisMonthNetProfit || 0), 0),
+          totalRevenueAllTime: shopResults.reduce((acc, r) => acc + Number(r.metrics.totalRevenue || 0), 0),
+          totalGrossProfitAllTime: shopResults.reduce((acc, r) => acc + Number(r.metrics.grossProfit || 0), 0),
+          totalOutstandingDebts: shopResults.reduce((acc, r) => acc + Number(r.metrics.outstandingDebts || 0), 0),
+          totalLowStockItems: shopResults.reduce((acc, r) => acc + Number(r.metrics.lowStockCount || 0), 0),
+        };
+        snapshotSummary = consolidated;
+        hasCustomKnowledge = shopResults.some((r) => r.hasCustomKnowledge);
+
+        systemInstruction = `You are Msaidizi, the FERTICARE ERP Multi-Shop Executive Advisor for this Shop Owner's portfolio (${shopResults.length} verified shops).
+You ONLY analyze the owner's authorized shops provided below. Never fabricate figures or reference shops outside this owner's account.
+Savings & Investment (Akiba na Uwekezaji) are separate asset movements and NOT operating expenses or sales revenue.
+Compare shops clearly by name and location, highlight top performers, identify restock priorities, rising expenses, and overdue customer debts.
+Format currency amounts cleanly in ${primaryCurrency}. Match the user's language (English or Kiswahili).
+When drafting a customer reminder SMS, WhatsApp message, or restock order list, wrap the ready-to-use text inside ---DRAFT--- and ---END DRAFT--- markers so the owner can review and confirm before acting.
+
+CONSOLIDATED MULTI-SHOP SNAPSHOT (JSON):
+${JSON.stringify({
+  asOfDate: todayIso,
+  consolidated,
+  perShopBreakdown: shopResults.map((r) => ({
+    ...r.snapshot,
+    customKnowledgeSummary: r.shopAiKnowledge?.businessDescription || undefined,
+  })),
+})}`;
+      } else {
+        // Single-shop scope with strict server-side role & permission isolation
+        const tid = tenantId as string;
+        const tenantDoc = await fetchFirestoreDocAsUser(`tenants/${tid}`, caller.token);
+        if (!tenantDoc) {
+          res.status(404).json({ error: 'Tenant shop not found.' });
+          return;
+        }
+        if (!(await isTenantSubscriptionActive(tenantDoc, caller))) {
+          res.status(402).json({
+            error: 'Shop subscription is expired or suspended. Renew your plan to use the AI Business Assistant.',
+          });
+          return;
+        }
+
+        const isOwnerOrAdmin = adminEval.isSystemAdmin || String(tenantDoc.ownerId || '') === caller.uid;
+        let empDoc: Record<string, unknown> | null = null;
+        if (!isOwnerOrAdmin) {
+          empDoc = await fetchFirestoreDocAsUser(`tenants/${tid}/employees/${caller.uid}`, caller.token).catch(
+            () => null
+          );
+          if (!empDoc || empDoc.isActive === false) {
+            res.status(403).json({ error: 'Access denied: you are not an active member of this shop.' });
+            return;
+          }
+        }
+
+        roleScope = adminEval.isSystemAdmin
+          ? 'super_admin'
+          : isOwnerOrAdmin
+            ? 'shop_owner'
+            : String(empDoc?.role || 'shop_staff');
+
+        const perms = {
+          // STRICT: Buying costs, COGS, and profit margins are NEVER exposed to staff
+          canSeeFinancialCosts: isOwnerOrAdmin,
+          canSeeSales: isOwnerOrAdmin || Boolean(empDoc?.canManageSales) || Boolean(empDoc?.canViewReports),
+          canSeeInventory: isOwnerOrAdmin || Boolean(empDoc?.canManageInventory) || Boolean(empDoc?.canManageSales),
+          canSeeExpenses: isOwnerOrAdmin || Boolean(empDoc?.canManageExpenses) || Boolean(empDoc?.canViewReports),
+          canSeeDebts: isOwnerOrAdmin || Boolean(empDoc?.canManageDebts) || Boolean(empDoc?.canViewReports),
+          canSeeCustomers: isOwnerOrAdmin || Boolean(empDoc?.canManageCustomers) || Boolean(empDoc?.canManageSales),
+          canSeeFollowUps: isOwnerOrAdmin || Boolean(empDoc?.canManageFollowUps) || Boolean(empDoc?.canManageCustomers),
+          canSeeSavings: isOwnerOrAdmin || Boolean(empDoc?.canManageSavings),
+        };
+
+        const result = await computeShopAnalytics(tid, tenantDoc, perms);
+        snapshotSummary = result.metrics;
+        hasCustomKnowledge = result.hasCustomKnowledge;
+
+        const privacyRules: string[] = [];
+        if (perms.canSeeFinancialCosts) {
+          privacyRules.push('This user is an authorized Shop Owner / Administrator and may view buying costs, stock valuation at cost, and profit margins.');
+        } else {
+          privacyRules.push('STRICT PRIVACY RULE: This user is a staff member, NOT the owner. NEVER reveal, estimate, or speculate about buying prices, cost of goods sold, stock valuation at cost, or profit margins. Politely explain that buying costs and profit figures are restricted to the Shop Owner.');
+        }
+        if (!perms.canSeeExpenses) {
+          privacyRules.push('STRICT PRIVACY RULE: This staff member does NOT have permission to view shop expenses or financial reports. Do NOT discuss or estimate expense totals.');
+        }
+        if (!perms.canSeeDebts) {
+          privacyRules.push('STRICT PRIVACY RULE: This staff member does NOT have permission to view customer debts.');
+        }
+
+        const langPref = result.shopAiKnowledge?.preferredLanguage || 'bilingual';
+        const langGuidance =
+          langPref === 'sw'
+            ? 'Prefer responding in clear, professional Kiswahili unless the user explicitly writes in English.'
+            : langPref === 'en'
+              ? 'Prefer responding in clear, professional English unless the user explicitly writes in Kiswahili.'
+              : 'Respond in the same language as the user (English or Kiswahili).';
+
+        systemInstruction = `You are Msaidizi, the FERTICARE ERP Business Intelligence Assistant for "${String(tenantDoc.name)}".
+You ONLY analyze and answer using this shop's verified real-time business data and this shop's private Business Knowledge below.
+Never fabricate sales, products, customers, policies, or numbers. Savings & Investment (Akiba na Uwekezaji) are separate asset movements and NOT operating expenses or sales revenue.
+${privacyRules.join('\n')}
+${langGuidance}
+Format currency amounts cleanly in ${result.currency}. Keep answers concise, structured, and immediately actionable.
+When drafting a customer reminder SMS, WhatsApp message, follow-up message, or supplier restock order list, wrap ONLY the ready-to-send text inside ---DRAFT--- and ---END DRAFT--- markers so the user can review, copy, and confirm before taking action.
+
+${result.shopAiKnowledge ? `SHOP PRIVATE BUSINESS KNOWLEDGE & TRAINING (Follow these policies, SOPs, FAQs, and instructions faithfully):\n${JSON.stringify(result.shopAiKnowledge)}\n` : 'No custom Shop Business Knowledge has been configured yet in Shop Settings.\n'}
 LIVE TENANT DATA SNAPSHOT (JSON):
-${JSON.stringify(businessSnapshot)}`;
+${JSON.stringify(result.snapshot)}`;
+      }
 
-      const conversationPrompt = safeHistory.length > 0
-        ? `${safeHistory.map((m) => `${m.role === 'user' ? 'Shop User' : 'Assistant'}: ${m.text}`).join('\n')}\nShop User: ${question.trim()}`
-        : question.trim();
+      const conversationPrompt =
+        safeHistory.length > 0
+          ? `${safeHistory.map((m) => `${m.role === 'user' ? 'User' : 'Assistant'}: ${m.text}`).join('\n')}\nUser: ${question.trim()}`
+          : question.trim();
 
       const ai = getGeminiClient();
       const interaction = await ai.interactions.create({
@@ -2319,7 +2761,10 @@ ${JSON.stringify(businessSnapshot)}`;
       const answer = interaction.output_text?.trim() || 'No analysis returned. Please rephrase your question.';
       res.json({
         answer,
-        snapshotSummary: metrics,
+        snapshotSummary,
+        scopeUsed: requestedScope,
+        hasCustomKnowledge,
+        roleScope,
       });
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Unexpected server error';
@@ -7214,6 +7659,746 @@ ${JSON.stringify(compactCustomers)}`;
     }
   });
 
+  // =========================================================================
+  // TEAM MANAGEMENT: DIRECT STAFF CREATION, EXISTING USER ASSIGNMENT, SMS INVITE & PASSWORD RESET
+  // =========================================================================
+
+  const normalizePhoneKeyServer = (raw: string): string => {
+    const check = normalizeAndValidatePhone(raw);
+    if (!check.valid) return '';
+    return check.normalized.replace(/^\+/, '');
+  };
+
+  const buildSanitizedPermFields = (p: Record<string, unknown>, isOwnerCaller: boolean): Record<string, unknown> => ({
+    canViewDashboard: p.canViewDashboard !== false,
+    canManageSales: Boolean(p.canManageSales),
+    canEditSales: Boolean(p.canEditSales),
+    canManageOrders: Boolean(p.canManageOrders),
+    canManageMarketplace: Boolean(p.canManageMarketplace),
+    canManageInventory: Boolean(p.canManageInventory),
+    canTransferStock: Boolean(p.canTransferStock),
+    canViewBuyingCosts: isOwnerCaller ? Boolean(p.canViewBuyingCosts) : false,
+    canManageExpenses: Boolean(p.canManageExpenses),
+    canManageCustomers: Boolean(p.canManageCustomers),
+    canManageSms: Boolean(p.canManageSms),
+    canManageFollowUps: Boolean(p.canManageFollowUps),
+    canManageDebts: Boolean(p.canManageDebts),
+    canManageSavings: Boolean(p.canManageSavings),
+    canManageSuppliers: Boolean(p.canManageSuppliers),
+    canViewReports: Boolean(p.canViewReports),
+    canManageTeam: Boolean(p.canManageTeam),
+    canViewAuditTrail: Boolean(p.canViewAuditTrail),
+    canManageSettings: Boolean(p.canManageSettings),
+    canManagePatients: Boolean(p.canManagePatients),
+    canManageTriage: Boolean(p.canManageTriage),
+    canManageConsultations: Boolean(p.canManageConsultations),
+    canManageLab: Boolean(p.canManageLab),
+    canManageDental: Boolean(p.canManageDental),
+    canManageRadiology: Boolean(p.canManageRadiology),
+    canManagePrescriptions: Boolean(p.canManagePrescriptions),
+    canManageInpatient: Boolean(p.canManageInpatient),
+    canManageInsurance: Boolean(p.canManageInsurance),
+    canManageMedicalCatalogue: Boolean(p.canManageMedicalCatalogue),
+  });
+
+  // 2a. Direct Staff Account Creation by Shop Owner / Super Admin
+  app.post('/api/team/create-staff-direct', async (req: Request, res: Response) => {
+    try {
+      const caller = await verifyFirebaseBearer(req);
+      if (!caller.emailVerified) {
+        res.status(403).json({ success: false, errorCode: 'EMAIL_UNVERIFIED', error: 'Verify your email before creating staff accounts.' });
+        return;
+      }
+      if (!FIREBASE_API_KEY) {
+        res.status(503).json({ success: false, errorCode: 'AUTH_NOT_CONFIGURED', error: 'Firebase Auth API key is not configured on the server.' });
+        return;
+      }
+
+      const body = (req.body ?? {}) as {
+        tenantId?: string;
+        fullName?: string;
+        phone?: string;
+        email?: string;
+        jobTitle?: string;
+        branchName?: string;
+        role?: string;
+        isActive?: boolean;
+        temporaryPassword?: string;
+        permissions?: Record<string, unknown>;
+        sendResetEmail?: boolean;
+        sendWelcomeSms?: boolean;
+      };
+
+      const tenantId = clampServerStr(body.tenantId, 128);
+      const fullName = clampServerStr(body.fullName, 120);
+      const rawPhone = clampServerStr(body.phone, 40);
+      const rawEmail = clampServerStr(body.email, 200).toLowerCase();
+      const jobTitle = clampServerStr(body.jobTitle, 120);
+      const branchName = clampServerStr(body.branchName, 120) || 'Main Shop';
+      const role = clampServerStr(body.role, 40) || 'salesperson';
+      const isActive = body.isActive !== false;
+
+      if (!VALID_ID_REGEX.test(tenantId) || fullName.length < 2) {
+        res.status(400).json({ success: false, errorCode: 'INVALID_PARAMS', error: 'Valid shop ID and staff full name are required.' });
+        return;
+      }
+
+      const phoneCheck = rawPhone ? normalizeAndValidatePhone(rawPhone) : null;
+      if (rawPhone && (!phoneCheck || !phoneCheck.valid)) {
+        res.status(400).json({ success: false, errorCode: 'INVALID_PHONE', error: 'Please enter a valid Tanzanian (07/06/+255) or international phone number.' });
+        return;
+      }
+      const normalizedPhone = phoneCheck?.valid ? phoneCheck.normalized : '';
+      const phoneKey = normalizedPhone ? normalizedPhone.replace(/^\+/, '') : '';
+
+      const effectiveEmail =
+        rawEmail ||
+        (phoneKey ? `staff.${phoneKey}@ferticare-staff.local` : '');
+
+      if (!effectiveEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(effectiveEmail)) {
+        res.status(400).json({ success: false, errorCode: 'CONTACT_REQUIRED', error: 'Provide either a valid email address or mobile phone number for the staff account.' });
+        return;
+      }
+
+      const adminDiag = await evaluateSuperAdminCaller(caller);
+      const isAdminCaller = adminDiag.isSystemAdmin;
+      const tenantDoc = await fetchFirestoreDocAsUser(`tenants/${tenantId}`, caller.token);
+      if (!tenantDoc) {
+        res.status(404).json({ success: false, errorCode: 'SHOP_NOT_FOUND', error: 'Shop not found.' });
+        return;
+      }
+      if (!isAdminCaller && tenantDoc.ownerId !== caller.uid) {
+        res.status(403).json({ success: false, errorCode: 'OWNERSHIP_REQUIRED', error: 'Only the Shop Owner or Super Admin can create staff accounts.' });
+        return;
+      }
+      if (!isAdminCaller && isTenantExpiredServer(tenantDoc)) {
+        res.status(403).json({ success: false, errorCode: 'SUBSCRIPTION_EXPIRED', error: 'Shop subscription is expired. Renew your plan before adding staff.' });
+        return;
+      }
+
+      // Check seat limit
+      const existingEmps = await fetchFirestoreCollectionAllAsUser(`tenants/${tenantId}/employees`, caller.token, 100, 200).catch(() => []);
+      const activeSeats = existingEmps.filter((e) => e.isActive !== false).length;
+      const maxSeats = Number(tenantDoc.maxStaffAccounts || 5);
+      if (isActive && activeSeats >= maxSeats && !isAdminCaller) {
+        res.status(400).json({
+          success: false,
+          errorCode: 'STAFF_LIMIT_REACHED',
+          error: `Staff seat limit reached (${activeSeats}/${maxSeats}). Upgrade your subscription or deactivate an unused staff account.`,
+        });
+        return;
+      }
+
+      // Check if phone is already linked in phoneLoginIndex
+      if (phoneKey) {
+        const existingIndex = await fetchFirestoreDocAsUser(`phoneLoginIndex/${phoneKey}`, caller.token).catch(() => null);
+        if (existingIndex && existingIndex.uid) {
+          res.status(409).json({
+            success: false,
+            errorCode: 'USER_ALREADY_EXISTS',
+            error: 'A FERTICARE account with this phone number already exists. Use "Assign Existing User" to add them to this shop without creating a duplicate account.',
+          });
+          return;
+        }
+      }
+
+      const providedPass = typeof body.temporaryPassword === 'string' ? body.temporaryPassword.trim() : '';
+      const generatedPassword =
+        providedPass.length >= 6
+          ? providedPass.slice(0, 64)
+          : `Fc${crypto.randomBytes(4).toString('hex').toUpperCase()}!9`;
+
+      // 1. Create Firebase Auth account via Identity Toolkit REST API
+      const signUpResp = await fetch(
+        `https://identitytoolkit.googleapis.com/v1/accounts:signUp?key=${encodeURIComponent(FIREBASE_API_KEY)}`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            email: effectiveEmail,
+            password: generatedPassword,
+            returnSecureToken: true,
+          }),
+        }
+      );
+      const signUpJson = (await signUpResp.json().catch(() => ({}))) as {
+        localId?: string;
+        idToken?: string;
+        error?: { message?: string };
+      };
+      if (!signUpResp.ok || !signUpJson.localId || !signUpJson.idToken) {
+        const fbMsg = signUpJson.error?.message || 'Unable to create Firebase Auth account.';
+        if (fbMsg.includes('EMAIL_EXISTS')) {
+          res.status(409).json({
+            success: false,
+            errorCode: 'EMAIL_EXISTS',
+            error: 'This email is already registered on FERTICARE ERP. Use "Assign Existing User" or send an Activation Link instead.',
+          });
+          return;
+        }
+        res.status(400).json({ success: false, errorCode: 'AUTH_CREATE_FAILED', error: fbMsg });
+        return;
+      }
+
+      const newUid = signUpJson.localId;
+      const newUserIdToken = signUpJson.idToken;
+
+      // Update Firebase Auth displayName
+      await fetch(
+        `https://identitytoolkit.googleapis.com/v1/accounts:update?key=${encodeURIComponent(FIREBASE_API_KEY)}`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            idToken: newUserIdToken,
+            displayName: fullName,
+            returnSecureToken: false,
+          }),
+        }
+      ).catch(() => {});
+
+      const permFields = buildSanitizedPermFields((body.permissions ?? {}) as Record<string, unknown>, true);
+
+      // 2. Write tenants/{tenantId}/employees/{newUid} and audit log using Owner's verified token
+      const logId = makeMultiShopId('log');
+      const actorName = clampServerStr(caller.email.split('@')[0] || 'Shop Owner', 120) || 'Shop Owner';
+      const empFields: Record<string, unknown> = {
+        tenantId,
+        userId: newUid,
+        inviteId: '',
+        email: effectiveEmail,
+        fullName,
+        role,
+        branchName,
+        phone: normalizedPhone,
+        customRoleName: jobTitle,
+        isActive,
+        status: isActive ? 'active' : 'inactive',
+        ...permFields,
+      };
+      const auditFields = {
+        tenantId,
+        actorUid: caller.uid,
+        actorEmail: clampServerStr(caller.email, 200),
+        actorName,
+        action: 'EMPLOYEE_DIRECT_CREATE',
+        entityType: 'employee',
+        entityId: newUid,
+        summary: clampServerStr(`Created staff account directly for ${fullName} (${role}) in ${String(tenantDoc.name || tenantId)}.`, 400),
+        newValue: clampServerStr(`${fullName} · ${effectiveEmail}${normalizedPhone ? ` · ${normalizedPhone}` : ''}`, 400),
+      };
+
+      await commitFirestoreBatchAsUser(
+        [
+          {
+            docPath: `tenants/${tenantId}/employees/${newUid}`,
+            fields: empFields,
+            serverTimestampFields: ['createdAt', 'updatedAt'],
+          },
+          {
+            docPath: `tenants/${tenantId}/auditLogs/${logId}`,
+            fields: auditFields,
+            serverTimestampFields: ['createdAt'],
+          },
+          {
+            docPath: `auditLogs/${logId}`,
+            fields: auditFields,
+            serverTimestampFields: ['createdAt'],
+          },
+        ],
+        caller.token
+      );
+
+      // 3. Create users/{newUid} profile doc (allowed via owner-created staff rule or admin)
+      await commitFirestoreDocAsUser(
+        `users/${newUid}`,
+        {
+          uid: newUid,
+          email: effectiveEmail,
+          displayName: fullName,
+          phone: normalizedPhone,
+          role: 'shop_staff',
+          tenantId,
+          authorizedTenantIds: [tenantId],
+        },
+        ['createdAt', 'updatedAt'],
+        caller.token
+      ).catch(() => {});
+
+      // 4. Write phoneLoginIndex/{phoneKey} using the new staff member's own signed-in token
+      if (phoneKey) {
+        await commitFirestoreDocAsUser(
+          `phoneLoginIndex/${phoneKey}`,
+          {
+            phoneKey,
+            uid: newUid,
+            email: effectiveEmail,
+          },
+          ['updatedAt'],
+          newUserIdToken
+        ).catch(() => {});
+      }
+
+      // 5. Trigger Firebase Verification Email + optional Password Reset Email when a real email was entered
+      let emailVerificationSent = false;
+      let passwordResetEmailSent = false;
+      if (rawEmail) {
+        const verResp = await fetch(
+          `https://identitytoolkit.googleapis.com/v1/accounts:sendOobCode?key=${encodeURIComponent(FIREBASE_API_KEY)}`,
+          {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ requestType: 'VERIFY_EMAIL', idToken: newUserIdToken }),
+          }
+        ).catch(() => null);
+        emailVerificationSent = Boolean(verResp?.ok);
+
+        if (body.sendResetEmail) {
+          const resetResp = await fetch(
+            `https://identitytoolkit.googleapis.com/v1/accounts:sendOobCode?key=${encodeURIComponent(FIREBASE_API_KEY)}`,
+            {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ requestType: 'PASSWORD_RESET', email: rawEmail }),
+            }
+          ).catch(() => null);
+          passwordResetEmailSent = Boolean(resetResp?.ok);
+        }
+      }
+
+      // 6. Optional Welcome SMS via shop NextSMS gateway
+      let welcomeSmsSent = false;
+      let welcomeSmsError = '';
+      if (body.sendWelcomeSms && normalizedPhone) {
+        try {
+          const creds = await resolveShopSmsCredentials(tenantId, caller.token);
+          const loginHint = rawEmail || normalizedPhone;
+          const smsText = `Karibu ${String(tenantDoc.name || 'FERTICARE')}! Akaunti yako ya mfanyakazi iko tayari. Ingia kwa: ${loginHint} | Nenosiri la muda: ${generatedPassword}. Tafadhali badili nenosiri baada ya kuingia.`;
+          const smsRes = await callNextSmsSendSingle(creds.token, creds.senderId, normalizedPhone.replace(/^\+/, ''), smsText);
+          welcomeSmsSent = smsRes.ok;
+          if (!smsRes.ok) welcomeSmsError = smsRes.error || 'SMS delivery failed';
+        } catch (smsErr) {
+          welcomeSmsError = smsErr instanceof Error ? smsErr.message : 'SMS gateway not configured';
+        }
+      }
+
+      res.json({
+        success: true,
+        employeeUid: newUid,
+        loginEmail: effectiveEmail,
+        loginPhone: normalizedPhone,
+        temporaryPassword: generatedPassword,
+        emailVerificationSent,
+        passwordResetEmailSent,
+        welcomeSmsSent,
+        welcomeSmsError,
+        message: `Staff account created for ${fullName} in ${String(tenantDoc.name || tenantId)}.`,
+      });
+    } catch (err) {
+      if (err instanceof FirestoreAccessError) {
+        res.status(err.firestoreStatus).json({ success: false, errorCode: 'FIRESTORE_DENIED', error: err.firestoreDetail });
+        return;
+      }
+      const msg = err instanceof Error ? err.message : 'Failed to create staff account.';
+      if (msg === 'UNAUTHENTICATED') {
+        res.status(401).json({ success: false, errorCode: 'UNAUTHENTICATED', error: 'Authentication required.' });
+        return;
+      }
+      res.status(400).json({ success: false, errorCode: 'CREATE_STAFF_ERROR', error: msg });
+    }
+  });
+
+  // 2b. Assign Existing Registered User to a Shop (by Phone Number or Email across owned shops / platform)
+  app.post('/api/team/assign-existing-user', async (req: Request, res: Response) => {
+    try {
+      const caller = await verifyFirebaseBearer(req);
+      if (!caller.emailVerified) {
+        res.status(403).json({ success: false, errorCode: 'EMAIL_UNVERIFIED', error: 'Verify your email before assigning staff.' });
+        return;
+      }
+
+      const body = (req.body ?? {}) as {
+        tenantId?: string;
+        identifier?: string;
+        fullName?: string;
+        jobTitle?: string;
+        branchName?: string;
+        role?: string;
+        permissions?: Record<string, unknown>;
+        ownedShopIds?: string[];
+      };
+
+      const tenantId = clampServerStr(body.tenantId, 128);
+      const identifier = clampServerStr(body.identifier, 200);
+      const jobTitle = clampServerStr(body.jobTitle, 120);
+      const branchName = clampServerStr(body.branchName, 120) || 'Main Shop';
+      const role = clampServerStr(body.role, 40) || 'salesperson';
+
+      if (!VALID_ID_REGEX.test(tenantId) || identifier.length < 3) {
+        res.status(400).json({ success: false, errorCode: 'INVALID_PARAMS', error: 'Valid shop ID and staff phone number or email are required.' });
+        return;
+      }
+
+      const adminDiag = await evaluateSuperAdminCaller(caller);
+      const isAdminCaller = adminDiag.isSystemAdmin;
+      const tenantDoc = await fetchFirestoreDocAsUser(`tenants/${tenantId}`, caller.token);
+      if (!tenantDoc) {
+        res.status(404).json({ success: false, errorCode: 'SHOP_NOT_FOUND', error: 'Target shop not found.' });
+        return;
+      }
+      if (!isAdminCaller && tenantDoc.ownerId !== caller.uid) {
+        res.status(403).json({ success: false, errorCode: 'OWNERSHIP_REQUIRED', error: 'Only the Shop Owner or Super Admin can assign staff.' });
+        return;
+      }
+      if (!isAdminCaller && isTenantExpiredServer(tenantDoc)) {
+        res.status(403).json({ success: false, errorCode: 'SUBSCRIPTION_EXPIRED', error: 'Shop subscription is expired.' });
+        return;
+      }
+
+      let foundUid = '';
+      let foundEmail = '';
+      let foundName = clampServerStr(body.fullName, 120);
+      let foundPhone = '';
+
+      // Lookup 1: Phone number via phoneLoginIndex (works for ANY registered user on the platform!)
+      const phoneKey = normalizePhoneKeyServer(identifier);
+      if (phoneKey) {
+        const idx = await fetchFirestoreDocAsUser(`phoneLoginIndex/${phoneKey}`, caller.token).catch(() => null);
+        if (idx && typeof idx.uid === 'string' && VALID_ID_REGEX.test(idx.uid)) {
+          foundUid = idx.uid;
+          foundEmail = String(idx.email || '').trim().toLowerCase();
+          foundPhone = `+${phoneKey}`;
+        }
+      }
+
+      // Lookup 2: Owner's other shops' employees (by email or phone) for fast cross-shop assignment
+      const cleanEmailLower = identifier.includes('@') ? identifier.toLowerCase() : '';
+      if (!foundUid && Array.isArray(body.ownedShopIds)) {
+        for (const sid of body.ownedShopIds.slice(0, 20)) {
+          if (typeof sid !== 'string' || !VALID_ID_REGEX.test(sid)) continue;
+          const emps = await fetchFirestoreCollectionAllAsUser(`tenants/${sid}/employees`, caller.token, 100, 200).catch(() => []);
+          const match = emps.find((e) => {
+            const eEmail = String(e.email || '').trim().toLowerCase();
+            const ePhoneKey = normalizePhoneKeyServer(String(e.phone || ''));
+            return (cleanEmailLower && eEmail === cleanEmailLower) || (phoneKey && ePhoneKey === phoneKey);
+          });
+          if (match) {
+            foundUid = String(match.userId || match.id || '').trim();
+            foundEmail = String(match.email || cleanEmailLower).trim().toLowerCase();
+            if (!foundName) foundName = String(match.fullName || '').trim();
+            if (!foundPhone) foundPhone = String(match.phone || '').trim();
+            break;
+          }
+        }
+      }
+
+      // Lookup 3: Super Admin direct users lookup
+      if (!foundUid && isAdminCaller) {
+        const allUsers = await fetchFirestoreCollectionAllAsUser('users', caller.token, 300, 1200).catch(() => []);
+        const match = allUsers.find((u) => {
+          const uEmail = String(u.email || '').trim().toLowerCase();
+          const uPhoneKey = normalizePhoneKeyServer(String(u.phone || ''));
+          return (cleanEmailLower && uEmail === cleanEmailLower) || (phoneKey && uPhoneKey === phoneKey);
+        });
+        if (match) {
+          foundUid = String(match.uid || match.id || '').trim();
+          foundEmail = String(match.email || cleanEmailLower).trim().toLowerCase();
+          if (!foundName) foundName = String(match.displayName || '').trim();
+          if (!foundPhone) foundPhone = String(match.phone || '').trim();
+        }
+      }
+
+      if (!foundUid || !foundEmail) {
+        res.status(404).json({
+          success: false,
+          requiresActivationLink: true,
+          errorCode: 'USER_NOT_FOUND_DIRECT',
+          error: 'Could not locate an existing registered account directly from that email/phone. Send them an Email or SMS Activation Link instead, or ask them to save their phone number in Profile Settings.',
+        });
+        return;
+      }
+
+      const finalName = foundName || foundEmail.split('@')[0] || 'Staff Member';
+      const permFields = buildSanitizedPermFields((body.permissions ?? {}) as Record<string, unknown>, true);
+      const existingEmp = await fetchFirestoreDocAsUser(`tenants/${tenantId}/employees/${foundUid}`, caller.token).catch(() => null);
+      const logId = makeMultiShopId('log');
+      const actorName = clampServerStr(caller.email.split('@')[0] || 'Shop Owner', 120) || 'Shop Owner';
+      const writes: FirestoreBatchWriteSpec[] = [];
+
+      if (existingEmp) {
+        const updateFields: Record<string, unknown> = {
+          fullName: finalName,
+          role,
+          branchName,
+          customRoleName: jobTitle,
+          phone: foundPhone || String(existingEmp.phone || ''),
+          isActive: true,
+          status: 'active',
+          suspendedReason: '',
+          ...permFields,
+        };
+        writes.push({
+          docPath: `tenants/${tenantId}/employees/${foundUid}`,
+          fields: updateFields,
+          updateMaskFields: [...Object.keys(updateFields), 'updatedAt'],
+          serverTimestampFields: ['updatedAt'],
+        });
+      } else {
+        writes.push({
+          docPath: `tenants/${tenantId}/employees/${foundUid}`,
+          fields: {
+            tenantId,
+            userId: foundUid,
+            inviteId: '',
+            email: foundEmail,
+            fullName: finalName,
+            role,
+            branchName,
+            phone: foundPhone,
+            customRoleName: jobTitle,
+            isActive: true,
+            status: 'active',
+            ...permFields,
+          },
+          serverTimestampFields: ['createdAt', 'updatedAt'],
+        });
+      }
+
+      const auditFields = {
+        tenantId,
+        actorUid: caller.uid,
+        actorEmail: clampServerStr(caller.email, 200),
+        actorName,
+        action: 'EMPLOYEE_ASSIGN_EXISTING',
+        entityType: 'employee',
+        entityId: foundUid,
+        summary: clampServerStr(`Assigned existing registered user ${finalName} (${foundEmail}) to ${String(tenantDoc.name || tenantId)} as ${role}.`, 400),
+        newValue: clampServerStr(`${role} @ ${String(tenantDoc.name || tenantId)}`, 400),
+      };
+      writes.push({
+        docPath: `tenants/${tenantId}/auditLogs/${logId}`,
+        fields: auditFields,
+        serverTimestampFields: ['createdAt'],
+      });
+      writes.push({
+        docPath: `auditLogs/${logId}`,
+        fields: auditFields,
+        serverTimestampFields: ['createdAt'],
+      });
+
+      await commitFirestoreBatchAsUser(writes, caller.token);
+
+      // Append tenantId to user's authorizedTenantIds so multi-shop staff switching activates immediately
+      try {
+        const transformUrl = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(PROJECT_ID)}/databases/${encodeURIComponent(DATABASE_ID)}/documents:commit`;
+        const userDocName = `projects/${PROJECT_ID}/databases/${DATABASE_ID}/documents/users/${foundUid}`;
+        await fetch(transformUrl, {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${caller.token}`,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({
+            writes: [
+              {
+                transform: {
+                  document: userDocName,
+                  fieldTransforms: [
+                    {
+                      fieldPath: 'authorizedTenantIds',
+                      appendMissingElements: { values: [{ stringValue: tenantId }] },
+                    },
+                    {
+                      fieldPath: 'updatedAt',
+                      setToServerValue: 'REQUEST_TIME',
+                    },
+                  ],
+                },
+              },
+            ],
+          }),
+        });
+      } catch {
+        // Non-blocking
+      }
+
+      res.json({
+        success: true,
+        employeeUid: foundUid,
+        email: foundEmail,
+        fullName: finalName,
+        message: `${finalName} has been assigned to ${String(tenantDoc.name || tenantId)} and can switch to this shop immediately.`,
+      });
+    } catch (err) {
+      if (err instanceof FirestoreAccessError) {
+        res.status(err.firestoreStatus).json({ success: false, errorCode: 'FIRESTORE_DENIED', error: err.firestoreDetail });
+        return;
+      }
+      const msg = err instanceof Error ? err.message : 'Failed to assign existing user.';
+      if (msg === 'UNAUTHENTICATED') {
+        res.status(401).json({ success: false, errorCode: 'UNAUTHENTICATED', error: 'Authentication required.' });
+        return;
+      }
+      res.status(400).json({ success: false, errorCode: 'ASSIGN_EXISTING_ERROR', error: msg });
+    }
+  });
+
+  // 2c. Send Staff Invitation via SMS with Direct Activation Link
+  app.post('/api/team/send-invite-sms', async (req: Request, res: Response) => {
+    try {
+      const caller = await verifyFirebaseBearer(req);
+      if (!caller.emailVerified) {
+        res.status(403).json({ success: false, errorCode: 'EMAIL_UNVERIFIED', error: 'Verify your email first.' });
+        return;
+      }
+      const body = (req.body ?? {}) as {
+        tenantId?: string;
+        phone?: string;
+        staffName?: string;
+        inviteCode?: string;
+        activationUrl?: string;
+        roleLabel?: string;
+      };
+      const tenantId = clampServerStr(body.tenantId, 128);
+      const rawPhone = clampServerStr(body.phone, 40);
+      const staffName = clampServerStr(body.staffName, 120) || 'Team Member';
+      const inviteCode = clampServerStr(body.inviteCode, 64);
+      const activationUrl = clampServerStr(body.activationUrl, 300);
+      const roleLabel = clampServerStr(body.roleLabel, 80) || 'Staff';
+
+      if (!VALID_ID_REGEX.test(tenantId) || !inviteCode) {
+        res.status(400).json({ success: false, errorCode: 'INVALID_PARAMS', error: 'Shop ID and invite code are required.' });
+        return;
+      }
+      const phoneCheck = normalizeAndValidatePhone(rawPhone);
+      if (!phoneCheck.valid) {
+        res.status(400).json({ success: false, errorCode: 'INVALID_PHONE', error: 'Enter a valid Tanzanian (07/06/+255) or international phone number.' });
+        return;
+      }
+
+      const adminDiag = await evaluateSuperAdminCaller(caller);
+      const tenantDoc = await fetchFirestoreDocAsUser(`tenants/${tenantId}`, caller.token);
+      if (!tenantDoc || (!adminDiag.isSystemAdmin && tenantDoc.ownerId !== caller.uid)) {
+        res.status(403).json({ success: false, errorCode: 'OWNERSHIP_REQUIRED', error: 'Only the Shop Owner or Super Admin can send staff SMS invitations.' });
+        return;
+      }
+
+      const creds = await resolveShopSmsCredentials(tenantId, caller.token);
+      const shopName = String(tenantDoc.name || 'FERTICARE Shop');
+      const linkPart = activationUrl ? ` Fungua: ${activationUrl}` : '';
+      const smsText = `Habari ${staffName}, umealikwa kujiunga na ${shopName} kama ${roleLabel} kwenye FERTICARE ERP. Code: ${inviteCode}.${linkPart}`;
+      const sendRes = await callNextSmsSendSingle(creds.token, creds.senderId, phoneCheck.normalized.replace(/^\+/, ''), smsText);
+      if (!sendRes.ok) {
+        res.status(502).json({ success: false, errorCode: 'SMS_FAILED', error: sendRes.error || 'NextSMS failed to send invitation SMS.' });
+        return;
+      }
+
+      res.json({
+        success: true,
+        sentTo: phoneCheck.normalized,
+        message: `SMS invitation sent to ${phoneCheck.normalized}.`,
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Failed to send SMS invitation.';
+      if (msg === 'UNAUTHENTICATED') {
+        res.status(401).json({ success: false, errorCode: 'UNAUTHENTICATED', error: 'Authentication required.' });
+        return;
+      }
+      res.status(400).json({ success: false, errorCode: 'INVITE_SMS_ERROR', error: msg });
+    }
+  });
+
+  // 2d. Trigger Staff Password Reset Email (Owner / Super Admin)
+  app.post('/api/team/reset-staff-password', async (req: Request, res: Response) => {
+    try {
+      const caller = await verifyFirebaseBearer(req);
+      if (!caller.emailVerified) {
+        res.status(403).json({ success: false, errorCode: 'EMAIL_UNVERIFIED', error: 'Verify your email first.' });
+        return;
+      }
+      if (!FIREBASE_API_KEY) {
+        res.status(503).json({ success: false, errorCode: 'AUTH_NOT_CONFIGURED', error: 'Firebase Auth API key not configured.' });
+        return;
+      }
+      const body = (req.body ?? {}) as { tenantId?: string; employeeId?: string };
+      const tenantId = clampServerStr(body.tenantId, 128);
+      const employeeId = clampServerStr(body.employeeId, 128);
+      if (!VALID_ID_REGEX.test(tenantId) || !VALID_ID_REGEX.test(employeeId)) {
+        res.status(400).json({ success: false, errorCode: 'INVALID_PARAMS', error: 'Valid shop ID and employee ID are required.' });
+        return;
+      }
+
+      const adminDiag = await evaluateSuperAdminCaller(caller);
+      const [tenantDoc, empDoc] = await Promise.all([
+        fetchFirestoreDocAsUser(`tenants/${tenantId}`, caller.token),
+        fetchFirestoreDocAsUser(`tenants/${tenantId}/employees/${employeeId}`, caller.token),
+      ]);
+      if (!tenantDoc || (!adminDiag.isSystemAdmin && tenantDoc.ownerId !== caller.uid)) {
+        res.status(403).json({ success: false, errorCode: 'OWNERSHIP_REQUIRED', error: 'Only the Shop Owner or Super Admin can reset staff passwords.' });
+        return;
+      }
+      if (!empDoc) {
+        res.status(404).json({ success: false, errorCode: 'EMPLOYEE_NOT_FOUND', error: 'Staff member not found.' });
+        return;
+      }
+      const staffEmail = String(empDoc.email || '').trim().toLowerCase();
+      if (!staffEmail || staffEmail.endsWith('@ferticare-staff.local')) {
+        res.status(400).json({
+          success: false,
+          errorCode: 'NO_REAL_EMAIL',
+          error: 'This staff account does not have a deliverable email address. Ask them to add a real email or use a direct activation link.',
+        });
+        return;
+      }
+
+      const resetResp = await fetch(
+        `https://identitytoolkit.googleapis.com/v1/accounts:sendOobCode?key=${encodeURIComponent(FIREBASE_API_KEY)}`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ requestType: 'PASSWORD_RESET', email: staffEmail }),
+        }
+      );
+      if (!resetResp.ok) {
+        const errJson = (await resetResp.json().catch(() => ({}))) as { error?: { message?: string } };
+        res.status(400).json({ success: false, errorCode: 'RESET_FAILED', error: errJson.error?.message || 'Failed to send password reset email.' });
+        return;
+      }
+
+      const logId = makeMultiShopId('log');
+      const actorName = clampServerStr(caller.email.split('@')[0] || 'Shop Owner', 120) || 'Shop Owner';
+      const auditFields = {
+        tenantId,
+        actorUid: caller.uid,
+        actorEmail: clampServerStr(caller.email, 200),
+        actorName,
+        action: 'EMPLOYEE_PASSWORD_RESET',
+        entityType: 'employee',
+        entityId: employeeId,
+        summary: clampServerStr(`Triggered password reset email for ${String(empDoc.fullName || staffEmail)}.`, 400),
+      };
+      await commitFirestoreBatchAsUser(
+        [
+          { docPath: `tenants/${tenantId}/auditLogs/${logId}`, fields: auditFields, serverTimestampFields: ['createdAt'] },
+          { docPath: `auditLogs/${logId}`, fields: auditFields, serverTimestampFields: ['createdAt'] },
+        ],
+        caller.token
+      ).catch(() => {});
+
+      res.json({
+        success: true,
+        message: `Password reset link sent to ${maskEmailForUi(staffEmail)}.`,
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Failed to send password reset email.';
+      if (msg === 'UNAUTHENTICATED') {
+        res.status(401).json({ success: false, errorCode: 'UNAUTHENTICATED', error: 'Authentication required.' });
+        return;
+      }
+      res.status(400).json({ success: false, errorCode: 'RESET_PASSWORD_ERROR', error: msg });
+    }
+  });
+
   // 3. Per-Shop & Combined Multi-Shop Subscription Payment Submission (Atomic Allocation + Duplicate Prevention)
   app.post('/api/owner/subscriptions/submit-combined', async (req: Request, res: Response) => {
     try {
@@ -7700,16 +8885,27 @@ ${JSON.stringify(compactCustomers)}`;
         : '';
 
       const [tenants, users, platSettings] = await Promise.all([
-        fetchFirestoreCollectionAsUser('tenants', admin.token, 200).catch(() => []),
-        fetchFirestoreCollectionAsUser('users', admin.token, 300).catch(() => []),
+        fetchFirestoreCollectionAllAsUser('tenants', admin.token, 200, 600),
+        fetchFirestoreCollectionAllAsUser('users', admin.token, 300, 1500),
         fetchFirestoreDocAsUser('platformSettings/default', admin.token).catch(() => null),
       ]);
 
       const userByUid = new Map<string, Record<string, unknown>>();
+      const userByEmail = new Map<string, Record<string, unknown>>();
       for (const u of users) {
         const uid = String(u.id || u.uid || '').trim();
+        const emailLower = String(u.email || '').trim().toLowerCase();
         if (uid) userByUid.set(uid, u);
+        if (emailLower) userByEmail.set(emailLower, u);
       }
+
+      const pickFirstPhone = (...candidates: unknown[]): string => {
+        for (const c of candidates) {
+          const s = String(c ?? '').trim();
+          if (s.length >= 7) return s;
+        }
+        return '';
+      };
 
       const tenantNameMap = new Map<string, string>();
       const shops = tenants
@@ -7722,7 +8918,7 @@ ${JSON.stringify(compactCustomers)}`;
             name,
             ownerId: String(t.ownerId || '').trim(),
             ownerName: String(t.ownerName || '').trim(),
-            phone: String(t.phone || '').trim(),
+            phone: pickFirstPhone(t.phone, t.whatsappPhone, t.ownerPhone),
             email: String(t.email || '').trim(),
             region: String(t.region || '').trim(),
             district: String(t.district || '').trim(),
@@ -7748,13 +8944,15 @@ ${JSON.stringify(compactCustomers)}`;
 
       for (const s of shops) {
         if (filterTenantId && s.id !== filterTenantId) continue;
-        const ownerUser = s.ownerId ? userByUid.get(s.ownerId) : undefined;
-        const rawPhone = String(ownerUser?.phone || s.phone || '').trim();
+        const ownerUser =
+          (s.ownerId ? userByUid.get(s.ownerId) : undefined) ||
+          (s.email ? userByEmail.get(s.email.toLowerCase()) : undefined);
+        const rawPhone = pickFirstPhone(ownerUser?.phone, ownerUser?.phoneNumber, s.phone);
         const phoneCheck = rawPhone ? normalizeAndValidatePhone(rawPhone) : null;
         const ownerEmail = String(ownerUser?.email || s.email || '').trim();
-        const ownerName = String(ownerUser?.displayName || s.ownerName || s.name).trim();
+        const ownerName = String(ownerUser?.displayName || ownerUser?.fullName || s.ownerName || s.name).trim();
         shopOwners.push({
-          key: `owner:${s.id}:${s.ownerId || ownerEmail || rawPhone}`,
+          key: `owner:${s.id}:${s.ownerId || ownerEmail || rawPhone || s.name}`,
           name: ownerName,
           phone: rawPhone,
           normalizedPhone: phoneCheck?.valid ? phoneCheck.normalized : '',
@@ -7762,8 +8960,8 @@ ${JSON.stringify(compactCustomers)}`;
           role: 'shop_owner',
           tenantId: s.id,
           tenantName: s.name,
-          uid: s.ownerId,
-          groupLabel: s.region || s.businessType || 'Shop Owner',
+          uid: s.ownerId || String(ownerUser?.id || ownerUser?.uid || ''),
+          groupLabel: [s.region, s.district].filter(Boolean).join(' · ') || s.businessType || 'Shop Owner',
         });
       }
 
@@ -7772,8 +8970,12 @@ ${JSON.stringify(compactCustomers)}`;
         .map((u) => {
           const uid = String(u.id || u.uid || '').trim();
           const tid = String(u.tenantId || '').trim();
-          if (filterTenantId && tid !== filterTenantId) return null;
-          const rawPhone = String(u.phone || '').trim();
+          const authIds = Array.isArray(u.authorizedTenantIds)
+            ? u.authorizedTenantIds.map((x) => String(x || '').trim()).filter(Boolean)
+            : [];
+          if (filterTenantId && tid !== filterTenantId && !authIds.includes(filterTenantId)) return null;
+          const matchingShop = tid ? shops.find((s) => s.id === tid) : shops.find((s) => s.ownerId === uid);
+          const rawPhone = pickFirstPhone(u.phone, u.phoneNumber, matchingShop?.phone);
           const phoneCheck = rawPhone ? normalizeAndValidatePhone(rawPhone) : null;
           const roleRaw = String(u.role || 'user').trim();
           const mappedRole =
@@ -7784,25 +8986,26 @@ ${JSON.stringify(compactCustomers)}`;
                 : roleRaw === 'customer'
                   ? 'customer'
                   : 'user';
+          const effectiveTid = tid || matchingShop?.id || '';
           return {
             key: `user:${uid}`,
-            name: String(u.displayName || u.email || 'Registered User').trim(),
+            name: String(u.displayName || u.fullName || u.email || 'Registered User').trim(),
             phone: rawPhone,
             normalizedPhone: phoneCheck?.valid ? phoneCheck.normalized : '',
             email: String(u.email || '').trim(),
             role: mappedRole,
-            tenantId: tid,
-            tenantName: tid ? tenantNameMap.get(tid) || tid : 'Platform User',
+            tenantId: effectiveTid,
+            tenantName: effectiveTid ? tenantNameMap.get(effectiveTid) || effectiveTid : 'Platform User',
             uid,
             groupLabel: roleRaw,
           };
         })
         .filter((x): x is NonNullable<typeof x> => x !== null);
 
-      // 3. Fetch Staff Members and Customers across shops in controlled batches
+      // 3. Fetch Staff Members and Customers across shops in controlled batches with full pagination
       const targetShops = filterTenantId
         ? shops.filter((s) => s.id === filterTenantId)
-        : shops.slice(0, 40);
+        : shops.slice(0, 120);
 
       const staffMembers: Array<{
         key: string;
@@ -7830,13 +9033,13 @@ ${JSON.stringify(compactCustomers)}`;
         groupLabel: string;
       }> = [];
 
-      const shopBatches = chunkArray(targetShops, 6);
+      const shopBatches = chunkArray(targetShops, 8);
       for (const batch of shopBatches) {
         const results = await Promise.all(
           batch.map(async (shop) => {
             const [emps, custs] = await Promise.all([
-              fetchFirestoreCollectionAsUser(`tenants/${shop.id}/employees`, admin.token, 60).catch(() => []),
-              fetchFirestoreCollectionAsUser(`tenants/${shop.id}/customers`, admin.token, 150).catch(() => []),
+              fetchFirestoreCollectionAllAsUser(`tenants/${shop.id}/employees`, admin.token, 100, 250).catch(() => []),
+              fetchFirestoreCollectionAllAsUser(`tenants/${shop.id}/customers`, admin.token, 200, 500).catch(() => []),
             ]);
             return { shop, emps, custs };
           })
@@ -7846,27 +9049,32 @@ ${JSON.stringify(compactCustomers)}`;
           for (const e of emps) {
             if (e.isActive === false) continue;
             const empId = String(e.id || '').trim();
-            const rawPhone = String(e.phone || '').trim();
+            const empUid = String(e.userId || e.uid || empId).trim();
+            const empEmail = String(e.email || '').trim();
+            const linkedUser =
+              (empUid ? userByUid.get(empUid) : undefined) ||
+              (empEmail ? userByEmail.get(empEmail.toLowerCase()) : undefined);
+            const rawPhone = pickFirstPhone(e.phone, e.whatsappPhone, linkedUser?.phone, linkedUser?.phoneNumber);
             const phoneCheck = rawPhone ? normalizeAndValidatePhone(rawPhone) : null;
             staffMembers.push({
               key: `staff:${shop.id}:${empId}`,
-              name: String(e.fullName || e.name || e.email || 'Staff Member').trim(),
+              name: String(e.fullName || e.name || linkedUser?.displayName || empEmail || 'Staff Member').trim(),
               phone: rawPhone,
               normalizedPhone: phoneCheck?.valid ? phoneCheck.normalized : '',
-              email: String(e.email || '').trim(),
+              email: empEmail || String(linkedUser?.email || '').trim(),
               role: 'staff',
               tenantId: shop.id,
               tenantName: shop.name,
-              uid: String(e.userId || e.uid || '').trim(),
-              groupLabel: String(e.role || e.position || 'Staff').trim(),
+              uid: empUid,
+              groupLabel: String(e.customRoleName || e.role || e.position || 'Staff').trim(),
             });
           }
 
           for (const c of custs) {
             const custId = String(c.id || '').trim();
-            const rawPhone = String(c.phone || c.whatsappPhone || '').trim();
+            const rawPhone = pickFirstPhone(c.phone, c.whatsappPhone, c.altPhone, c.mobile);
             const phoneCheck = rawPhone ? normalizeAndValidatePhone(rawPhone) : null;
-            const groupLabel = String(c.customerGroup || c.category || c.segment || shop.name).trim();
+            const groupLabel = String(c.customerGroup || c.customerType || c.category || c.segment || shop.name).trim();
             customers.push({
               key: `cust:${shop.id}:${custId}`,
               name: String(c.fullName || c.name || 'Customer').trim(),
@@ -7899,6 +9107,11 @@ ${JSON.stringify(compactCustomers)}`;
         customers,
         allUsers,
         smsGateway,
+        meta: {
+          totalShopsIndexed: targetShops.length,
+          totalShopsInDatabase: shops.length,
+          fetchedAtIso: new Date().toISOString(),
+        },
       });
     } catch (err) {
       if (err instanceof AdminAuthError) {

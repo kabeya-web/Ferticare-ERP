@@ -30,9 +30,12 @@ export type StaffRole =
   | 'radiology_staff'
   | 'pharmacist'
   | 'pharmacy_assistant'
+  | 'salesperson'
   | 'cashier'
+  | 'inventory_manager'
   | 'inventory_clerk'
   | 'accountant'
+  | 'customer_service'
   | 'insurance_officer'
   | 'ward_manager'
   | 'custom';
@@ -363,9 +366,12 @@ export const STAFF_ROLE_LABELS: Record<StaffRole, string> = {
   radiology_staff: 'Radiology / Imaging Staff',
   pharmacist: 'Pharmacist',
   pharmacy_assistant: 'Pharmacy Assistant',
+  salesperson: 'Salesperson',
   cashier: 'Cashier / Billing Clerk',
+  inventory_manager: 'Inventory Manager',
   inventory_clerk: 'Inventory / Store Clerk',
   accountant: 'Accountant',
+  customer_service: 'Customer Service',
   insurance_officer: 'Insurance Claims Officer',
   ward_manager: 'Ward Manager',
   custom: 'Custom Role',
@@ -1300,7 +1306,26 @@ export interface TenantSettings {
   /** Supplement Shop automatic dosage reminder delivery mode (Mode A: automatic, Mode B: admin_approval). */
   dosageReminderMode?: 'admin_approval' | 'automatic';
   dosageDefaultLanguage?: 'sw' | 'en';
+  /** Individual Shop AI Business Knowledge & Training Instructions (strictly per-tenant). */
+  aiKnowledge?: ShopAiKnowledge;
   updatedAt: Timestamp | null;
+}
+
+export interface ShopAiKnowledge {
+  businessDescription: string;
+  productsAndCategories: string;
+  operatingProcedures: string;
+  customerServiceGuidelines: string;
+  pricingPolicies: string;
+  salesProcedures: string;
+  stockManagementProcedures: string;
+  staffResponsibilities: string;
+  faqs: string;
+  customInstructions: string;
+  preferredLanguage: 'en' | 'sw' | 'bilingual';
+  additionalInfo: string;
+  updatedAtIso?: string;
+  updatedByEmail?: string;
 }
 
 export interface PlatformSettings {

@@ -50,6 +50,7 @@ import {
   MoveToCustomerModal,
   type MoveToCustomerTarget,
 } from '../components/MoveToCustomerModal';
+import { AnimatedMoney } from '../components/AnimatedMoney';
 import { useLanguage } from '../contexts/LanguageContext';
 import { formatUserError } from '../lib/firebase';
 import {
@@ -1548,19 +1549,19 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
         </div>
       )}
 
-      {/* 6 Primary KPI Cards (Matches Reference Screenshot 3x2 Layout — with Skeleton Loader on Initial Load) */}
+      {/* 6 Primary KPI Cards (Matches Reference Screenshot 3x2 Layout — Static Clean Skeleton on Initial Load) */}
       {loading && sales.length === 0 && products.length === 0 && customers.length === 0 ? (
         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
           {Array.from({ length: 6 }).map((_, idx) => (
             <div
               key={idx}
-              className="rounded-2xl bg-white dark:bg-slate-900 border border-slate-200/80 dark:border-slate-800 p-6 animate-pulse space-y-3"
+              className="rounded-2xl bg-white dark:bg-slate-900 border border-slate-200/80 dark:border-slate-800 p-6 space-y-3"
             >
               <div className="flex items-center justify-between">
-                <div className="h-3 w-28 bg-slate-200 dark:bg-slate-700 rounded" />
+                <div className="h-3 w-28 bg-slate-100 dark:bg-slate-800 rounded" />
                 <div className="w-11 h-11 rounded-xl bg-slate-100 dark:bg-slate-800" />
               </div>
-              <div className="h-8 w-44 bg-slate-200 dark:bg-slate-700 rounded-lg" />
+              <div className="h-8 w-44 bg-slate-100 dark:bg-slate-800 rounded-lg" />
               <div className="h-3 w-36 bg-slate-100 dark:bg-slate-800 rounded" />
             </div>
           ))}
@@ -1578,7 +1579,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
             </div>
           </div>
           <div className="mt-2 text-[26px] sm:text-[28px] font-kpi-num font-extrabold tracking-tight text-white">
-            {formatMoney(kpis.totalSales, cur)}
+            <AnimatedMoney amount={kpis.totalSales} currency={cur} />
           </div>
           <div className="mt-3 text-[12.5px] text-sky-100/80">
             {kpis.salesCount} {kpis.salesCount === 1 ? 'transaction' : 'transactions'} in this period
@@ -1597,7 +1598,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
               </div>
             </div>
             <div className="mt-2 text-[26px] sm:text-[28px] font-kpi-num font-extrabold tracking-tight text-[#0F172A] dark:text-white">
-              {formatMoney(kpis.grossProfit, cur)}
+              <AnimatedMoney amount={kpis.grossProfit} currency={cur} />
             </div>
             <div className="mt-3 text-[12.5px] text-slate-500 dark:text-slate-400">
               Net after expenses:{' '}
@@ -1608,7 +1609,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                     : 'text-slate-600 dark:text-slate-300'
                 }`}
               >
-                {formatMoney(kpis.netAfterExpenses, cur)}
+                <AnimatedMoney amount={kpis.netAfterExpenses} currency={cur} />
               </span>
             </div>
           </div>
@@ -1645,7 +1646,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
             </div>
           </div>
           <div className="mt-2 text-[26px] sm:text-[28px] font-kpi-num font-extrabold tracking-tight text-[#0F172A] dark:text-white">
-            {formatMoney(kpis.outstandingDebts, cur)}
+            <AnimatedMoney amount={kpis.outstandingDebts} currency={cur} />
           </div>
           <div className="mt-3 text-[12.5px] text-slate-500 dark:text-slate-400">
             Owed by customers, not yet received
@@ -1663,7 +1664,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
             </div>
           </div>
           <div className="mt-2 text-[26px] sm:text-[28px] font-kpi-num font-extrabold tracking-tight text-[#0F172A] dark:text-white">
-            {formatMoney(kpis.paymentsReceived, cur)}
+            <AnimatedMoney amount={kpis.paymentsReceived} currency={cur} />
           </div>
           <div className="mt-3 text-[12.5px] text-slate-500 dark:text-slate-400">
             Cash &amp; transfers collected (sales + debt repayments)
@@ -1684,7 +1685,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
             </div>
           </div>
           <div className="mt-2 text-[26px] sm:text-[28px] font-kpi-num font-extrabold tracking-tight text-[#0F172A] dark:text-white">
-            {formatMoney(kpis.totalExpenses, cur)}
+            <AnimatedMoney amount={kpis.totalExpenses} currency={cur} />
           </div>
           <div className="mt-3 text-[12.5px] text-slate-500 dark:text-slate-400">
             {filteredExpenses.length} operating {filteredExpenses.length === 1 ? 'expense' : 'expenses'} in period
@@ -1706,7 +1707,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
               </div>
             </div>
             <div className="mt-2 text-[26px] sm:text-[28px] font-kpi-num font-extrabold tracking-tight text-[#0F172A] dark:text-white">
-              {formatMoney(kpis.availableStockValue, cur)}
+              <AnimatedMoney amount={kpis.availableStockValue} currency={cur} />
             </div>
             <div className="mt-3 text-[12.5px] text-slate-500 dark:text-slate-400">
               {kpis.totalUnits.toLocaleString()} units across {products.length} products

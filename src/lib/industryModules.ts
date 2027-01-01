@@ -397,12 +397,30 @@ export const ROLE_PERMISSION_PRESETS: Record<StaffRole, StaffPermissions> = {
     canManageCustomers: true,
     canManagePrescriptions: true,
   }),
+  salesperson: base({
+    canManageSales: true,
+    canManageOrders: true,
+    canManageCustomers: true,
+    canManageFollowUps: true,
+    // Explicitly NO buying prices, overall profit, reports, or expenses access
+    canViewReports: false,
+    canViewBuyingCosts: false,
+  }),
   cashier: base({
     canManageSales: true,
     canManageOrders: true,
     canManageCustomers: true,
     canManageDebts: true,
     canManageInsurance: true,
+  }),
+  inventory_manager: base({
+    canManageOrders: true,
+    canManageMarketplace: true,
+    canManageInventory: true,
+    canTransferStock: true,
+    canManageSuppliers: true,
+    canViewReports: false,
+    canViewBuyingCosts: false,
   }),
   inventory_clerk: base({
     canManageOrders: true,
@@ -418,6 +436,14 @@ export const ROLE_PERMISSION_PRESETS: Record<StaffRole, StaffPermissions> = {
     canViewReports: true,
     canViewAuditTrail: true,
     canManageInsurance: true,
+  }),
+  customer_service: base({
+    canManageCustomers: true,
+    canManageFollowUps: true,
+    canManageSms: true,
+    canManageOrders: true,
+    canViewReports: false,
+    canViewBuyingCosts: false,
   }),
   insurance_officer: base({
     canManagePatients: true,

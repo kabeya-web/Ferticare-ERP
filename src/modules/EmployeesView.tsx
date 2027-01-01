@@ -7,6 +7,11 @@ import {
   CheckCircle2,
   Copy,
   Edit3,
+  KeyRound,
+  Link2,
+  Mail,
+  MessageSquare,
+  Phone,
   Plus,
   RefreshCw,
   Shield,
@@ -20,12 +25,18 @@ import {
 } from 'lucide-react';
 import { ErpEmptyState, ErpPageHero, ErpStatCard } from '../components/ErpUi';
 import {
+  assignExistingUserToShop,
+  createStaffDirectly,
   createStaffInvite,
   deleteEmployee,
   isStaffInviteExpired,
   replaceStaffInvite,
   revokeStaffInvite,
+  sendStaffInviteSms,
+  triggerStaffPasswordReset,
   updateEmployeePermissions,
+  type AuthorizedShopSummary,
+  type DirectStaffCreateResult,
 } from '../lib/firestoreService';
 import { formatDateTime, formatMoney } from '../lib/format';
 import {
@@ -41,6 +52,7 @@ import {
 
 interface EmployeesViewProps {
   tenant: Tenant;
+  ownedShops?: AuthorizedShopSummary[];
   employees: Employee[];
   invites: StaffInvite[];
   sales: Sale[];
@@ -86,6 +98,7 @@ const ROLE_PRESETS: Record<StaffRole, StaffPermissions> = ROLE_PERMISSION_PRESET
 
 export function EmployeesView({
   tenant,
+  ownedShops = [],
   employees,
   invites,
   sales,
@@ -106,29 +119,58 @@ export function EmployeesView({
     return Array.from(new Set(list));
   }, [tenant.branches]);
 
-  // Invite Modal
+  const assignableShops = useMemo(() => {
+    const map = new Map<string, { id: string; name: string }>();
+    map.set(tenant.id, { id: tenant.id, name: tenant.name });
+    for (const s of ownedShops) {
+      if (s.shopStatus !== 'archived') {
+        map.set(s.tenantId, { id: s.tenantId, name: s.name });
+      }
+    }
+    return Array.from(map.values());
+  }, [tenant.id, tenant.name, ownedShops]);
+
+  // Unified Add Staff Modal (3 Onboarding Modes: Direct Account, Assign Existing User, Email/SMS Invite Link)
   const [showInviteModal, setShowInviteModal] = useState(false);
+  const [onboardMode, setOnboardMode] = useState<'direct' | 'existing' | 'invite'>('direct');
+  const [targetShopId, setTargetShopId] = useState<string>(tenant.id);
   const [invFullName, setInvFullName] = useState('');
+  const [invPhone, setInvPhone] = useState('');
   const [invEmail, setInvEmail] = useState('');
-  const [invRole, setInvRole] = useState<StaffRole>('pharmacist');
+  const [invJobTitle, setInvJobTitle] = useState('');
+  const [invRole, setInvRole] = useState<StaffRole>('salesperson');
   const [invBranchName, setInvBranchName] = useState('Main Shop');
   const [invExpiresAtDate, setInvExpiresAtDate] = useState(defaultExpiryDate);
-  const [invPerms, setInvPerms] = useState<StaffPermissions>({ ...ROLE_PRESETS.pharmacist });
+  const [invPerms, setInvPerms] = useState<StaffPermissions>({ ...ROLE_PRESETS.salesperson });
+  const [directTempPassword, setDirectTempPassword] = useState('');
+  const [directIsActive, setDirectIsActive] = useState(true);
+  const [directSendResetEmail, setDirectSendResetEmail] = useState(true);
+  const [directSendWelcomeSms, setDirectSendWelcomeSms] = useState(false);
+  const [directResult, setDirectResult] = useState<DirectStaffCreateResult | null>(null);
+  const [existingIdentifier, setExistingIdentifier] = useState('');
   const [createdInviteCode, setCreatedInviteCode] = useState<string | null>(null);
+  const [inviteSmsPhone, setInviteSmsPhone] = useState('');
+  const [sendingInviteSms, setSendingInviteSms] = useState(false);
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [inviteStatusFilter, setInviteStatusFilter] = useState<'all' | 'pending' | 'claimed' | 'expired' | 'revoked'>('all');
 
   // Edit Employee Modal
   const [editingEmp, setEditingEmp] = useState<Employee | null>(null);
   const [editFullName, setEditFullName] = useState('');
-  const [editRole, setEditRole] = useState<StaffRole>('pharmacist');
+  const [editRole, setEditRole] = useState<StaffRole>('salesperson');
   const [editBranchName, setEditBranchName] = useState('Main Shop');
   const [editActive, setEditActive] = useState(true);
-  const [editPerms, setEditPerms] = useState<StaffPermissions>({ ...ROLE_PRESETS.pharmacist });
+  const [editPerms, setEditPerms] = useState<StaffPermissions>({ ...ROLE_PRESETS.salesperson });
   const [confirmRemoveId, setConfirmRemoveId] = useState<string | null>(null);
+  const [resettingEmpId, setResettingEmpId] = useState<string | null>(null);
 
   const [saving, setSaving] = useState(false);
   const [banner, setBanner] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
+
+  const buildActivationLink = (code: string) => {
+    if (typeof window === 'undefined') return `/?invite=${encodeURIComponent(code)}`;
+    return `${window.location.origin}/?invite=${encodeURIComponent(code)}`;
+  };
 
   const maxStaff = tenant.maxStaffAccounts || 5;
   const activeStaffCount = employees.filter((e) => e.isActive).length;
@@ -213,6 +255,93 @@ export function EmployeesView({
     }
   };
 
+  const handleCreateDirectStaff = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!canWrite) return;
+    if (!invFullName.trim()) {
+      setBanner({ type: 'error', text: 'Please enter the staff member full name.' });
+      return;
+    }
+    if (!invPhone.trim() && !invEmail.trim()) {
+      setBanner({ type: 'error', text: 'Enter either a phone number or an email address for the staff member.' });
+      return;
+    }
+    setSaving(true);
+    setBanner(null);
+    setDirectResult(null);
+    try {
+      const res = await createStaffDirectly({
+        tenantId: targetShopId || tenant.id,
+        fullName: invFullName.trim(),
+        phone: invPhone.trim() || undefined,
+        email: invEmail.trim() || undefined,
+        jobTitle: invJobTitle.trim() || undefined,
+        branchName: invBranchName || 'Main Shop',
+        role: invRole,
+        isActive: directIsActive,
+        temporaryPassword: directTempPassword.trim() || undefined,
+        permissions: invPerms,
+        sendResetEmail: directSendResetEmail,
+        sendWelcomeSms: directSendWelcomeSms,
+      });
+      setDirectResult(res);
+      setInvFullName('');
+      setInvPhone('');
+      setInvEmail('');
+      setInvJobTitle('');
+      setDirectTempPassword('');
+      setBanner({ type: 'success', text: res.message });
+      await onRefresh();
+    } catch (err) {
+      setBanner({ type: 'error', text: err instanceof Error ? err.message : 'Failed to create staff account.' });
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleAssignExistingUser = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!canWrite) return;
+    if (!existingIdentifier.trim()) {
+      setBanner({ type: 'error', text: 'Enter the staff member phone number or registered email.' });
+      return;
+    }
+    setSaving(true);
+    setBanner(null);
+    try {
+      const res = await assignExistingUserToShop({
+        tenantId: targetShopId || tenant.id,
+        identifier: existingIdentifier.trim(),
+        fullName: invFullName.trim() || undefined,
+        jobTitle: invJobTitle.trim() || undefined,
+        branchName: invBranchName || 'Main Shop',
+        role: invRole,
+        permissions: invPerms,
+        ownedShopIds: assignableShops.map((s) => s.id),
+      });
+      if (!res.success && res.requiresActivationLink) {
+        setOnboardMode('invite');
+        if (existingIdentifier.includes('@')) {
+          setInvEmail(existingIdentifier.trim());
+        } else {
+          setInviteSmsPhone(existingIdentifier.trim());
+        }
+        setBanner({ type: 'error', text: res.message });
+        return;
+      }
+      setExistingIdentifier('');
+      setInvFullName('');
+      setInvJobTitle('');
+      setShowInviteModal(false);
+      setBanner({ type: 'success', text: res.message });
+      await onRefresh();
+    } catch (err) {
+      setBanner({ type: 'error', text: err instanceof Error ? err.message : 'Failed to assign existing user.' });
+    } finally {
+      setSaving(false);
+    }
+  };
+
   const handleCreateInvite = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!canWrite) return;
@@ -240,17 +369,74 @@ export function EmployeesView({
         permissions: invPerms,
       });
       setCreatedInviteCode(code);
+      if (inviteSmsPhone.trim()) {
+        try {
+          await sendStaffInviteSms({
+            tenantId: tenant.id,
+            phone: inviteSmsPhone.trim(),
+            staffName: invFullName.trim(),
+            inviteCode: code,
+            activationUrl: buildActivationLink(code),
+            roleLabel: STAFF_ROLE_LABELS[invRole] || invRole,
+          });
+          setBanner({
+            type: 'success',
+            text: `Activation link & SMS sent to ${inviteSmsPhone.trim()} (Code: ${code}).`,
+          });
+        } catch (smsErr) {
+          setBanner({
+            type: 'success',
+            text: `Invite link & code ${code} created! (SMS note: ${smsErr instanceof Error ? smsErr.message : 'SMS gateway not configured — copy the activation link below.'})`,
+          });
+        }
+      } else {
+        setBanner({
+          type: 'success',
+          text: `Activation link & invite code ${code} created! Share via Email, SMS, or copy the link below.`,
+        });
+      }
       setInvFullName('');
       setInvEmail('');
-      setBanner({
-        type: 'success',
-        text: `Invite code ${code} created! Share it with the staff member to register or sign in and join ${tenant.name}.`,
-      });
       await onRefresh();
     } catch (err) {
       setBanner({ type: 'error', text: err instanceof Error ? err.message : 'Failed to create invite.' });
     } finally {
       setSaving(false);
+    }
+  };
+
+  const handleSendInviteSmsLater = async (inv: StaffInvite, phoneInput: string) => {
+    if (!phoneInput.trim()) return;
+    setSendingInviteSms(true);
+    setBanner(null);
+    try {
+      const res = await sendStaffInviteSms({
+        tenantId: tenant.id,
+        phone: phoneInput.trim(),
+        staffName: inv.fullName,
+        inviteCode: inv.id,
+        activationUrl: buildActivationLink(inv.id),
+        roleLabel: STAFF_ROLE_LABELS[inv.role] || inv.role,
+      });
+      setBanner({ type: 'success', text: res.message });
+    } catch (err) {
+      setBanner({ type: 'error', text: err instanceof Error ? err.message : 'Failed to send SMS.' });
+    } finally {
+      setSendingInviteSms(false);
+    }
+  };
+
+  const handleTriggerPasswordReset = async (emp: Employee) => {
+    if (!canWrite) return;
+    setResettingEmpId(emp.id);
+    setBanner(null);
+    try {
+      const res = await triggerStaffPasswordReset(tenant.id, emp.id);
+      setBanner({ type: 'success', text: res.message });
+    } catch (err) {
+      setBanner({ type: 'error', text: err instanceof Error ? err.message : 'Password reset failed.' });
+    } finally {
+      setResettingEmpId(null);
     }
   };
 
@@ -353,7 +539,7 @@ export function EmployeesView({
       <ErpPageHero
         eyebrow="ACCESS & PERMISSIONS"
         title="Team Management"
-        subtitle="Manage staff invitations, 15 granular module permissions, and team activity records."
+        subtitle="Add staff directly, assign existing users across shops, send Email/SMS activation links, and enforce granular permissions."
         icon={<Users className="w-4 h-4 text-white" />}
         meta={
           <div className="font-mono-num">
@@ -362,19 +548,40 @@ export function EmployeesView({
         }
         actions={
           canWrite ? (
-            <button
-              type="button"
-              onClick={() => {
-                setCreatedInviteCode(null);
-                setInvRole('pharmacist');
-                setInvPerms({ ...ROLE_PRESETS.pharmacist });
-                setShowInviteModal(true);
-              }}
-              className="erp-btn-hero-primary"
-            >
-              <UserPlus className="w-4 h-4" />
-              Invite Staff
-            </button>
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                onClick={() => {
+                  setOnboardMode('direct');
+                  setTargetShopId(tenant.id);
+                  setDirectResult(null);
+                  setCreatedInviteCode(null);
+                  setInvRole('salesperson');
+                  setInvPerms({ ...ROLE_PRESETS.salesperson });
+                  setShowInviteModal(true);
+                }}
+                className="erp-btn-hero-primary"
+              >
+                <UserPlus className="w-4 h-4" />
+                Add Staff
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setOnboardMode('existing');
+                  setTargetShopId(tenant.id);
+                  setDirectResult(null);
+                  setCreatedInviteCode(null);
+                  setInvRole('salesperson');
+                  setInvPerms({ ...ROLE_PRESETS.salesperson });
+                  setShowInviteModal(true);
+                }}
+                className="erp-btn-hero-secondary"
+              >
+                <Users className="w-4 h-4" />
+                Assign Existing
+              </button>
+            </div>
           ) : undefined
         }
       />
@@ -506,10 +713,16 @@ export function EmployeesView({
                         <tr key={emp.id} className="hover:bg-slate-50/70 dark:hover:bg-slate-800/40">
                           <td className="py-3 px-3">
                             <div className="font-semibold text-slate-900 dark:text-white">{emp.fullName}</div>
-                            <div className="text-[11px] text-slate-500">{emp.email}</div>
+                            <div className="text-[11px] text-slate-500">
+                              {emp.email}
+                              {emp.phone ? ` · ${emp.phone}` : ''}
+                            </div>
                           </td>
                           <td className="py-3 px-3 text-xs font-semibold text-slate-700 dark:text-slate-300">
-                            {STAFF_ROLE_LABELS[emp.role] || emp.role}
+                            <div>{STAFF_ROLE_LABELS[emp.role] || emp.role}</div>
+                            {emp.customRoleName && (
+                              <div className="text-[10px] font-normal text-slate-500">{emp.customRoleName}</div>
+                            )}
                           </td>
                           <td className="py-3 px-3 text-xs text-slate-600 dark:text-slate-400">
                             <span className="font-mono-num font-bold text-[#132B67] dark:text-sky-300">
@@ -542,9 +755,18 @@ export function EmployeesView({
                                 </button>
                                 <button
                                   type="button"
+                                  disabled={resettingEmpId === emp.id}
+                                  onClick={() => handleTriggerPasswordReset(emp)}
+                                  title="Send password reset email"
+                                  className="p-1.5 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 rounded-lg"
+                                >
+                                  <KeyRound className="w-4 h-4" />
+                                </button>
+                                <button
+                                  type="button"
                                   disabled={saving}
                                   onClick={() => handleToggleSuspend(emp)}
-                                  title={emp.isActive ? 'Suspend access' : 'Reactivate access'}
+                                  title={emp.isActive ? 'Deactivate / suspend access' : 'Reactivate access'}
                                   className="p-1.5 text-amber-600 hover:bg-amber-50 dark:hover:bg-amber-950/40 rounded-lg"
                                 >
                                   {emp.isActive ? <UserMinus className="w-4 h-4" /> : <UserCheck className="w-4 h-4" />}
@@ -556,13 +778,13 @@ export function EmployeesView({
                                     onClick={() => handleRemoveEmployee(emp)}
                                     className="px-2.5 py-1 text-[11px] font-semibold text-white bg-rose-600 rounded-lg"
                                   >
-                                    Confirm Remove
+                                    Confirm Revoke
                                   </button>
                                 ) : (
                                   <button
                                     type="button"
                                     onClick={() => setConfirmRemoveId(emp.id)}
-                                    title="Remove staff access"
+                                    title="Revoke staff access"
                                     className="p-1.5 text-rose-600 hover:bg-rose-50 dark:hover:bg-rose-950/40 rounded-lg"
                                   >
                                     <Trash2 className="w-4 h-4" />
@@ -673,14 +895,28 @@ export function EmployeesView({
                       </div>
                       <div className="flex flex-wrap items-center gap-2">
                         {inv.effectiveStatus === 'pending' && (
-                          <button
-                            type="button"
-                            onClick={() => handleCopyCode(inv.id)}
-                            className="inline-flex items-center gap-1 px-3 py-1.5 font-semibold text-slate-700 dark:text-slate-200 bg-slate-100 dark:bg-slate-800 rounded-lg"
-                          >
-                            {copiedId === inv.id ? <Check className="w-3.5 h-3.5 text-emerald-600" /> : <Copy className="w-3.5 h-3.5" />}
-                            {copiedId === inv.id ? 'Copied' : 'Copy Code'}
-                          </button>
+                          <>
+                            <button
+                              type="button"
+                              onClick={() => handleCopyCode(buildActivationLink(inv.id))}
+                              className="inline-flex items-center gap-1 px-3 py-1.5 font-semibold text-[#132B67] dark:text-sky-300 bg-sky-50 dark:bg-sky-950/60 rounded-lg"
+                            >
+                              {copiedId === buildActivationLink(inv.id) ? (
+                                <Check className="w-3.5 h-3.5 text-emerald-600" />
+                              ) : (
+                                <Link2 className="w-3.5 h-3.5" />
+                              )}
+                              {copiedId === buildActivationLink(inv.id) ? 'Link Copied' : 'Copy Link'}
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => handleCopyCode(inv.id)}
+                              className="inline-flex items-center gap-1 px-3 py-1.5 font-semibold text-slate-700 dark:text-slate-200 bg-slate-100 dark:bg-slate-800 rounded-lg"
+                            >
+                              {copiedId === inv.id ? <Check className="w-3.5 h-3.5 text-emerald-600" /> : <Copy className="w-3.5 h-3.5" />}
+                              {copiedId === inv.id ? 'Copied' : 'Copy Code'}
+                            </button>
+                          </>
                         )}
                         {canWrite && inv.effectiveStatus !== 'claimed' && (
                           <button
@@ -762,90 +998,448 @@ export function EmployeesView({
         </div>
       )}
 
-      {/* Invite Staff Modal */}
+      {/* Unified Add / Onboard Staff Modal (3 Flexible Methods) */}
       {showInviteModal && (
         <div className="fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-4">
           <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-2xl w-full max-w-2xl max-h-[90vh] overflow-y-auto shadow-2xl animate-modal-in">
             <div className="flex items-center justify-between px-6 py-4 border-b border-slate-200 dark:border-slate-800">
-              <h3 className="text-base font-bold text-slate-900 dark:text-white">Invite Staff Member</h3>
+              <div>
+                <h3 className="text-base font-bold text-slate-900 dark:text-white">Add & Onboard Staff Member</h3>
+                <p className="text-[11px] text-slate-500 mt-0.5">
+                  Create a staff account directly, assign an existing FERTICARE user, or send an Email/SMS activation link.
+                </p>
+              </div>
               <button type="button" onClick={() => setShowInviteModal(false)} className="text-slate-400 hover:text-slate-700">
                 <X className="w-5 h-5" />
               </button>
             </div>
-            <form onSubmit={handleCreateInvite} className="p-6 space-y-4">
-              {createdInviteCode && (
+
+            {/* 3 Onboarding Mode Switcher */}
+            <div className="px-6 pt-4">
+              <div className="grid grid-cols-3 gap-1.5 p-1 rounded-xl bg-slate-100 dark:bg-slate-800 text-xs">
+                <button
+                  type="button"
+                  onClick={() => { setOnboardMode('direct'); setDirectResult(null); setCreatedInviteCode(null); }}
+                  className={`py-2 px-2.5 rounded-lg font-semibold transition ${
+                    onboardMode === 'direct'
+                      ? 'bg-[#132B67] text-white shadow-xs'
+                      : 'text-slate-600 dark:text-slate-300 hover:text-slate-900'
+                  }`}
+                >
+                  Add Staff Directly
+                </button>
+                <button
+                  type="button"
+                  onClick={() => { setOnboardMode('existing'); setDirectResult(null); setCreatedInviteCode(null); }}
+                  className={`py-2 px-2.5 rounded-lg font-semibold transition ${
+                    onboardMode === 'existing'
+                      ? 'bg-[#132B67] text-white shadow-xs'
+                      : 'text-slate-600 dark:text-slate-300 hover:text-slate-900'
+                  }`}
+                >
+                  Assign Existing User
+                </button>
+                <button
+                  type="button"
+                  onClick={() => { setOnboardMode('invite'); setDirectResult(null); setCreatedInviteCode(null); }}
+                  className={`py-2 px-2.5 rounded-lg font-semibold transition ${
+                    onboardMode === 'invite'
+                      ? 'bg-[#132B67] text-white shadow-xs'
+                      : 'text-slate-600 dark:text-slate-300 hover:text-slate-900'
+                  }`}
+                >
+                  Email / SMS Link
+                </button>
+              </div>
+            </div>
+
+            <form
+              onSubmit={
+                onboardMode === 'direct'
+                  ? handleCreateDirectStaff
+                  : onboardMode === 'existing'
+                    ? handleAssignExistingUser
+                    : handleCreateInvite
+              }
+              className="p-6 space-y-4"
+            >
+              {/* Direct Account Created One-Time Credentials Card */}
+              {directResult && (
                 <div className="p-4 rounded-xl bg-emerald-50 dark:bg-emerald-950/50 border border-emerald-200 dark:border-emerald-800 text-xs space-y-2">
-                  <div className="font-bold text-emerald-800 dark:text-emerald-200">
-                    Invitation Created! Share this code with your staff member:
+                  <div className="font-bold text-emerald-800 dark:text-emerald-200 flex items-center gap-1.5">
+                    <CheckCircle2 className="w-4 h-4" />
+                    Staff Account Created! Share these login credentials securely:
                   </div>
-                  <div className="flex items-center justify-between gap-2 bg-white dark:bg-slate-900 p-2.5 rounded-lg border border-emerald-200 dark:border-emerald-700">
-                    <span className="font-mono-num font-extrabold text-sm text-[#132B67] dark:text-sky-300">
-                      {createdInviteCode}
-                    </span>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 bg-white dark:bg-slate-900 p-3 rounded-lg border border-emerald-200 dark:border-emerald-700 font-mono-num">
+                    <div>
+                      <div className="text-[10px] uppercase text-slate-500 font-sans">Login Email / Phone</div>
+                      <div className="font-bold text-slate-900 dark:text-white break-all">
+                        {directResult.loginPhone || directResult.loginEmail}
+                      </div>
+                      {directResult.loginPhone && !directResult.loginEmail.endsWith('@ferticare-staff.local') && (
+                        <div className="text-[11px] text-slate-500">{directResult.loginEmail}</div>
+                      )}
+                    </div>
+                    <div>
+                      <div className="text-[10px] uppercase text-slate-500 font-sans">Temporary Password</div>
+                      <div className="font-bold text-[#132B67] dark:text-sky-300">{directResult.temporaryPassword}</div>
+                    </div>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-3 text-[11px] text-emerald-800 dark:text-emerald-300">
+                    {directResult.emailVerificationSent && <span>Verification email sent.</span>}
+                    {directResult.passwordResetEmailSent && <span>Password reset link emailed.</span>}
+                    {directResult.welcomeSmsSent && <span>Welcome SMS delivered via NextSMS.</span>}
+                    {directResult.welcomeSmsError && (
+                      <span className="text-amber-700 dark:text-amber-300">SMS note: {directResult.welcomeSmsError}</span>
+                    )}
                     <button
                       type="button"
-                      onClick={() => handleCopyCode(createdInviteCode)}
-                      className="px-3 py-1 text-xs font-semibold text-white bg-[#132B67] rounded-lg"
+                      onClick={() =>
+                        handleCopyCode(
+                          `FERTICARE ERP Staff Login\nShop: ${tenant.name}\nLogin: ${directResult.loginPhone || directResult.loginEmail}\nTemp Password: ${directResult.temporaryPassword}\nURL: ${window.location.origin}`
+                        )
+                      }
+                      className="ml-auto px-2.5 py-1 bg-[#132B67] text-white rounded-md font-semibold"
                     >
-                      {copiedId === createdInviteCode ? 'Copied!' : 'Copy'}
+                      Copy Credentials
                     </button>
                   </div>
                 </div>
               )}
 
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
-                <div>
-                  <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
-                    Full name *
-                  </label>
-                  <input
-                    type="text"
-                    required
-                    value={invFullName}
-                    onChange={(e) => setInvFullName(e.target.value)}
-                    placeholder="e.g. Neema Juma"
-                    className="w-full px-3 py-2 text-sm bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl"
-                  />
+              {/* Invite Activation Link Card */}
+              {createdInviteCode && (
+                <div className="p-4 rounded-xl bg-emerald-50 dark:bg-emerald-950/50 border border-emerald-200 dark:border-emerald-800 text-xs space-y-2.5">
+                  <div className="font-bold text-emerald-800 dark:text-emerald-200">
+                    Activation Link &amp; Invite Code Ready!
+                  </div>
+                  <div className="flex flex-wrap items-center justify-between gap-2 bg-white dark:bg-slate-900 p-2.5 rounded-lg border border-emerald-200 dark:border-emerald-700">
+                    <span className="font-mono-num text-[11px] text-[#132B67] dark:text-sky-300 break-all">
+                      {buildActivationLink(createdInviteCode)}
+                    </span>
+                    <div className="flex items-center gap-1.5 shrink-0">
+                      <button
+                        type="button"
+                        onClick={() => handleCopyCode(buildActivationLink(createdInviteCode))}
+                        className="px-2.5 py-1 text-xs font-semibold text-white bg-[#132B67] rounded-lg"
+                      >
+                        {copiedId === buildActivationLink(createdInviteCode) ? 'Copied Link!' : 'Copy Link'}
+                      </button>
+                      <a
+                        href={`mailto:${encodeURIComponent(invEmail || '')}?subject=${encodeURIComponent(
+                          `Invitation to join ${tenant.name} on FERTICARE ERP`
+                        )}&body=${encodeURIComponent(
+                          `Hello,\n\nYou have been invited to join ${tenant.name} on FERTICARE ERP.\n\nOpen this activation link: ${buildActivationLink(createdInviteCode)}\nInvite Code: ${createdInviteCode}\n`
+                        )}`}
+                        className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-semibold text-[#132B67] bg-sky-50 border border-sky-200 rounded-lg"
+                      >
+                        <Mail className="w-3.5 h-3.5" />
+                        Email
+                      </a>
+                    </div>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <input
+                      type="tel"
+                      value={inviteSmsPhone}
+                      onChange={(e) => setInviteSmsPhone(e.target.value)}
+                      placeholder="Send via SMS: 0712345678"
+                      className="flex-1 min-w-[160px] px-2.5 py-1.5 text-xs bg-white dark:bg-slate-900 border border-emerald-200 dark:border-emerald-700 rounded-lg"
+                    />
+                    <button
+                      type="button"
+                      disabled={sendingInviteSms || !inviteSmsPhone.trim()}
+                      onClick={() =>
+                        handleSendInviteSmsLater(
+                          { id: createdInviteCode, fullName: invFullName || 'Staff Member', role: invRole } as StaffInvite,
+                          inviteSmsPhone
+                        )
+                      }
+                      className="inline-flex items-center gap-1 px-3 py-1.5 text-xs font-semibold text-white bg-emerald-700 hover:bg-emerald-800 disabled:opacity-50 rounded-lg"
+                    >
+                      <MessageSquare className="w-3.5 h-3.5" />
+                      {sendingInviteSms ? 'Sending...' : 'Send SMS Link'}
+                    </button>
+                  </div>
                 </div>
-                <div>
-                  <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
-                    Staff email (optional — leave blank for code-only)
-                  </label>
-                  <input
-                    type="email"
-                    value={invEmail}
-                    onChange={(e) => setInvEmail(e.target.value)}
-                    placeholder="staff@email.com (optional)"
-                    className="w-full px-3 py-2 text-sm bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl"
-                  />
+              )}
+
+              {/* MODE 1: ADD STAFF DIRECTLY */}
+              {onboardMode === 'direct' && (
+                <div className="space-y-3.5">
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
+                    <div>
+                      <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                        Full Name *
+                      </label>
+                      <input
+                        type="text"
+                        required
+                        value={invFullName}
+                        onChange={(e) => setInvFullName(e.target.value)}
+                        placeholder="e.g. Neema Juma"
+                        className="w-full px-3 py-2 text-sm bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                        <span className="inline-flex items-center gap-1"><Phone className="w-3 h-3" /> Phone Number *</span>
+                      </label>
+                      <input
+                        type="tel"
+                        value={invPhone}
+                        onChange={(e) => setInvPhone(e.target.value)}
+                        placeholder="0712 345 678 or +255712345678"
+                        className="w-full px-3 py-2 text-sm font-mono-num bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                        Email Address (recommended for password reset)
+                      </label>
+                      <input
+                        type="email"
+                        value={invEmail}
+                        onChange={(e) => setInvEmail(e.target.value)}
+                        placeholder="staff@shop.com"
+                        className="w-full px-3 py-2 text-sm bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                        Job Title / Position
+                      </label>
+                      <input
+                        type="text"
+                        value={invJobTitle}
+                        onChange={(e) => setInvJobTitle(e.target.value)}
+                        placeholder="e.g. Senior Salesperson, Store Manager"
+                        className="w-full px-3 py-2 text-sm bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                        Assigned Shop
+                      </label>
+                      <select
+                        value={targetShopId}
+                        onChange={(e) => setTargetShopId(e.target.value)}
+                        className="w-full px-3 py-2 text-sm bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl"
+                      >
+                        {assignableShops.map((s) => (
+                          <option key={s.id} value={s.id}>{s.name}</option>
+                        ))}
+                      </select>
+                    </div>
+                    <div>
+                      <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                        Role Preset *
+                      </label>
+                      <select
+                        value={invRole}
+                        onChange={(e) => {
+                          const r = e.target.value as StaffRole;
+                          setInvRole(r);
+                          setInvPerms({ ...ROLE_PRESETS[r] });
+                        }}
+                        className="w-full px-3 py-2 text-sm bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl"
+                      >
+                        {(Object.keys(STAFF_ROLE_LABELS) as StaffRole[]).map((r) => (
+                          <option key={r} value={r}>{STAFF_ROLE_LABELS[r]}</option>
+                        ))}
+                      </select>
+                    </div>
+                    <div>
+                      <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                        Temporary Password (leave blank to auto-generate)
+                      </label>
+                      <input
+                        type="text"
+                        minLength={6}
+                        value={directTempPassword}
+                        onChange={(e) => setDirectTempPassword(e.target.value)}
+                        placeholder="Auto-generated strong password"
+                        className="w-full px-3 py-2 text-sm font-mono-num bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                        Account Status
+                      </label>
+                      <select
+                        value={directIsActive ? 'active' : 'inactive'}
+                        onChange={(e) => setDirectIsActive(e.target.value === 'active')}
+                        className="w-full px-3 py-2 text-sm bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl"
+                      >
+                        <option value="active">Active (Immediate Access)</option>
+                        <option value="inactive">Inactive (Activate Later)</option>
+                      </select>
+                    </div>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-4 text-xs text-slate-700 dark:text-slate-300">
+                    <label className="inline-flex items-center gap-2 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={directSendResetEmail}
+                        onChange={(e) => setDirectSendResetEmail(e.target.checked)}
+                        className="rounded text-[#132B67]"
+                      />
+                      Send password setup link to email
+                    </label>
+                    <label className="inline-flex items-center gap-2 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={directSendWelcomeSms}
+                        onChange={(e) => setDirectSendWelcomeSms(e.target.checked)}
+                        className="rounded text-[#132B67]"
+                      />
+                      Send login details via SMS (NextSMS)
+                    </label>
+                  </div>
                 </div>
-                <div>
-                  <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
-                    Role preset *
-                  </label>
-                  <select
-                    value={invRole}
-                    onChange={(e) => {
-                      const r = e.target.value as StaffRole;
-                      setInvRole(r);
-                      setInvPerms({ ...ROLE_PRESETS[r] });
-                    }}
-                    className="w-full px-3 py-2 text-sm bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl"
-                  >
-                    {(Object.keys(STAFF_ROLE_LABELS) as StaffRole[]).map((r) => (
-                      <option key={r} value={r}>
-                        {STAFF_ROLE_LABELS[r]}
-                      </option>
-                    ))}
-                  </select>
+              )}
+
+              {/* MODE 2: ASSIGN EXISTING REGISTERED USER */}
+              {onboardMode === 'existing' && (
+                <div className="space-y-3.5">
+                  <div className="p-3 rounded-xl bg-sky-50 dark:bg-sky-950/40 border border-sky-200 dark:border-sky-800 text-xs text-sky-900 dark:text-sky-200">
+                    Assign an existing registered FERTICARE user (e.g. a staff member from another shop or someone who already registered) directly to any of your shops without creating a duplicate account. They will automatically be able to switch between authorized shops.
+                  </div>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
+                    <div className="sm:col-span-2">
+                      <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                        Registered Phone Number or Email *
+                      </label>
+                      <input
+                        type="text"
+                        required
+                        value={existingIdentifier}
+                        onChange={(e) => setExistingIdentifier(e.target.value)}
+                        placeholder="e.g. 0712345678 or staff@email.com"
+                        className="w-full px-3 py-2 text-sm bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                        Assigned Shop *
+                      </label>
+                      <select
+                        value={targetShopId}
+                        onChange={(e) => setTargetShopId(e.target.value)}
+                        className="w-full px-3 py-2 text-sm bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl"
+                      >
+                        {assignableShops.map((s) => (
+                          <option key={s.id} value={s.id}>{s.name}</option>
+                        ))}
+                      </select>
+                    </div>
+                    <div>
+                      <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                        Role Preset *
+                      </label>
+                      <select
+                        value={invRole}
+                        onChange={(e) => {
+                          const r = e.target.value as StaffRole;
+                          setInvRole(r);
+                          setInvPerms({ ...ROLE_PRESETS[r] });
+                        }}
+                        className="w-full px-3 py-2 text-sm bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl"
+                      >
+                        {(Object.keys(STAFF_ROLE_LABELS) as StaffRole[]).map((r) => (
+                          <option key={r} value={r}>{STAFF_ROLE_LABELS[r]}</option>
+                        ))}
+                      </select>
+                    </div>
+                    <div>
+                      <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                        Display Name (optional override)
+                      </label>
+                      <input
+                        type="text"
+                        value={invFullName}
+                        onChange={(e) => setInvFullName(e.target.value)}
+                        placeholder="Leave blank to keep user's profile name"
+                        className="w-full px-3 py-2 text-sm bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                        Job Title (optional)
+                      </label>
+                      <input
+                        type="text"
+                        value={invJobTitle}
+                        onChange={(e) => setInvJobTitle(e.target.value)}
+                        placeholder="e.g. Branch Cashier"
+                        className="w-full px-3 py-2 text-sm bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl"
+                      />
+                    </div>
+                  </div>
                 </div>
-                <div className="grid grid-cols-2 gap-2.5">
+              )}
+
+              {/* MODE 3: EMAIL & SMS ACTIVATION LINK / INVITE CODE */}
+              {onboardMode === 'invite' && (
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
                   <div>
                     <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
-                      <span className="inline-flex items-center gap-1">
-                        <Building2 className="w-3 h-3" />
-                        Shop / Branch
-                      </span>
+                      Full Name *
+                    </label>
+                    <input
+                      type="text"
+                      required
+                      value={invFullName}
+                      onChange={(e) => setInvFullName(e.target.value)}
+                      placeholder="e.g. Neema Juma"
+                      className="w-full px-3 py-2 text-sm bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                      Staff Email (optional — restricts link to this email)
+                    </label>
+                    <input
+                      type="email"
+                      value={invEmail}
+                      onChange={(e) => setInvEmail(e.target.value)}
+                      placeholder="staff@email.com (optional)"
+                      className="w-full px-3 py-2 text-sm bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                      Send SMS Activation Link To (optional)
+                    </label>
+                    <input
+                      type="tel"
+                      value={inviteSmsPhone}
+                      onChange={(e) => setInviteSmsPhone(e.target.value)}
+                      placeholder="0712 345 678 (auto-sends SMS via NextSMS)"
+                      className="w-full px-3 py-2 text-sm font-mono-num bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                      Role Preset *
+                    </label>
+                    <select
+                      value={invRole}
+                      onChange={(e) => {
+                        const r = e.target.value as StaffRole;
+                        setInvRole(r);
+                        setInvPerms({ ...ROLE_PRESETS[r] });
+                      }}
+                      className="w-full px-3 py-2 text-sm bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl"
+                    >
+                      {(Object.keys(STAFF_ROLE_LABELS) as StaffRole[]).map((r) => (
+                        <option key={r} value={r}>{STAFF_ROLE_LABELS[r]}</option>
+                      ))}
+                    </select>
+                  </div>
+                  <div>
+                    <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                      <span className="inline-flex items-center gap-1"><Building2 className="w-3 h-3" /> Shop / Branch</span>
                     </label>
                     <select
                       value={invBranchName}
@@ -853,18 +1447,13 @@ export function EmployeesView({
                       className="w-full px-3 py-2 text-sm bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl"
                     >
                       {branchOptions.map((b) => (
-                        <option key={b} value={b}>
-                          {b}
-                        </option>
+                        <option key={b} value={b}>{b}</option>
                       ))}
                     </select>
                   </div>
                   <div>
                     <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
-                      <span className="inline-flex items-center gap-1">
-                        <Calendar className="w-3 h-3" />
-                        Expires on *
-                      </span>
+                      <span className="inline-flex items-center gap-1"><Calendar className="w-3 h-3" /> Expires on *</span>
                     </label>
                     <input
                       type="date"
@@ -876,11 +1465,11 @@ export function EmployeesView({
                     />
                   </div>
                 </div>
-              </div>
+              )}
 
               <div>
                 <div className="text-xs font-bold uppercase tracking-wider text-slate-500 mb-2">
-                  Granular Module Permissions (15 Controls)
+                  Granular Module Permissions (Buying Costs &amp; Overall Profit Remain Owner-Only)
                 </div>
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
                   {PERMISSION_META.map((perm) => (
@@ -920,7 +1509,13 @@ export function EmployeesView({
                   className="inline-flex items-center gap-1.5 px-5 py-2 text-xs font-semibold text-white bg-[#132B67] hover:bg-[#0F2557] rounded-xl"
                 >
                   <Plus className="w-3.5 h-3.5" />
-                  {saving ? 'Generating...' : 'Generate Invite Code'}
+                  {saving
+                    ? 'Processing...'
+                    : onboardMode === 'direct'
+                      ? 'Create Staff Account'
+                      : onboardMode === 'existing'
+                        ? 'Assign User to Shop'
+                        : 'Generate Activation Link'}
                 </button>
               </div>
             </form>

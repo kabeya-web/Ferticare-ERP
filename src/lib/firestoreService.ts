@@ -18,6 +18,7 @@ import {
 } from 'firebase/firestore';
 import { auth, db, handleFirestoreError, OperationType } from './firebase';
 import { safeFetchJson } from './apiClient';
+import { normalizeAndValidatePhone } from './communicationCenterEngine';
 import {
   clampNonNeg,
   clampStr,
@@ -628,6 +629,28 @@ export async function saveTenantSettings(
     }
     if (data.dosageDefaultLanguage === 'sw' || data.dosageDefaultLanguage === 'en') {
       payload.dosageDefaultLanguage = data.dosageDefaultLanguage;
+    }
+    if (data.aiKnowledge && typeof data.aiKnowledge === 'object') {
+      const k = data.aiKnowledge;
+      payload.aiKnowledge = {
+        businessDescription: clampStr(k.businessDescription || '', 1200),
+        productsAndCategories: clampStr(k.productsAndCategories || '', 1200),
+        operatingProcedures: clampStr(k.operatingProcedures || '', 1200),
+        customerServiceGuidelines: clampStr(k.customerServiceGuidelines || '', 1000),
+        pricingPolicies: clampStr(k.pricingPolicies || '', 1000),
+        salesProcedures: clampStr(k.salesProcedures || '', 1000),
+        stockManagementProcedures: clampStr(k.stockManagementProcedures || '', 1000),
+        staffResponsibilities: clampStr(k.staffResponsibilities || '', 1000),
+        faqs: clampStr(k.faqs || '', 1500),
+        customInstructions: clampStr(k.customInstructions || '', 1200),
+        preferredLanguage:
+          k.preferredLanguage === 'sw' || k.preferredLanguage === 'en' || k.preferredLanguage === 'bilingual'
+            ? k.preferredLanguage
+            : 'bilingual',
+        additionalInfo: clampStr(k.additionalInfo || '', 1200),
+        updatedAtIso: new Date().toISOString(),
+        updatedByEmail: clampStr(auth.currentUser?.email || k.updatedByEmail || '', 200),
+      };
     }
     await setDoc(doc(db, 'tenants', tenantId, 'settings', 'default'), payload, { merge: true });
   } catch (err) {
@@ -9650,29 +9673,249 @@ export interface AdminCommDirectoryResponse {
   };
 }
 
+async function loadAdminCommDirectoryFromFirestore(filterTenantId?: string): Promise<AdminCommDirectoryResponse> {
+  const [tenantsSnap, usersSnap, platSnap] = await Promise.all([
+    getDocs(collection(db, 'tenants')),
+    getDocs(collection(db, 'users')),
+    getDoc(doc(db, 'platformSettings', 'default')).catch(() => null),
+  ]);
+
+  const pickFirstPhone = (...candidates: unknown[]): string => {
+    for (const c of candidates) {
+      const s = String(c ?? '').trim();
+      if (s.length >= 7) return s;
+    }
+    return '';
+  };
+
+  const userByUid = new Map<string, Record<string, unknown>>();
+  const userByEmail = new Map<string, Record<string, unknown>>();
+  const rawUsers: Array<Record<string, unknown> & { id: string }> = usersSnap.docs.map((d) => {
+    const data = d.data() as Record<string, unknown>;
+    const uid = String(data.uid || d.id).trim();
+    const emailLower = String(data.email || '').trim().toLowerCase();
+    const rec = { ...data, id: d.id };
+    if (uid) userByUid.set(uid, rec);
+    if (emailLower) userByEmail.set(emailLower, rec);
+    return rec;
+  });
+
+  const tenantNameMap = new Map<string, string>();
+  const shops: AdminCommDirectoryResponse['shops'] = tenantsSnap.docs
+    .map((d) => {
+      const t = d.data() as Record<string, unknown>;
+      const id = d.id;
+      const name = String(t.name || 'Unnamed Shop').trim();
+      tenantNameMap.set(id, name);
+      return {
+        id,
+        name,
+        ownerId: String(t.ownerId || '').trim(),
+        ownerName: String(t.ownerName || '').trim(),
+        phone: pickFirstPhone(t.phone, t.whatsappPhone, t.ownerPhone),
+        email: String(t.email || '').trim(),
+        region: String(t.region || '').trim(),
+        district: String(t.district || '').trim(),
+        subscriptionStatus: String(t.subscriptionStatus || 'trial'),
+        businessType: String(t.businessType || 'pharmacy'),
+      };
+    })
+    .filter((s) => Boolean(s.id));
+
+  const shopOwners: PlatformCommRecipient[] = [];
+  for (const s of shops) {
+    if (filterTenantId && s.id !== filterTenantId) continue;
+    const ownerUser =
+      (s.ownerId ? userByUid.get(s.ownerId) : undefined) ||
+      (s.email ? userByEmail.get(s.email.toLowerCase()) : undefined);
+    const rawPhone = pickFirstPhone(ownerUser?.phone, ownerUser?.phoneNumber, s.phone);
+    const check = rawPhone ? normalizeAndValidatePhone(rawPhone) : null;
+    const ownerEmail = String(ownerUser?.email || s.email || '').trim();
+    const ownerName = String(ownerUser?.displayName || ownerUser?.fullName || s.ownerName || s.name).trim();
+    shopOwners.push({
+      key: `owner:${s.id}:${s.ownerId || ownerEmail || rawPhone || s.name}`,
+      name: ownerName,
+      phone: rawPhone,
+      normalizedPhone: check?.valid ? check.normalized : '',
+      email: ownerEmail,
+      role: 'shop_owner',
+      tenantId: s.id,
+      tenantName: s.name,
+      uid: s.ownerId || String(ownerUser?.uid || ownerUser?.id || ''),
+      groupLabel: [s.region, s.district].filter(Boolean).join(' · ') || s.businessType || 'Shop Owner',
+    });
+  }
+
+  const allUsers: PlatformCommRecipient[] = [];
+  for (const u of rawUsers) {
+    const uid = String(u.uid || u.id).trim();
+    const tid = String(u.tenantId || '').trim();
+    const authIds = Array.isArray(u.authorizedTenantIds)
+      ? u.authorizedTenantIds.map((x) => String(x || '').trim()).filter(Boolean)
+      : [];
+    if (filterTenantId && tid !== filterTenantId && !authIds.includes(filterTenantId)) continue;
+    const matchingShop = tid ? shops.find((s) => s.id === tid) : shops.find((s) => s.ownerId === uid);
+    const rawPhone = pickFirstPhone(u.phone, u.phoneNumber, matchingShop?.phone);
+    const check = rawPhone ? normalizeAndValidatePhone(rawPhone) : null;
+    const roleRaw = String(u.role || 'user').trim();
+    const mappedRole: PlatformCommRecipient['role'] =
+      roleRaw === 'shop_owner'
+        ? 'shop_owner'
+        : roleRaw === 'shop_staff'
+          ? 'staff'
+          : roleRaw === 'customer'
+            ? 'customer'
+            : 'user';
+    const effectiveTid = tid || matchingShop?.id || '';
+    allUsers.push({
+      key: `user:${uid}`,
+      name: String(u.displayName || u.fullName || u.email || 'Registered User').trim(),
+      phone: rawPhone,
+      normalizedPhone: check?.valid ? check.normalized : '',
+      email: String(u.email || '').trim(),
+      role: mappedRole,
+      tenantId: effectiveTid,
+      tenantName: effectiveTid ? tenantNameMap.get(effectiveTid) || effectiveTid : 'Platform User',
+      uid,
+      groupLabel: roleRaw,
+    });
+  }
+
+  const targetShops = filterTenantId ? shops.filter((s) => s.id === filterTenantId) : shops.slice(0, 120);
+  const staffMembers: PlatformCommRecipient[] = [];
+  const customers: PlatformCommRecipient[] = [];
+
+  for (let i = 0; i < targetShops.length; i += 8) {
+    const batch = targetShops.slice(i, i + 8);
+    const batchResults = await Promise.all(
+      batch.map(async (shop) => {
+        const [empsSnap, custsSnap] = await Promise.all([
+          getDocs(collection(db, 'tenants', shop.id, 'employees')).catch(() => null),
+          getDocs(collection(db, 'tenants', shop.id, 'customers')).catch(() => null),
+        ]);
+        return { shop, empsSnap, custsSnap };
+      })
+    );
+
+    for (const { shop, empsSnap, custsSnap } of batchResults) {
+      if (empsSnap) {
+        for (const d of empsSnap.docs) {
+          const e = d.data() as Record<string, unknown>;
+          if (e.isActive === false) continue;
+          const empUid = String(e.userId || e.uid || d.id).trim();
+          const empEmail = String(e.email || '').trim();
+          const linkedUser =
+            (empUid ? userByUid.get(empUid) : undefined) ||
+            (empEmail ? userByEmail.get(empEmail.toLowerCase()) : undefined);
+          const rawPhone = pickFirstPhone(e.phone, e.whatsappPhone, linkedUser?.phone, linkedUser?.phoneNumber);
+          const check = rawPhone ? normalizeAndValidatePhone(rawPhone) : null;
+          staffMembers.push({
+            key: `staff:${shop.id}:${d.id}`,
+            name: String(e.fullName || e.name || linkedUser?.displayName || empEmail || 'Staff Member').trim(),
+            phone: rawPhone,
+            normalizedPhone: check?.valid ? check.normalized : '',
+            email: empEmail || String(linkedUser?.email || '').trim(),
+            role: 'staff',
+            tenantId: shop.id,
+            tenantName: shop.name,
+            uid: empUid,
+            groupLabel: String(e.customRoleName || e.role || e.position || 'Staff').trim(),
+          });
+        }
+      }
+
+      if (custsSnap) {
+        for (const d of custsSnap.docs) {
+          const c = d.data() as Record<string, unknown>;
+          const rawPhone = pickFirstPhone(c.phone, c.whatsappPhone, c.altPhone, c.mobile);
+          const check = rawPhone ? normalizeAndValidatePhone(rawPhone) : null;
+          const groupLabel = String(c.customerGroup || c.customerType || c.category || c.segment || shop.name).trim();
+          customers.push({
+            key: `cust:${shop.id}:${d.id}`,
+            name: String(c.fullName || c.name || 'Customer').trim(),
+            phone: rawPhone,
+            normalizedPhone: check?.valid ? check.normalized : '',
+            email: String(c.email || '').trim(),
+            role: 'customer',
+            tenantId: shop.id,
+            tenantName: shop.name,
+            uid: '',
+            groupLabel,
+          });
+        }
+      }
+    }
+  }
+
+  const platData = platSnap?.exists() ? (platSnap.data() as Record<string, unknown>) : null;
+  return {
+    shops,
+    shopOwners,
+    staffMembers,
+    customers,
+    allUsers,
+    smsGateway: {
+      configured: Boolean(platData?.platformSmsHasToken),
+      enabled: Boolean(platData?.platformSmsEnabled),
+      senderId: String(platData?.platformSmsSenderId || '').trim(),
+      balance: String(platData?.platformSmsBalance || '').trim(),
+    },
+  };
+}
+
 export async function fetchAdminCommDirectory(tenantId?: string): Promise<AdminCommDirectoryResponse> {
   const user = auth.currentUser;
   if (!user) throw new Error('Not signed in');
   const idToken = await user.getIdToken();
   const qs = tenantId ? `?tenantId=${encodeURIComponent(tenantId)}` : '';
-  const res = await safeFetchJson<AdminCommDirectoryResponse & { success?: boolean; error?: string }>(
-    `/api/admin/communication/recipients${qs}`,
-    {
-      method: 'GET',
-      headers: { Authorization: `Bearer ${idToken}` },
+  let apiResult: AdminCommDirectoryResponse | null = null;
+  let apiError = '';
+
+  try {
+    const res = await safeFetchJson<AdminCommDirectoryResponse & { success?: boolean; error?: string }>(
+      `/api/admin/communication/recipients${qs}`,
+      {
+        method: 'GET',
+        headers: { Authorization: `Bearer ${idToken}` },
+      }
+    );
+    if (res.ok && res.data?.success) {
+      apiResult = {
+        shops: res.data.shops || [],
+        shopOwners: res.data.shopOwners || [],
+        staffMembers: res.data.staffMembers || [],
+        customers: res.data.customers || [],
+        allUsers: res.data.allUsers || [],
+        smsGateway: res.data.smsGateway || { configured: false, enabled: false, senderId: '', balance: '' },
+      };
+      // If API returned real records, return immediately
+      if (
+        apiResult.shops.length > 0 ||
+        apiResult.allUsers.length > 0 ||
+        apiResult.customers.length > 0 ||
+        apiResult.staffMembers.length > 0
+      ) {
+        return apiResult;
+      }
+    } else {
+      apiError = res.error || 'Backend recipients endpoint unavailable.';
     }
-  );
-  if (!res.ok || !res.data?.success) {
-    throw new Error(res.error || 'Failed to load platform recipients directory.');
+  } catch (err) {
+    apiError = err instanceof Error ? err.message : 'Backend recipients request failed.';
   }
-  return {
-    shops: res.data.shops || [],
-    shopOwners: res.data.shopOwners || [],
-    staffMembers: res.data.staffMembers || [],
-    customers: res.data.customers || [],
-    allUsers: res.data.allUsers || [],
-    smsGateway: res.data.smsGateway || { configured: false, enabled: false, senderId: '', balance: '' },
-  };
+
+  // Fallback directly to authenticated Super Admin Firestore SDK collections so real records always load
+  try {
+    const direct = await loadAdminCommDirectoryFromFirestore(tenantId);
+    if (apiResult?.smsGateway?.configured && !direct.smsGateway.configured) {
+      direct.smsGateway = apiResult.smsGateway;
+    }
+    return direct;
+  } catch (directErr) {
+    if (apiResult) return apiResult;
+    const detail = directErr instanceof Error ? directErr.message : '';
+    throw new Error(apiError || detail || 'Failed to load platform recipients directory.');
+  }
 }
 
 export interface AdminCommBroadcastResult {
@@ -9800,6 +10043,168 @@ export async function listPlatformCommLogs(maxRows = 100): Promise<PlatformCommL
     handleFirestoreError(err, OperationType.LIST, path);
   }
 }
+
+export interface DirectStaffCreateResult {
+  success: boolean;
+  employeeUid: string;
+  loginEmail: string;
+  loginPhone: string;
+  temporaryPassword: string;
+  emailVerificationSent: boolean;
+  passwordResetEmailSent: boolean;
+  welcomeSmsSent: boolean;
+  welcomeSmsError?: string;
+  message: string;
+}
+
+export async function createStaffDirectly(params: {
+  tenantId: string;
+  fullName: string;
+  phone?: string;
+  email?: string;
+  jobTitle?: string;
+  branchName?: string;
+  role: StaffRole;
+  isActive: boolean;
+  temporaryPassword?: string;
+  permissions: StaffPermissions;
+  sendResetEmail?: boolean;
+  sendWelcomeSms?: boolean;
+}): Promise<DirectStaffCreateResult> {
+  const user = auth.currentUser;
+  if (!user) throw new Error('Not signed in');
+  const idToken = await user.getIdToken();
+  const res = await safeFetchJson<DirectStaffCreateResult & { error?: string }>(
+    '/api/team/create-staff-direct',
+    {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${idToken}`,
+      },
+      body: JSON.stringify(params),
+    }
+  );
+  if (!res.ok || !res.data?.success) {
+    throw new Error(res.error || 'Failed to create staff account.');
+  }
+  return res.data;
+}
+
+export async function assignExistingUserToShop(params: {
+  tenantId: string;
+  identifier: string;
+  fullName?: string;
+  jobTitle?: string;
+  branchName?: string;
+  role: StaffRole;
+  permissions: StaffPermissions;
+  ownedShopIds?: string[];
+}): Promise<{
+  success: boolean;
+  employeeUid?: string;
+  email?: string;
+  fullName?: string;
+  message: string;
+  requiresActivationLink?: boolean;
+}> {
+  const user = auth.currentUser;
+  if (!user) throw new Error('Not signed in');
+  const idToken = await user.getIdToken();
+  const res = await safeFetchJson<{
+    success?: boolean;
+    employeeUid?: string;
+    email?: string;
+    fullName?: string;
+    message?: string;
+    requiresActivationLink?: boolean;
+    error?: string;
+  }>('/api/team/assign-existing-user', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${idToken}`,
+    },
+    body: JSON.stringify(params),
+  });
+  if (!res.ok || !res.data?.success) {
+    if (res.data?.requiresActivationLink) {
+      return {
+        success: false,
+        requiresActivationLink: true,
+        message: res.error || 'User not located directly. Send an Email/SMS activation link instead.',
+      };
+    }
+    throw new Error(res.error || 'Failed to assign existing user.');
+  }
+  return {
+    success: true,
+    employeeUid: res.data.employeeUid,
+    email: res.data.email,
+    fullName: res.data.fullName,
+    message: res.data.message || 'Existing user assigned to shop.',
+  };
+}
+
+export async function sendStaffInviteSms(params: {
+  tenantId: string;
+  phone: string;
+  staffName: string;
+  inviteCode: string;
+  activationUrl: string;
+  roleLabel: string;
+}): Promise<{ success: boolean; sentTo: string; message: string }> {
+  const user = auth.currentUser;
+  if (!user) throw new Error('Not signed in');
+  const idToken = await user.getIdToken();
+  const res = await safeFetchJson<{ success?: boolean; sentTo?: string; message?: string; error?: string }>(
+    '/api/team/send-invite-sms',
+    {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${idToken}`,
+      },
+      body: JSON.stringify(params),
+    }
+  );
+  if (!res.ok || !res.data?.success) {
+    throw new Error(res.error || 'Failed to send SMS invitation.');
+  }
+  return {
+    success: true,
+    sentTo: res.data.sentTo || params.phone,
+    message: res.data.message || 'SMS invitation sent.',
+  };
+}
+
+export async function triggerStaffPasswordReset(
+  tenantId: string,
+  employeeId: string
+): Promise<{ success: boolean; message: string }> {
+  const user = auth.currentUser;
+  if (!user) throw new Error('Not signed in');
+  const idToken = await user.getIdToken();
+  const res = await safeFetchJson<{ success?: boolean; message?: string; error?: string }>(
+    '/api/team/reset-staff-password',
+    {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${idToken}`,
+      },
+      body: JSON.stringify({ tenantId, employeeId }),
+    }
+  );
+  if (!res.ok || !res.data?.success) {
+    throw new Error(res.error || 'Failed to trigger password reset.');
+  }
+  return {
+    success: true,
+    message: res.data.message || 'Password reset email sent.',
+  };
+}
+
 
 
 
