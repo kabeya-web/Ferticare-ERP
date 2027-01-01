@@ -705,17 +705,20 @@ export default function App() {
         Boolean(pharmacyPermsForFetch?.viewFinancialReports);
       const canReadProductCosts =
         canViewAdminFinancials ||
+        Boolean(permissions.canViewBuyingCosts) ||
         Boolean(pharmacyPermsForFetch?.viewPurchaseCosts) ||
         Boolean(pharmacyPermsForFetch?.viewFinancialPurchaseCosts) ||
         Boolean(pharmacyPermsForFetch?.viewProfit) ||
         Boolean(pharmacyPermsForFetch?.viewProfitReports);
       const canReadSaleFinancials =
         canViewAdminFinancials ||
+        Boolean(permissions.canViewBuyingCosts) ||
         Boolean(pharmacyPermsForFetch?.viewProfit) ||
         Boolean(pharmacyPermsForFetch?.viewProfitReports) ||
         Boolean(pharmacyPermsForFetch?.viewFinancialReports);
       const canReadEmployees =
         canViewAdminFinancials ||
+        Boolean(permissions.canManageTeam) ||
         Boolean(pharmacyPermsForFetch?.viewEmployees) ||
         Boolean(pharmacyPermsForFetch?.managePermissions) ||
         Boolean(pharmacyPermsForFetch?.approveSales) ||
@@ -947,7 +950,7 @@ export default function App() {
       lastSyncWatermarkRef.current = Date.now();
       setLoadingTenantData(false);
     }
-  }, [tenant, firebaseUser, canViewAdminFinancials, isTenantOwner, employeeRecord, settings?.pharmacyCustomRoles, permissions.canManageSavings, permissions.canManageSuppliers, permissions.canViewAuditTrail]);
+  }, [tenant, firebaseUser, canViewAdminFinancials, isTenantOwner, employeeRecord, settings?.pharmacyCustomRoles, permissions.canManageSavings, permissions.canManageSuppliers, permissions.canViewAuditTrail, permissions.canViewBuyingCosts, permissions.canManageTeam]);
 
   const lastSyncWatermarkRef = useRef<number>(0);
   const silentSyncInFlightRef = useRef<boolean>(false);

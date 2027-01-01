@@ -4434,8 +4434,11 @@ export async function switchUserActiveTenant(
   const user = auth.currentUser;
   if (!user) throw new Error('Not signed in');
   const merged = Array.from(new Set([targetTenantId, ...existingAuthorizedIds])).slice(0, 50);
+  const existingSnap = await getDoc(doc(db, 'users', user.uid)).catch(() => null);
+  const existingRole = existingSnap?.exists() ? existingSnap.data()?.role : undefined;
+  const preservedRole = existingRole === 'super_admin' ? 'super_admin' : accessRole;
   await updateDoc(doc(db, 'users', user.uid), {
-    role: accessRole,
+    role: preservedRole,
     tenantId: targetTenantId,
     authorizedTenantIds: merged,
     updatedAt: serverTimestamp(),

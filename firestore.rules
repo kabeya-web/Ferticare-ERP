@@ -81,27 +81,29 @@ service cloud.firestore {
       return emp.get('isActive', false) == true && emp.get(permField, false) == true;
     }
 
-    function empHasPharmacyAny(emp, k1, k2, k3) {
-      return emp.get('isActive', false) == true
-        && ('pharmacyPermissions' in emp)
-        && emp.pharmacyPermissions is map
-        && (emp.pharmacyPermissions.get(k1, false) == true
-            || (k2 != '' && emp.pharmacyPermissions.get(k2, false) == true)
-            || (k3 != '' && emp.pharmacyPermissions.get(k3, false) == true));
+    function empHasScoped(emp, sPerm, k1, k2, k3, k4) {
+      return emp.get('isActive', false) == true && (
+        (sPerm != '' && emp.get(sPerm, false) == true)
+        || (('pharmacyPermissions' in emp) && emp.pharmacyPermissions is map
+            && (emp.pharmacyPermissions.get(k1, false) == true
+                || (k2 != '' && emp.pharmacyPermissions.get(k2, false) == true)
+                || (k3 != '' && emp.pharmacyPermissions.get(k3, false) == true)
+                || (k4 != '' && emp.pharmacyPermissions.get(k4, false) == true)))
+      );
     }
 
-    function hasPharmacyPermAny(tenantId, k1, k2, k3) {
+    function canReadScoped(tenantId, sPerm, k1, k2, k3, k4) {
       return isVerified()
         && (isAdminUid()
             || (exists(/databases/$(database)/documents/tenants/$(tenantId))
                 && (get(/databases/$(database)/documents/tenants/$(tenantId)).data.get('ownerId', '') == request.auth.uid
                     || (exists(/databases/$(database)/documents/tenants/$(tenantId)/employees/$(request.auth.uid))
-                        && empHasPharmacyAny(get(/databases/$(database)/documents/tenants/$(tenantId)/employees/$(request.auth.uid)).data, k1, k2, k3)))));
+                        && empHasScoped(get(/databases/$(database)/documents/tenants/$(tenantId)/employees/$(request.auth.uid)).data, sPerm, k1, k2, k3, k4)))));
     }
 
     function hasPharmacyStaffPerm(tenantId, k1, k2) {
       return exists(/databases/$(database)/documents/tenants/$(tenantId)/employees/$(request.auth.uid))
-        && empHasPharmacyAny(get(/databases/$(database)/documents/tenants/$(tenantId)/employees/$(request.auth.uid)).data, k1, k2, '');
+        && empHasScoped(get(/databases/$(database)/documents/tenants/$(tenantId)/employees/$(request.auth.uid)).data, '', k1, k2, '', '');
     }
 
     function hasStaffPermission(tenantId, permField) {
@@ -167,6 +169,14 @@ service cloud.firestore {
 
     function canAdminDelete(tenantId, docId) {
       return isAdmin() && isValidId(tenantId) && isValidId(docId);
+    }
+
+    function okTid(t, id) {
+      return isVerified() && isValidId(t) && isValidId(id);
+    }
+
+    function isNowCreate() {
+      return incoming().createdAt == request.time && incoming().updatedAt == request.time;
     }
 
     function canOwnerDelete(tenantId, docId) {
@@ -271,7 +281,8 @@ service cloud.firestore {
             isOwnerUid(userId)
             && isValidId(incoming().tenantId)
             && (
-              (incoming().role == 'shop_owner' && isTenantOwner(incoming().tenantId))
+              (incoming().role == existing().role && (isTenantOwner(incoming().tenantId) || isActiveEmployee(incoming().tenantId) || isAdmin()))
+              || (incoming().role == 'shop_owner' && isTenantOwner(incoming().tenantId))
               || (incoming().role == 'shop_staff' && (isActiveEmployee(incoming().tenantId) || isActiveEmployeeAfter(incoming().tenantId)))
             )
             && chg.hasOnly(['role', 'tenantId', 'authorizedTenantIds', 'updatedAt'])
@@ -283,7 +294,10 @@ service cloud.firestore {
             && nextT.size() == prevT.size() + 1
             && nextT.hasAll(prevT)
             && isTenantOwnerUid(nextT[nextT.size() - 1])
-            && exists(/databases/$(database)/documents/tenants/$(nextT[nextT.size() - 1])/employees/$(userId))
+            && (
+              exists(/databases/$(database)/documents/tenants/$(nextT[nextT.size() - 1])/employees/$(userId))
+              || existsAfter(/databases/$(database)/documents/tenants/$(nextT[nextT.size() - 1])/employees/$(userId))
+            )
           )
         );
     }
@@ -2425,10 +2439,10 @@ service cloud.firestore {
         && isNonNegNumber(data.failedCount)
         && isNonNegNumber(data.pendingCount)
         && isNonNegNumber(data.estimatedSmsSegments)
-        && isOptNonNegNumber(data, 'acceptedCount')
-        && isOptNonNegNumber(data, 'rejectedCount')
-        && isOptNonNegNumber(data, 'inAppDeliveredCount')
-        && isOptNonNegNumber(data, 'retryCount')
+        && isOptNonNeg(data, 'acceptedCount')
+        && isOptNonNeg(data, 'rejectedCount')
+        && isOptNonNeg(data, 'inAppDeliveredCount')
+        && isOptNonNeg(data, 'retryCount')
         && isOptString(data, 'idempotencyKey', 96)
         && data.status in ['sent', 'accepted', 'delivered', 'partial', 'failed', 'pending']
         && isValidId(data.senderUid)
@@ -2737,15 +2751,13 @@ service cloud.firestore {
       // 5a. Employees
       match /employees/{employeeId} {
         allow get: if isValidId(tenantId) && isValidId(employeeId)
-          && (isOwnerUid(employeeId) || hasPharmacyPermAny(tenantId, 'viewEmployees', '', ''));
-        allow list: if isValidId(tenantId) && hasPharmacyPermAny(tenantId, 'viewEmployees', '', '');
-        allow create: if isVerified()
-          && isValidId(tenantId)
-          && isValidId(employeeId)
+          && (isOwnerUid(employeeId) || canReadScoped(tenantId, 'canManageTeam', 'viewEmployees', 'managePermissions', 'approveSales', 'accessPos'));
+        allow list: if isValidId(tenantId)
+          && canReadScoped(tenantId, 'canManageTeam', 'viewEmployees', 'managePermissions', 'approveSales', 'accessPos');
+        allow create: if okTid(tenantId, employeeId)
           && isValidEmployee(incoming(), tenantId)
           && incoming().userId == employeeId
-          && incoming().createdAt == request.time
-          && incoming().updatedAt == request.time
+          && isNowCreate()
           && (
             isAdmin()
             || (isTenantOwner(tenantId) && hasActiveSubscription(tenantId))
@@ -2765,30 +2777,23 @@ service cloud.firestore {
       // 5b. Internal Products (STRICTLY tenant members & Super Admin — NEVER public customers!)
       match /products/{productId} {
         allow read: if isValidId(tenantId) && canTenantRead(tenantId);
-        allow create: if isVerified()
-          && isValidId(tenantId)
-          && isValidId(productId)
+        allow create: if okTid(tenantId, productId)
           && incoming().tenantId == tenantId
           && incoming().createdBy == request.auth.uid
-          && incoming().createdAt == request.time
-          && incoming().updatedAt == request.time
+          && isNowCreate()
           && (incoming().purchasePrice == 0 || isTenantOwner(tenantId) || isAdminUid())
           && canTenantWrite1(tenantId, 'canManageInventory')
           && isValidProduct(incoming(), tenantId);
         allow update: if canUpdateProductDoc(tenantId, productId);
-        allow delete: if isVerified()
-          && isValidId(tenantId)
-          && isValidId(productId)
+        allow delete: if okTid(tenantId, productId)
           && canTenantWrite1(tenantId, 'canManageInventory');
       }
 
       // 5b-ii. Product Buying Costs (Owner, Super Admin, or explicitly authorized Pharmacy staff)
       match /productCosts/{productId} {
         allow read: if isValidId(tenantId)
-          && hasPharmacyPermAny(tenantId, 'viewPurchaseCosts', 'viewFinancialPurchaseCosts', '');
-        allow create, update: if isVerified()
-          && isValidId(tenantId)
-          && isValidId(productId)
+          && canReadScoped(tenantId, 'canViewBuyingCosts', 'viewPurchaseCosts', 'viewFinancialPurchaseCosts', 'viewProfit', 'viewProfitReports');
+        allow create, update: if okTid(tenantId, productId)
           && isValidProductCost(incoming(), tenantId, productId)
           && incoming().updatedBy == request.auth.uid
           && incoming().updatedAt == request.time
@@ -2803,9 +2808,7 @@ service cloud.firestore {
             canTenantRead(tenantId)
             || get(/databases/$(database)/documents/tenants/$(tenantId)).data.isPublicStorefront == true
           );
-        allow create, update: if isVerified()
-          && isValidId(tenantId)
-          && isValidId(productId)
+        allow create, update: if okTid(tenantId, productId)
           && isValidPublicProduct(incoming(), tenantId, productId)
           && incoming().updatedAt == request.time
           && canTenantWriteAny(tenantId, 'canManageInventory', 'canManageSales', 'canManageOrders', 'canManagePrescriptions');
@@ -2816,9 +2819,7 @@ service cloud.firestore {
       // 5c. Stock Movements (Append-only)
       match /stockMovements/{movementId} {
         allow read: if isValidId(tenantId) && canTenantRead(tenantId);
-        allow create: if isVerified()
-          && isValidId(tenantId)
-          && isValidId(movementId)
+        allow create: if okTid(tenantId, movementId)
           && isValidStockMovement(incoming(), tenantId)
           && incoming().createdAt == request.time
           && (
@@ -2835,13 +2836,10 @@ service cloud.firestore {
       // 5d. Customers (Strict Tenant PII)
       match /customers/{customerId} {
         allow read: if isValidId(tenantId) && canTenantRead(tenantId);
-        allow create: if isVerified()
-          && isValidId(tenantId)
-          && isValidId(customerId)
+        allow create: if okTid(tenantId, customerId)
           && isValidCustomer(incoming(), tenantId)
           && incoming().createdBy == request.auth.uid
-          && incoming().createdAt == request.time
-          && incoming().updatedAt == request.time
+          && isNowCreate()
           && canTenantWriteAny(tenantId, 'canManageCustomers', 'canManageSales', 'canManageFollowUps', 'canManageOrders');
         allow update: if canUpdateCustomerDoc(tenantId, customerId);
         allow delete: if canOwnerDelete(tenantId, customerId)
@@ -2851,12 +2849,9 @@ service cloud.firestore {
       // 5e. Sales (Supports Pharmacy Approval Workflow, Anti-Self-Approval & Anti-Double-Approval)
       match /sales/{saleId} {
         allow read: if isValidId(tenantId) && canTenantRead(tenantId);
-        allow create: if isVerified()
-          && isValidId(tenantId)
-          && isValidId(saleId)
+        allow create: if okTid(tenantId, saleId)
           && isValidSale(incoming(), tenantId)
-          && incoming().createdAt == request.time
-          && incoming().updatedAt == request.time
+          && isNowCreate()
           && incoming().soldByUid == request.auth.uid
           && (incoming().status != 'cancelled' || isTenantOwner(tenantId) || isAdmin())
           && (!(incoming().get('approvalRequired', false) == true && incoming().get('approvalStatus', '') == 'approved')
@@ -2869,10 +2864,8 @@ service cloud.firestore {
       // 5e-ii. Sale Cost & Profit Snapshots (Owner, Super Admin, or explicitly authorized Pharmacy staff)
       match /saleFinancials/{saleId} {
         allow read: if isValidId(tenantId)
-          && hasPharmacyPermAny(tenantId, 'viewProfit', 'viewProfitReports', 'viewFinancialPurchaseCosts');
-        allow create, update: if isVerified()
-          && isValidId(tenantId)
-          && isValidId(saleId)
+          && canReadScoped(tenantId, 'canViewBuyingCosts', 'viewProfit', 'viewProfitReports', 'viewFinancialReports', 'viewFinancialPurchaseCosts');
+        allow create, update: if okTid(tenantId, saleId)
           && incoming().updatedAt == request.time
           && (isAdmin() || (hasActiveSubscription(tenantId) && (isTenantOwner(tenantId) || hasPharmacyStaffPerm(tenantId, 'approveSales', 'processReturnsRefunds'))))
           && (
@@ -2896,7 +2889,7 @@ service cloud.firestore {
                 'lastCostEditedAtIso', 'lastCostEditReason', 'updatedAt'
               ]))
           );
-        allow delete: if isAdmin() && isValidId(tenantId) && isValidId(saleId);
+        allow delete: if canAdminDelete(tenantId, saleId);
       }
 
       // 5f. Operating Expenses
@@ -3128,7 +3121,7 @@ service cloud.firestore {
 
       // 5p. Tenant Audit Logs (Append-only — staff cannot modify or erase audit history)
       match /auditLogs/{logId} {
-        allow read: if isValidId(tenantId) && (isTenantOwner(tenantId) || isAdmin() || hasStaffPermission(tenantId, 'canViewAuditTrail'));
+        allow read: if isValidId(tenantId) && canReadScoped(tenantId, 'canViewAuditTrail', 'viewEmployees', 'approveSales', 'viewFinancialReports', '');
         allow create: if isVerified()
           && isValidId(tenantId)
           && isValidId(logId)
@@ -3485,7 +3478,7 @@ service cloud.firestore {
       match /stockTransfers/{transferId} {
         allow read: if isValidId(tenantId) && canTenantRead(tenantId);
         allow create, update: if isValidTenantMutation(tenantId, transferId, 'createdByUid')
-          && canTenantWrite2(tenantId, 'canManageInventory', 'canManagePrescriptions')
+          && canTenantWriteAny(tenantId, 'canManageInventory', 'canTransferStock', 'canManagePrescriptions', '')
           && (
             (resource == null && isValidStockTransfer(incoming(), tenantId))
             || (resource != null
@@ -3543,7 +3536,7 @@ service cloud.firestore {
     match /subscriptionPayments/{paymentId} {
       allow get: if isVerified() && isValidId(paymentId)
         && (isAdmin() || existing().submittedByUid == request.auth.uid || isTenantOwner(existing().tenantId));
-      allow list: if isVerified() && (isAdmin() || resource.data.submittedByUid == request.auth.uid);
+      allow list: if isVerified() && (isAdmin() || resource.data.submittedByUid == request.auth.uid || isTenantOwner(resource.data.tenantId));
       allow create: if isVerified()
         && isValidId(paymentId)
         && isValidSubscriptionPayment(incoming())
@@ -3874,8 +3867,7 @@ service cloud.firestore {
         && isValidId(logId)
         && isValidPlatformCommLog(incoming())
         && incoming().senderUid == request.auth.uid
-        && incoming().createdAt == request.time
-        && incoming().updatedAt == request.time;
+        && isNowCreate();
       allow update: if isAdmin()
         && isValidId(logId)
         && isValidPlatformCommLog(incoming())
@@ -3891,8 +3883,7 @@ service cloud.firestore {
           && isValidId(logId)
           && isValidId(recipientId)
           && isValidPlatformCommRecipient(incoming(), logId)
-          && incoming().createdAt == request.time
-          && incoming().updatedAt == request.time;
+          && isNowCreate();
         allow update: if isAdmin()
           && isValidId(logId)
           && isValidId(recipientId)

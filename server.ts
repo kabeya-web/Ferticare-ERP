@@ -765,11 +765,16 @@ async function commitFirestoreBatchAsUser(
     } catch {
       // keep raw snippet
     }
+    const batchTargetSummary = Array.from(
+      new Set(specs.map((s) => s.docPath.split('/').slice(0, 3).join('/')))
+    )
+      .slice(0, 6)
+      .join(', ');
     if (resp.status === 401) {
-      throw new Error(`FIRESTORE_UNAUTHENTICATED: ${detail}`);
+      throw new FirestoreAccessError(401, batchTargetSummary || 'batch', detail);
     }
     if (resp.status === 403) {
-      throw new Error(`FIRESTORE_PERMISSION_DENIED: ${detail}`);
+      throw new FirestoreAccessError(403, batchTargetSummary || 'batch', detail);
     }
     throw new Error(`FIRESTORE_BATCH_${resp.status}: ${detail}`);
   }
@@ -7887,7 +7892,18 @@ ${JSON.stringify(compactCustomers)}`;
       const employeeUid = clampServerStr(body.employeeUid, 128);
       const employeeEmail = clampServerStr(body.employeeEmail, 200);
       const fullName = clampServerStr(body.fullName, 120) || employeeEmail.split('@')[0] || 'Staff Member';
-      const role = clampServerStr(body.role, 40) || 'sales_staff';
+      const VALID_STAFF_ROLES_SERVER = new Set([
+        'manager', 'hospital_admin', 'clinic_manager', 'receptionist', 'records_officer',
+        'nurse', 'doctor', 'specialist_doctor', 'dentist', 'lab_scientist',
+        'radiology_staff', 'pharmacist', 'pharmacy_assistant', 'cashier',
+        'salesperson', 'inventory_manager', 'customer_service',
+        'inventory_clerk', 'accountant', 'insurance_officer', 'ward_manager', 'custom',
+        'clinical_officer', 'dental_assistant', 'lab_technician', 'radiologist',
+        'radiographer', 'ward_nurse', 'storekeeper', 'facility_admin',
+      ]);
+      const rawRole = clampServerStr(body.role, 40);
+      const normalizedRole = rawRole === 'sales_staff' ? 'salesperson' : rawRole;
+      const role = VALID_STAFF_ROLES_SERVER.has(normalizedRole) ? normalizedRole : 'salesperson';
       const reason = clampServerStr(body.reason, 240);
 
       if (
@@ -8216,7 +8232,18 @@ ${JSON.stringify(compactCustomers)}`;
       const rawEmail = clampServerStr(body.email, 200).toLowerCase();
       const jobTitle = clampServerStr(body.jobTitle, 120);
       const branchName = clampServerStr(body.branchName, 120) || 'Main Shop';
-      const role = clampServerStr(body.role, 40) || 'salesperson';
+      const VALID_DIRECT_STAFF_ROLES = new Set([
+        'manager', 'hospital_admin', 'clinic_manager', 'receptionist', 'records_officer',
+        'nurse', 'doctor', 'specialist_doctor', 'dentist', 'lab_scientist',
+        'radiology_staff', 'pharmacist', 'pharmacy_assistant', 'cashier',
+        'salesperson', 'inventory_manager', 'customer_service',
+        'inventory_clerk', 'accountant', 'insurance_officer', 'ward_manager', 'custom',
+        'clinical_officer', 'dental_assistant', 'lab_technician', 'radiologist',
+        'radiographer', 'ward_nurse', 'storekeeper', 'facility_admin',
+      ]);
+      const rawRoleInput = clampServerStr(body.role, 40);
+      const mappedRoleInput = rawRoleInput === 'sales_staff' ? 'salesperson' : rawRoleInput;
+      const role = VALID_DIRECT_STAFF_ROLES.has(mappedRoleInput) ? mappedRoleInput : 'salesperson';
       const isActive = body.isActive !== false;
 
       if (!VALID_ID_REGEX.test(tenantId) || fullName.length < 2) {
@@ -8513,7 +8540,18 @@ ${JSON.stringify(compactCustomers)}`;
       const identifier = clampServerStr(body.identifier, 200);
       const jobTitle = clampServerStr(body.jobTitle, 120);
       const branchName = clampServerStr(body.branchName, 120) || 'Main Shop';
-      const role = clampServerStr(body.role, 40) || 'salesperson';
+      const VALID_ASSIGN_STAFF_ROLES = new Set([
+        'manager', 'hospital_admin', 'clinic_manager', 'receptionist', 'records_officer',
+        'nurse', 'doctor', 'specialist_doctor', 'dentist', 'lab_scientist',
+        'radiology_staff', 'pharmacist', 'pharmacy_assistant', 'cashier',
+        'salesperson', 'inventory_manager', 'customer_service',
+        'inventory_clerk', 'accountant', 'insurance_officer', 'ward_manager', 'custom',
+        'clinical_officer', 'dental_assistant', 'lab_technician', 'radiologist',
+        'radiographer', 'ward_nurse', 'storekeeper', 'facility_admin',
+      ]);
+      const rawAssignRole = clampServerStr(body.role, 40);
+      const mappedAssignRole = rawAssignRole === 'sales_staff' ? 'salesperson' : rawAssignRole;
+      const role = VALID_ASSIGN_STAFF_ROLES.has(mappedAssignRole) ? mappedAssignRole : 'salesperson';
 
       if (!VALID_ID_REGEX.test(tenantId) || identifier.length < 3) {
         res.status(400).json({ success: false, errorCode: 'INVALID_PARAMS', error: 'Valid shop ID and staff phone number or email are required.' });
@@ -9213,11 +9251,14 @@ ${JSON.stringify(compactCustomers)}`;
           }
           const planDoc = planMap.get(planId);
           const durationDays = Math.max(1, Math.min(3650, Math.round(Number(planDoc?.durationDays ?? 30) || 30)));
-          const prevStart = typeof tDoc.subscriptionStartAt === 'string' && tDoc.subscriptionStartAt ? new Date(tDoc.subscriptionStartAt) : now;
-          const prevExp = typeof tDoc.subscriptionExpiresAt === 'string' && tDoc.subscriptionExpiresAt ? new Date(tDoc.subscriptionExpiresAt) : now;
-          const baseStartMs = Math.max(now.getTime(), Number.isFinite(prevExp.getTime()) ? prevExp.getTime() : now.getTime());
-          const newStartDate = baseStartMs > now.getTime() ? prevStart : now;
+          const rawPrevStart = typeof tDoc.subscriptionStartAt === 'string' && tDoc.subscriptionStartAt ? new Date(tDoc.subscriptionStartAt) : now;
+          const rawPrevExp = typeof tDoc.subscriptionExpiresAt === 'string' && tDoc.subscriptionExpiresAt ? new Date(tDoc.subscriptionExpiresAt) : now;
+          const prevStart = Number.isFinite(rawPrevStart.getTime()) ? rawPrevStart : now;
+          const prevExp = Number.isFinite(rawPrevExp.getTime()) && rawPrevExp.getTime() >= prevStart.getTime() ? rawPrevExp : prevStart;
+          const baseStartMs = Math.max(now.getTime(), prevExp.getTime());
           const newExpDate = new Date(baseStartMs + durationDays * 86_400_000);
+          const candidateStart = baseStartMs > now.getTime() ? prevStart : now;
+          const newStartDate = candidateStart.getTime() <= newExpDate.getTime() ? candidateStart : now;
 
           writes.push({
             docPath: `tenants/${tenantId}`,
