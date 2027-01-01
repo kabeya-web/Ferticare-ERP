@@ -34,9 +34,12 @@ import {
 } from '../lib/communicationCenterEngine';
 import {
   deletePlatformCommTemplate,
+  fetchAdminCommBroadcastRecipients,
   fetchAdminCommDirectory,
   listPlatformCommLogs,
   listPlatformCommTemplates,
+  refreshAdminCommDeliveryReports,
+  retryAdminCommFailedRecipients,
   savePlatformCommTemplate,
   sendAdminCommBroadcast,
   type AdminCommBroadcastResult,
@@ -48,12 +51,35 @@ import type {
   PlatformCommDeliveryStatus,
   PlatformCommLog,
   PlatformCommRecipient,
+  PlatformCommRecipientDeliveryStatus,
+  PlatformCommRecipientLog,
   PlatformCommRecipientMethod,
   PlatformCommTemplate,
   PlatformCommTemplateCategory,
+  SmsFailureCategory,
 } from '../types/erp';
 
 type SubTab = 'compose' | 'templates' | 'history';
+
+const FAILURE_CATEGORY_LABELS: Record<SmsFailureCategory, string> = {
+  none: 'OK',
+  invalid_phone: 'Invalid Phone',
+  sender_id: 'Sender ID Rejected',
+  insufficient_balance: 'Insufficient Balance',
+  auth_error: 'API Auth Error',
+  rate_limited: 'Gateway Rate Limit',
+  network_delivery: 'Network Delivery',
+  provider_server_error: 'Provider Server Error',
+  unexpected_html_response: 'Unexpected HTML Page',
+  api_rejection: 'API Rejection',
+  timeout: 'Gateway Timeout',
+  network_error: 'Network Error',
+};
+
+function makeClientIdemKey(prefix: string): string {
+  const rand = Math.random().toString(36).slice(2, 8);
+  return `${prefix}_${Date.now().toString(36)}_${rand}`;
+}
 
 const RECIPIENT_METHODS: Array<{
   id: PlatformCommRecipientMethod;
@@ -128,6 +154,7 @@ export const SuperAdminCommunicationView: React.FC<{
 
   // Confirmation & send state
   const [showConfirmModal, setShowConfirmModal] = useState(false);
+  const [broadcastIdemKey, setBroadcastIdemKey] = useState('');
   const [sending, setSending] = useState(false);
   const [lastResult, setLastResult] = useState<AdminCommBroadcastResult | null>(null);
 
@@ -152,13 +179,23 @@ export const SuperAdminCommunicationView: React.FC<{
   });
   const [savingTemplate, setSavingTemplate] = useState(false);
 
-  // History tab state
+  // History & Individual Recipient Delivery Report state
   const [historySearch, setHistorySearch] = useState('');
   const [historyChannel, setHistoryChannel] = useState<PlatformCommChannel | 'all'>('all');
   const [historyStatus, setHistoryStatus] = useState<PlatformCommDeliveryStatus | 'all'>('all');
   const [historyDateFrom, setHistoryDateFrom] = useState('');
   const [historyDateTo, setHistoryDateTo] = useState('');
   const [selectedLog, setSelectedLog] = useState<PlatformCommLog | null>(null);
+  const [selectedRecipients, setSelectedRecipients] = useState<PlatformCommRecipientLog[]>([]);
+  const [loadingRecipients, setLoadingRecipients] = useState(false);
+  const [recipientStatusFilter, setRecipientStatusFilter] = useState<PlatformCommRecipientDeliveryStatus | 'all'>('all');
+  const [recipientSearch, setRecipientSearch] = useState('');
+  const [expandedRawId, setExpandedRawId] = useState<string | null>(null);
+  const [showRetryConfirm, setShowRetryConfirm] = useState(false);
+  const [retryingFailed, setRetryingFailed] = useState(false);
+  const [retryingSingleId, setRetryingSingleId] = useState<string | null>(null);
+  const [refreshingDlr, setRefreshingDlr] = useState(false);
+  const [modalNotice, setModalNotice] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
 
   const loadAll = useCallback(async () => {
     setLoadingDirectory(true);
@@ -466,9 +503,44 @@ export const SuperAdminCommunicationView: React.FC<{
     );
   }, [title, message, channel, resolvedAudience]);
 
+  const openBroadcastReport = useCallback(
+    async (log: PlatformCommLog, preloadedRecipients?: PlatformCommRecipientLog[]) => {
+      setSelectedLog(log);
+      setRecipientStatusFilter('all');
+      setRecipientSearch('');
+      setExpandedRawId(null);
+      setShowRetryConfirm(false);
+      setModalNotice(null);
+      if (preloadedRecipients && preloadedRecipients.length > 0) {
+        setSelectedRecipients(preloadedRecipients);
+        setLoadingRecipients(false);
+        return;
+      }
+      setSelectedRecipients([]);
+      setLoadingRecipients(true);
+      try {
+        const res = await fetchAdminCommBroadcastRecipients(log.id);
+        if (res.log) {
+          setSelectedLog((prev) => (prev && prev.id === log.id ? { ...prev, ...res.log } : prev));
+        }
+        setSelectedRecipients(res.recipients);
+      } catch (err) {
+        setModalNotice({
+          type: 'error',
+          text: err instanceof Error ? err.message : 'Unable to load individual recipient delivery records.',
+        });
+      } finally {
+        setLoadingRecipients(false);
+      }
+    },
+    []
+  );
+
   const handleConfirmSend = async () => {
+    if (sending) return;
     setSending(true);
     setBanner(null);
+    const activeKey = broadcastIdemKey || makeClientIdemKey('bc');
     try {
       const result = await sendAdminCommBroadcast({
         title: title.trim(),
@@ -479,26 +551,49 @@ export const SuperAdminCommunicationView: React.FC<{
         templateName: selectedTemplateName || undefined,
         severity,
         broadcastAllTenants: resolvedAudience.broadcastAllTenants,
+        idempotencyKey: activeKey,
         recipients: resolvedAudience.recipients.map((r) => ({
           name: r.name,
           phone: r.phone,
           normalizedPhone: r.normalizedPhone,
           tenantId: r.tenantId,
+          tenantName: r.tenantName,
+          role: r.role,
           uid: r.uid,
         })),
         targetTenantIds: resolvedAudience.targetTenantIds,
       });
       setLastResult(result);
       setShowConfirmModal(false);
+      setBroadcastIdemKey('');
       const freshLogs = await listPlatformCommLogs(100).catch(() => commLogs);
       setCommLogs(freshLogs);
+      const acceptedNum = result.acceptedCount ?? result.sentCount;
+      const rejectedNum = result.rejectedCount ?? 0;
+      const totalFailedNum = result.failedCount + rejectedNum;
+      const summaryParts: string[] = [];
+      if (result.deliveredCount > 0) summaryParts.push(`${result.deliveredCount} delivered`);
+      if (acceptedNum > 0) summaryParts.push(`${acceptedNum} accepted by NextSMS (awaiting DLR)`);
+      if (result.pendingCount > 0) summaryParts.push(`${result.pendingCount} pending`);
+      if (rejectedNum > 0) summaryParts.push(`${rejectedNum} rejected`);
+      if (result.failedCount > 0) summaryParts.push(`${result.failedCount} failed`);
+      if ((result.inAppDeliveredCount ?? 0) > 0) summaryParts.push(`${result.inAppDeliveredCount} in-app`);
+
       setBanner({
-        type: result.status === 'failed' ? 'error' : 'success',
+        type: totalFailedNum > 0 ? 'error' : 'success',
         text:
-          result.status === 'failed'
-            ? `Broadcast failed (${result.failedCount} failed). ${result.errorSummary || ''}`
-            : `Broadcast processed (${result.status.toUpperCase()}): ${result.sentCount + result.deliveredCount} succeeded, ${result.failedCount} failed.`,
+          totalFailedNum > 0
+            ? `Broadcast completed with partial/failed SMS (${summaryParts.join(', ')}). Inspect individual delivery reasons or retry only failed recipients.`
+            : `Broadcast dispatched (${result.status.toUpperCase()}): ${summaryParts.join(', ')}.`,
       });
+
+      // Automatically open individual delivery report when partial/failed SMS occurred so Super Admin immediately sees exact reasons
+      if (totalFailedNum > 0 && result.recipients && result.recipients.length > 0) {
+        const matchedLog = freshLogs.find((l) => l.id === result.logId);
+        if (matchedLog) {
+          void openBroadcastReport(matchedLog, result.recipients);
+        }
+      }
     } catch (err) {
       setBanner({
         type: 'error',
@@ -507,6 +602,100 @@ export const SuperAdminCommunicationView: React.FC<{
       setShowConfirmModal(false);
     } finally {
       setSending(false);
+    }
+  };
+
+  const handleRetryFailed = async (singleRecipientId?: string) => {
+    if (!selectedLog || retryingFailed || retryingSingleId) return;
+    if (singleRecipientId) {
+      setRetryingSingleId(singleRecipientId);
+    } else {
+      setRetryingFailed(true);
+    }
+    setModalNotice(null);
+    try {
+      const res = await retryAdminCommFailedRecipients(selectedLog.id, {
+        recipientIds: singleRecipientId ? [singleRecipientId] : undefined,
+        idempotencyKey: makeClientIdemKey(singleRecipientId ? 'r1' : 'rf'),
+      });
+      setSelectedRecipients(res.recipients);
+      setShowRetryConfirm(false);
+      setSelectedLog((prev) =>
+        prev
+          ? {
+              ...prev,
+              status: res.status ?? prev.status,
+              sentCount: res.sentCount ?? prev.sentCount,
+              acceptedCount: res.acceptedCount ?? prev.acceptedCount,
+              deliveredCount: res.deliveredCount ?? prev.deliveredCount,
+              pendingCount: res.pendingCount ?? prev.pendingCount,
+              rejectedCount: res.rejectedCount ?? prev.rejectedCount,
+              failedCount: res.failedCount ?? prev.failedCount,
+              retryCount: res.retryCount ?? prev.retryCount,
+              errorSummary: res.errorSummary ?? prev.errorSummary,
+            }
+          : prev
+      );
+      const freshLogs = await listPlatformCommLogs(100).catch(() => commLogs);
+      setCommLogs(freshLogs);
+      setModalNotice({
+        type: res.stillFailedCount > 0 ? 'error' : 'success',
+        text:
+          res.retriedCount === 0
+            ? res.message || 'No failed or rejected recipients needed retrying.'
+            : `Retried ${res.retriedCount} failed/rejected recipient(s) (${res.preservedSucceededCount} already delivered/accepted recipients were NOT resent): ${res.newlyAcceptedOrDelivered} accepted/delivered, ${res.stillFailedCount} still failed.`,
+      });
+    } catch (err) {
+      setModalNotice({
+        type: 'error',
+        text: err instanceof Error ? err.message : 'Failed to retry failed SMS recipients.',
+      });
+    } finally {
+      setRetryingFailed(false);
+      setRetryingSingleId(null);
+    }
+  };
+
+  const handleRefreshDeliveryReports = async () => {
+    if (!selectedLog || refreshingDlr) return;
+    setRefreshingDlr(true);
+    setModalNotice(null);
+    try {
+      const res = await refreshAdminCommDeliveryReports(selectedLog.id);
+      setSelectedRecipients(res.recipients);
+      setSelectedLog((prev) =>
+        prev
+          ? {
+              ...prev,
+              status: res.status ?? prev.status,
+              sentCount: res.sentCount ?? prev.sentCount,
+              acceptedCount: res.acceptedCount ?? prev.acceptedCount,
+              deliveredCount: res.deliveredCount ?? prev.deliveredCount,
+              pendingCount: res.pendingCount ?? prev.pendingCount,
+              rejectedCount: res.rejectedCount ?? prev.rejectedCount,
+              failedCount: res.failedCount ?? prev.failedCount,
+              errorSummary: res.errorSummary ?? prev.errorSummary,
+            }
+          : prev
+      );
+      const freshLogs = await listPlatformCommLogs(100).catch(() => commLogs);
+      setCommLogs(freshLogs);
+      setModalNotice({
+        type: 'success',
+        text:
+          res.checkedCount === 0
+            ? res.message || 'No accepted or pending SMS records require a delivery report lookup.'
+            : res.updatedCount > 0
+              ? `Checked ${res.checkedCount} SMS with NextSMS: ${res.updatedCount} delivery status update(s) applied.`
+              : `Checked ${res.checkedCount} SMS with NextSMS: carrier delivery reports are still pending/in transit.`,
+      });
+    } catch (err) {
+      setModalNotice({
+        type: 'error',
+        text: err instanceof Error ? err.message : 'Unable to fetch NextSMS delivery reports.',
+      });
+    } finally {
+      setRefreshingDlr(false);
     }
   };
 
@@ -535,6 +724,30 @@ export const SuperAdminCommunicationView: React.FC<{
     [commLogs, historySearch, historyChannel, historyStatus, historyDateFrom, historyDateTo]
   );
 
+  const selectedRecipientCounts = useMemo(() => {
+    const counts = { total: selectedRecipients.length, delivered: 0, accepted: 0, pending: 0, rejected: 0, failed: 0 };
+    for (const r of selectedRecipients) {
+      if (r.status === 'delivered') counts.delivered += 1;
+      else if (r.status === 'accepted') counts.accepted += 1;
+      else if (r.status === 'pending') counts.pending += 1;
+      else if (r.status === 'rejected') counts.rejected += 1;
+      else counts.failed += 1;
+    }
+    return counts;
+  }, [selectedRecipients]);
+
+  const filteredSelectedRecipients = useMemo(() => {
+    const q = recipientSearch.trim().toLowerCase();
+    return selectedRecipients.filter((r) => {
+      if (recipientStatusFilter !== 'all' && r.status !== recipientStatusFilter) return false;
+      if (q) {
+        const hay = `${r.recipientName} ${r.phone} ${r.normalizedPhone} ${r.tenantName} ${r.failureReason} ${r.providerMessage} ${r.providerStatusName}`.toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    });
+  }, [selectedRecipients, recipientStatusFilter, recipientSearch]);
+
   const searchLower = directorySearch.trim().toLowerCase();
   const matchesSearch = (r: PlatformCommRecipient) => {
     if (!searchLower) return true;
@@ -547,8 +760,11 @@ export const SuperAdminCommunicationView: React.FC<{
     if (status === 'delivered') {
       return <span className="font-semibold text-emerald-700 dark:text-emerald-400">Delivered</span>;
     }
+    if (status === 'accepted') {
+      return <span className="font-semibold text-sky-700 dark:text-sky-400">Accepted</span>;
+    }
     if (status === 'sent') {
-      return <span className="font-semibold text-sky-700 dark:text-sky-400">Sent</span>;
+      return <span className="font-semibold text-sky-700 dark:text-sky-400">Accepted</span>;
     }
     if (status === 'partial') {
       return <span className="font-semibold text-amber-700 dark:text-amber-400">Partial</span>;
@@ -557,6 +773,47 @@ export const SuperAdminCommunicationView: React.FC<{
       return <span className="font-semibold text-rose-700 dark:text-rose-400">Failed</span>;
     }
     return <span className="font-semibold text-slate-600 dark:text-slate-400">Pending</span>;
+  };
+
+  const renderRecipientStatusBadge = (status: PlatformCommRecipientDeliveryStatus) => {
+    if (status === 'delivered') {
+      return (
+        <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[11px] font-semibold bg-emerald-50 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800">
+          <CheckCircle2 className="w-3 h-3" />
+          Delivered
+        </span>
+      );
+    }
+    if (status === 'accepted') {
+      return (
+        <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[11px] font-semibold bg-sky-50 dark:bg-sky-950/40 text-sky-700 dark:text-sky-300 border border-sky-200 dark:border-sky-800">
+          <Check className="w-3 h-3" />
+          Accepted
+        </span>
+      );
+    }
+    if (status === 'pending') {
+      return (
+        <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[11px] font-semibold bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300 border border-slate-200 dark:border-slate-700">
+          <Clock className="w-3 h-3" />
+          Pending
+        </span>
+      );
+    }
+    if (status === 'rejected') {
+      return (
+        <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[11px] font-semibold bg-amber-50 dark:bg-amber-950/40 text-amber-800 dark:text-amber-300 border border-amber-200 dark:border-amber-800">
+          <AlertTriangle className="w-3 h-3" />
+          Rejected
+        </span>
+      );
+    }
+    return (
+      <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[11px] font-semibold bg-rose-50 dark:bg-rose-950/40 text-rose-700 dark:text-rose-300 border border-rose-200 dark:border-rose-800">
+        <AlertTriangle className="w-3 h-3" />
+        Failed
+      </span>
+    );
   };
 
   return (
@@ -1539,7 +1796,10 @@ export const SuperAdminCommunicationView: React.FC<{
               <button
                 type="button"
                 disabled={!canOpenConfirm || sending}
-                onClick={() => setShowConfirmModal(true)}
+                onClick={() => {
+                  setBroadcastIdemKey(makeClientIdemKey('bc'));
+                  setShowConfirmModal(true);
+                }}
                 className="inline-flex items-center gap-2 px-5 py-2.5 text-xs font-bold text-white bg-[#132B67] hover:bg-[#0F2557] disabled:opacity-40 rounded-lg transition-colors whitespace-nowrap shrink-0"
               >
                 <Send className="w-3.5 h-3.5" />
@@ -1549,18 +1809,45 @@ export const SuperAdminCommunicationView: React.FC<{
 
             {lastResult && (
               <div className="p-3 rounded-lg bg-slate-50 dark:bg-slate-800/70 border border-slate-200 dark:border-slate-700 text-[11px] text-slate-700 dark:text-slate-300 flex flex-wrap items-center justify-between gap-2 tabular-nums">
-                <span>
-                  Last send ({lastResult.logId.slice(0, 12)}):{' '}
-                  <strong>{lastResult.sentCount + lastResult.deliveredCount}</strong> delivered/sent ·{' '}
-                  <strong>{lastResult.failedCount}</strong> failed
+                <span className="flex flex-wrap items-center gap-x-2 gap-y-1">
+                  <span className="font-mono text-slate-500">Last ({lastResult.logId.slice(0, 12)}):</span>
+                  <strong className="text-emerald-700 dark:text-emerald-400">{lastResult.deliveredCount} delivered</strong>
+                  <span>·</span>
+                  <strong className="text-sky-700 dark:text-sky-400">{lastResult.acceptedCount ?? lastResult.sentCount} accepted</strong>
+                  {(lastResult.rejectedCount ?? 0) > 0 && (
+                    <>
+                      <span>·</span>
+                      <strong className="text-amber-700 dark:text-amber-400">{lastResult.rejectedCount} rejected</strong>
+                    </>
+                  )}
+                  <span>·</span>
+                  <strong className={lastResult.failedCount > 0 ? 'text-rose-700 dark:text-rose-400' : ''}>
+                    {lastResult.failedCount} failed
+                  </strong>
                 </span>
-                <button
-                  type="button"
-                  onClick={() => setSubTab('history')}
-                  className="text-[#132B67] dark:text-sky-400 font-semibold hover:underline"
-                >
-                  View in History
-                </button>
+                <div className="flex items-center gap-3">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const matched = commLogs.find((l) => l.id === lastResult.logId);
+                      if (matched) {
+                        void openBroadcastReport(matched, lastResult.recipients);
+                      } else {
+                        setSubTab('history');
+                      }
+                    }}
+                    className="text-[#132B67] dark:text-sky-400 font-bold hover:underline"
+                  >
+                    Inspect Individual Report
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setSubTab('history')}
+                    className="text-slate-600 dark:text-slate-400 font-semibold hover:underline"
+                  >
+                    History
+                  </button>
+                </div>
               </div>
             )}
           </div>
@@ -1736,8 +2023,9 @@ export const SuperAdminCommunicationView: React.FC<{
               className="px-3 py-2 text-xs bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-lg"
             >
               <option value="all">All Statuses</option>
-              <option value="delivered">Delivered</option>
-              <option value="sent">Sent</option>
+              <option value="delivered">Delivered (Confirmed)</option>
+              <option value="accepted">Accepted (Awaiting DLR)</option>
+              <option value="sent">Sent (Legacy)</option>
               <option value="partial">Partial</option>
               <option value="failed">Failed</option>
               <option value="pending">Pending</option>
@@ -1789,52 +2077,66 @@ export const SuperAdminCommunicationView: React.FC<{
                     <th className="py-2.5 px-3">Audience</th>
                     <th className="py-2.5 px-3">Channel</th>
                     <th className="py-2.5 px-3">Status</th>
-                    <th className="py-2.5 px-3 text-right">Delivered / Failed</th>
-                    <th className="py-2.5 px-3 text-right">Details</th>
+                    <th className="py-2.5 px-3 text-right">Delivered / Accepted / Failed</th>
+                    <th className="py-2.5 px-3 text-right">Report</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
-                  {filteredLogs.map((log) => (
-                    <tr key={log.id} className="hover:bg-slate-50 dark:hover:bg-slate-800/40">
-                      <td className="py-3 px-3 font-mono tabular-nums text-slate-500 whitespace-nowrap">
-                        {formatDateTime(log.createdAt)}
-                      </td>
-                      <td className="py-3 px-3 max-w-xs">
-                        <div className="font-semibold text-slate-900 dark:text-white truncate">{log.title}</div>
-                        <div className="text-[11px] text-slate-500 truncate">{log.message}</div>
-                        <div className="text-[10px] text-slate-400 mt-0.5">By {log.senderEmail}</div>
-                      </td>
-                      <td className="py-3 px-3 whitespace-nowrap">
-                        <div className="font-semibold text-slate-800 dark:text-slate-200 tabular-nums">
-                          {log.totalRecipients} recipient(s)
-                        </div>
-                        <div className="text-[11px] text-slate-500">{log.recipientMethodLabel}</div>
-                      </td>
-                      <td className="py-3 px-3 whitespace-nowrap uppercase font-semibold text-[11px] text-slate-700 dark:text-slate-300">
-                        {log.channel === 'both' ? 'SMS + In-App' : log.channel === 'in_app' ? 'In-App' : 'SMS'}
-                      </td>
-                      <td className="py-3 px-3 whitespace-nowrap">{renderStatusText(log.status)}</td>
-                      <td className="py-3 px-3 text-right font-mono tabular-nums whitespace-nowrap">
-                        <span className="text-emerald-700 dark:text-emerald-400 font-semibold">
-                          {log.sentCount + log.deliveredCount}
-                        </span>
-                        <span className="text-slate-400"> / </span>
-                        <span className={log.failedCount > 0 ? 'text-rose-700 dark:text-rose-400 font-semibold' : 'text-slate-500'}>
-                          {log.failedCount}
-                        </span>
-                      </td>
-                      <td className="py-3 px-3 text-right">
-                        <button
-                          type="button"
-                          onClick={() => setSelectedLog(log)}
-                          className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-semibold text-[#132B67] dark:text-sky-400 border border-slate-200 dark:border-slate-700 rounded-md hover:bg-slate-50 dark:hover:bg-slate-800"
-                        >
-                          <Eye className="w-3 h-3" />
-                          Inspect
-                        </button>
-                      </td>
-                    </tr>
-                  ))}
+                  {filteredLogs.map((log) => {
+                    const acceptedNum = log.acceptedCount ?? log.sentCount;
+                    const failedTotal = log.failedCount + (log.rejectedCount ?? 0);
+                    return (
+                      <tr key={log.id} className="hover:bg-slate-50 dark:hover:bg-slate-800/40">
+                        <td className="py-3 px-3 font-mono tabular-nums text-slate-500 whitespace-nowrap">
+                          {formatDateTime(log.createdAt)}
+                        </td>
+                        <td className="py-3 px-3 max-w-xs">
+                          <div className="font-semibold text-slate-900 dark:text-white truncate">{log.title}</div>
+                          <div className="text-[11px] text-slate-500 truncate">{log.message}</div>
+                          <div className="text-[10px] text-slate-400 mt-0.5">
+                            By {log.senderEmail}
+                            {(log.retryCount ?? 0) > 0 ? ` · Retried ${log.retryCount}×` : ''}
+                          </div>
+                        </td>
+                        <td className="py-3 px-3 whitespace-nowrap">
+                          <div className="font-semibold text-slate-800 dark:text-slate-200 tabular-nums">
+                            {log.totalRecipients} recipient(s)
+                          </div>
+                          <div className="text-[11px] text-slate-500">{log.recipientMethodLabel}</div>
+                        </td>
+                        <td className="py-3 px-3 whitespace-nowrap uppercase font-semibold text-[11px] text-slate-700 dark:text-slate-300">
+                          {log.channel === 'both' ? 'SMS + In-App' : log.channel === 'in_app' ? 'In-App' : 'SMS'}
+                        </td>
+                        <td className="py-3 px-3 whitespace-nowrap">{renderStatusText(log.status)}</td>
+                        <td className="py-3 px-3 text-right font-mono tabular-nums whitespace-nowrap">
+                          <span className="text-emerald-700 dark:text-emerald-400 font-semibold" title="Confirmed Delivered">
+                            {log.deliveredCount}
+                          </span>
+                          <span className="text-slate-400"> / </span>
+                          <span className="text-sky-700 dark:text-sky-400 font-semibold" title="Accepted by NextSMS (Awaiting DLR)">
+                            {acceptedNum}
+                          </span>
+                          <span className="text-slate-400"> / </span>
+                          <span
+                            className={failedTotal > 0 ? 'text-rose-700 dark:text-rose-400 font-semibold' : 'text-slate-500'}
+                            title="Rejected + Failed"
+                          >
+                            {failedTotal}
+                          </span>
+                        </td>
+                        <td className="py-3 px-3 text-right">
+                          <button
+                            type="button"
+                            onClick={() => void openBroadcastReport(log)}
+                            className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-semibold text-[#132B67] dark:text-sky-400 border border-slate-200 dark:border-slate-700 rounded-md hover:bg-slate-50 dark:hover:bg-slate-800 whitespace-nowrap"
+                          >
+                            <Eye className="w-3 h-3" />
+                            {failedTotal > 0 ? 'Inspect & Retry' : 'Delivery Report'}
+                          </button>
+                        </td>
+                      </tr>
+                    );
+                  })}
                 </tbody>
               </table>
             </div>
@@ -2060,78 +2362,372 @@ export const SuperAdminCommunicationView: React.FC<{
       )}
 
       {/* ============================================================
-          HISTORY RECORD DETAIL MODAL
+          INDIVIDUAL RECIPIENT DELIVERY REPORT & RETRY-FAILED MODAL
          ============================================================ */}
       {selectedLog && (
-        <div className="fixed inset-0 z-50 bg-slate-900/65 flex items-center justify-center p-4">
-          <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-xl w-full max-w-lg max-h-[90vh] overflow-y-auto p-6 shadow-2xl space-y-4">
-            <div className="flex items-start justify-between gap-3">
+        <div className="fixed inset-0 z-50 bg-slate-900/70 flex items-center justify-center p-4">
+          <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-xl w-full max-w-5xl max-h-[92vh] overflow-y-auto p-6 shadow-2xl space-y-5">
+            {/* Header */}
+            <div className="flex flex-wrap items-start justify-between gap-3">
               <div>
-                <h3 className="text-base font-bold text-slate-900 dark:text-white">{selectedLog.title}</h3>
+                <div className="flex items-center gap-2">
+                  <h3 className="text-base font-bold text-slate-900 dark:text-white">{selectedLog.title}</h3>
+                  <span className="text-xs px-2 py-0.5 rounded bg-slate-100 dark:bg-slate-800 font-mono text-slate-600 dark:text-slate-300">
+                    {selectedLog.channel === 'both' ? 'SMS + IN-APP' : selectedLog.channel.toUpperCase()}
+                  </span>
+                </div>
                 <p className="text-xs text-slate-500 mt-0.5">
-                  Sent {formatDateTime(selectedLog.createdAt)} · By {selectedLog.senderName} ({selectedLog.senderEmail})
+                  Sent {formatDateTime(selectedLog.createdAt)} · By {selectedLog.senderName} ({selectedLog.senderEmail}) ·{' '}
+                  {selectedLog.recipientMethodLabel}
+                  {(selectedLog.retryCount ?? 0) > 0 ? ` · Retried ${selectedLog.retryCount}×` : ''}
                 </p>
               </div>
-              <button type="button" onClick={() => setSelectedLog(null)} className="text-slate-400">
-                <X className="w-5 h-5" />
-              </button>
+
+              <div className="flex flex-wrap items-center gap-2">
+                {selectedRecipientCounts.accepted + selectedRecipientCounts.pending > 0 && (
+                  <button
+                    type="button"
+                    disabled={refreshingDlr || retryingFailed}
+                    onClick={() => void handleRefreshDeliveryReports()}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-sky-800 dark:text-sky-300 bg-sky-50 dark:bg-sky-950/40 border border-sky-200 dark:border-sky-800 rounded-lg hover:bg-sky-100 dark:hover:bg-sky-900/50 disabled:opacity-40 whitespace-nowrap"
+                  >
+                    <RefreshCw className={`w-3.5 h-3.5 ${refreshingDlr ? 'animate-spin' : ''}`} />
+                    {refreshingDlr ? 'Checking NextSMS DLR...' : 'Refresh Delivery Reports'}
+                  </button>
+                )}
+
+                {selectedRecipientCounts.failed + selectedRecipientCounts.rejected > 0 && (
+                  <button
+                    type="button"
+                    disabled={retryingFailed || refreshingDlr}
+                    onClick={() => setShowRetryConfirm((v) => !v)}
+                    className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-bold text-white bg-rose-600 hover:bg-rose-700 disabled:opacity-40 rounded-lg whitespace-nowrap"
+                  >
+                    <Send className="w-3.5 h-3.5" />
+                    Retry Failed Only ({selectedRecipientCounts.failed + selectedRecipientCounts.rejected})
+                  </button>
+                )}
+
+                <button
+                  type="button"
+                  onClick={() => setSelectedLog(null)}
+                  className="p-1 text-slate-400 hover:text-slate-700 dark:hover:text-slate-200"
+                >
+                  <X className="w-5 h-5" />
+                </button>
+              </div>
             </div>
 
-            <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 text-xs border-y border-slate-200 dark:border-slate-800 py-3 tabular-nums">
-              <div>
-                <div className="text-slate-500">Status</div>
-                <div className="mt-0.5">{renderStatusText(selectedLog.status)}</div>
+            {/* Modal Feedback Banner */}
+            {modalNotice && (
+              <div
+                className={`p-3 rounded-lg text-xs border flex items-start justify-between gap-2 ${
+                  modalNotice.type === 'success'
+                    ? 'bg-emerald-50 dark:bg-emerald-950/30 border-emerald-200 dark:border-emerald-800 text-emerald-800 dark:text-emerald-200'
+                    : 'bg-rose-50 dark:bg-rose-950/30 border-rose-200 dark:border-rose-800 text-rose-800 dark:text-rose-200'
+                }`}
+              >
+                <span>{modalNotice.text}</span>
+                <button type="button" onClick={() => setModalNotice(null)} className="shrink-0 opacity-70 hover:opacity-100">
+                  <X className="w-3.5 h-3.5" />
+                </button>
               </div>
-              <div>
-                <div className="text-slate-500">Channel</div>
-                <div className="font-semibold text-slate-900 dark:text-white mt-0.5 uppercase">
-                  {selectedLog.channel === 'both' ? 'SMS + In-App' : selectedLog.channel}
+            )}
+
+            {/* Inline Retry Failed Only Confirmation Bar */}
+            {showRetryConfirm && selectedRecipientCounts.failed + selectedRecipientCounts.rejected > 0 && (
+              <div className="p-4 rounded-xl bg-amber-50 dark:bg-amber-950/30 border border-amber-300 dark:border-amber-800 space-y-2.5 text-xs">
+                <div className="font-bold text-amber-900 dark:text-amber-200 flex items-center gap-1.5">
+                  <AlertTriangle className="w-4 h-4 shrink-0" />
+                  Confirm Selective Retry (Failed & Rejected Recipients Only)
+                </div>
+                <p className="text-amber-800 dark:text-amber-300 leading-relaxed">
+                  Only the{' '}
+                  <strong>{selectedRecipientCounts.failed + selectedRecipientCounts.rejected} failed/rejected SMS recipient(s)</strong>{' '}
+                  will be resent with paced NextSMS delivery. The{' '}
+                  <strong>
+                    {selectedRecipientCounts.delivered + selectedRecipientCounts.accepted + selectedRecipientCounts.pending}{' '}
+                    already delivered/accepted/pending recipient(s)
+                  </strong>{' '}
+                  will be strictly skipped and preserved untouched.
+                </p>
+                <div className="flex flex-wrap items-center gap-2 pt-1">
+                  <button
+                    type="button"
+                    disabled={retryingFailed}
+                    onClick={() => void handleRetryFailed()}
+                    className="inline-flex items-center gap-1.5 px-4 py-1.5 text-xs font-bold text-white bg-rose-600 hover:bg-rose-700 disabled:opacity-40 rounded-lg"
+                  >
+                    <Send className="w-3.5 h-3.5" />
+                    {retryingFailed
+                      ? 'Retrying Failed SMS...'
+                      : `Confirm & Retry ${selectedRecipientCounts.failed + selectedRecipientCounts.rejected} Failed`}
+                  </button>
+                  <button
+                    type="button"
+                    disabled={retryingFailed}
+                    onClick={() => setShowRetryConfirm(false)}
+                    className="px-3 py-1.5 text-xs font-semibold text-slate-700 dark:text-slate-300 border border-slate-300 dark:border-slate-700 rounded-lg"
+                  >
+                    Cancel
+                  </button>
                 </div>
               </div>
-              <div>
-                <div className="text-slate-500">Succeeded</div>
-                <div className="font-bold text-emerald-700 dark:text-emerald-400 mt-0.5">
-                  {selectedLog.sentCount + selectedLog.deliveredCount}
+            )}
+
+            {/* Granular Status KPI Strip */}
+            <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2.5 text-xs tabular-nums">
+              <div className="p-3 rounded-lg bg-slate-50 dark:bg-slate-800/70 border border-slate-200 dark:border-slate-700">
+                <div className="text-[11px] text-slate-500">Overall Status</div>
+                <div className="mt-1">{renderStatusText(selectedLog.status)}</div>
+              </div>
+              <div className="p-3 rounded-lg bg-emerald-50/70 dark:bg-emerald-950/20 border border-emerald-200 dark:border-emerald-900">
+                <div className="text-[11px] text-emerald-700 dark:text-emerald-400">Delivered (DLR)</div>
+                <div className="text-lg font-bold text-emerald-800 dark:text-emerald-300 mt-0.5">
+                  {selectedRecipients.length > 0 ? selectedRecipientCounts.delivered : selectedLog.deliveredCount}
                 </div>
               </div>
-              <div>
-                <div className="text-slate-500">Failed</div>
-                <div className="font-bold text-rose-700 dark:text-rose-400 mt-0.5">{selectedLog.failedCount}</div>
+              <div className="p-3 rounded-lg bg-sky-50/70 dark:bg-sky-950/20 border border-sky-200 dark:border-sky-900">
+                <div className="text-[11px] text-sky-700 dark:text-sky-400">Accepted (Gateway)</div>
+                <div className="text-lg font-bold text-sky-800 dark:text-sky-300 mt-0.5">
+                  {selectedRecipients.length > 0
+                    ? selectedRecipientCounts.accepted
+                    : selectedLog.acceptedCount ?? selectedLog.sentCount}
+                </div>
+              </div>
+              <div className="p-3 rounded-lg bg-slate-50 dark:bg-slate-800/70 border border-slate-200 dark:border-slate-700">
+                <div className="text-[11px] text-slate-500">Pending</div>
+                <div className="text-lg font-bold text-slate-800 dark:text-slate-200 mt-0.5">
+                  {selectedRecipients.length > 0 ? selectedRecipientCounts.pending : selectedLog.pendingCount}
+                </div>
+              </div>
+              <div className="p-3 rounded-lg bg-amber-50/70 dark:bg-amber-950/20 border border-amber-200 dark:border-amber-900">
+                <div className="text-[11px] text-amber-700 dark:text-amber-400">Rejected (API)</div>
+                <div className="text-lg font-bold text-amber-800 dark:text-amber-300 mt-0.5">
+                  {selectedRecipients.length > 0 ? selectedRecipientCounts.rejected : selectedLog.rejectedCount ?? 0}
+                </div>
+              </div>
+              <div className="p-3 rounded-lg bg-rose-50/70 dark:bg-rose-950/20 border border-rose-200 dark:border-rose-900">
+                <div className="text-[11px] text-rose-700 dark:text-rose-400">Failed</div>
+                <div className="text-lg font-bold text-rose-800 dark:text-rose-300 mt-0.5">
+                  {selectedRecipients.length > 0 ? selectedRecipientCounts.failed : selectedLog.failedCount}
+                </div>
               </div>
             </div>
 
-            <div className="space-y-1.5">
-              <div className="text-xs font-semibold text-slate-700 dark:text-slate-300">Message Body</div>
-              <div className="p-3.5 rounded-lg bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-xs text-slate-800 dark:text-slate-200 whitespace-pre-wrap leading-relaxed">
-                {selectedLog.message}
+            {/* Message Body + Summary */}
+            <div className="grid grid-cols-1 lg:grid-cols-3 gap-3 text-xs">
+              <div className="lg:col-span-2 p-3.5 rounded-lg bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 space-y-1">
+                <div className="text-[11px] font-semibold text-slate-500">Message Content</div>
+                <div className="text-slate-800 dark:text-slate-200 whitespace-pre-wrap leading-relaxed">
+                  {selectedLog.message}
+                </div>
+              </div>
+              <div className="p-3.5 rounded-lg bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 space-y-1.5 tabular-nums text-slate-600 dark:text-slate-300">
+                <div className="text-[11px] font-semibold text-slate-500">Broadcast Metadata</div>
+                <div>Total Recipients: <strong>{selectedLog.totalRecipients}</strong></div>
+                <div>SMS Targets: <strong>{selectedLog.smsRecipientCount}</strong> ({selectedLog.estimatedSmsSegments} est. units)</div>
+                {(selectedLog.inAppTenantCount > 0 || (selectedLog.inAppDeliveredCount ?? 0) > 0) && (
+                  <div>
+                    In-App Notifications: <strong>{selectedLog.inAppDeliveredCount ?? selectedLog.inAppTenantCount}</strong>{' '}
+                    <span className="text-slate-400">(tracked separately from SMS)</span>
+                  </div>
+                )}
               </div>
             </div>
 
-            <div className="text-xs text-slate-600 dark:text-slate-400 space-y-1 tabular-nums">
-              <div>
-                <strong>Audience Method:</strong> {selectedLog.recipientMethodLabel} ({selectedLog.totalRecipients} total ·{' '}
-                {selectedLog.smsRecipientCount} SMS · {selectedLog.inAppTenantCount} In-App target(s) ·{' '}
-                {selectedLog.estimatedSmsSegments} est. SMS units)
+            {selectedLog.errorSummary && (
+              <div className="p-3 rounded-lg bg-rose-50 dark:bg-rose-950/30 border border-rose-200 dark:border-rose-800 text-xs text-rose-900 dark:text-rose-200 leading-relaxed">
+                <strong>Failure Breakdown:</strong> {selectedLog.errorSummary}
               </div>
-              {selectedLog.recipientSamples && selectedLog.recipientSamples.length > 0 && (
+            )}
+
+            {/* Individual Recipient Delivery Table */}
+            <div className="space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
                 <div>
-                  <strong>Recipient Samples:</strong> {selectedLog.recipientSamples.join(', ')}
+                  <h4 className="text-xs font-bold text-slate-900 dark:text-white">
+                    Individual Recipient Delivery Report ({filteredSelectedRecipients.length} of {selectedRecipients.length})
+                  </h4>
+                  <p className="text-[11px] text-slate-500">
+                    Provider-accepted messages stay marked <strong>Accepted</strong> until NextSMS carrier delivery reports confirm handset delivery.
+                  </p>
                 </div>
-              )}
-              {selectedLog.errorSummary && (
-                <div className="p-2.5 rounded-lg bg-rose-50 dark:bg-rose-950/30 border border-rose-200 dark:border-rose-800 text-rose-800 dark:text-rose-200 mt-2">
-                  <strong>Delivery Notes:</strong> {selectedLog.errorSummary}
+
+                <div className="relative w-full sm:w-64">
+                  <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+                  <input
+                    type="text"
+                    value={recipientSearch}
+                    onChange={(e) => setRecipientSearch(e.target.value)}
+                    placeholder="Filter by phone, name, or reason..."
+                    className="w-full pl-8 pr-3 py-1.5 text-xs bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-lg"
+                  />
+                </div>
+              </div>
+
+              {/* Filter Buttons */}
+              <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+                {(
+                  [
+                    { id: 'all', label: `All (${selectedRecipientCounts.total})` },
+                    { id: 'delivered', label: `Delivered (${selectedRecipientCounts.delivered})` },
+                    { id: 'accepted', label: `Accepted (${selectedRecipientCounts.accepted})` },
+                    { id: 'pending', label: `Pending (${selectedRecipientCounts.pending})` },
+                    { id: 'rejected', label: `Rejected (${selectedRecipientCounts.rejected})` },
+                    { id: 'failed', label: `Failed (${selectedRecipientCounts.failed})` },
+                  ] as const
+                ).map((f) => (
+                  <button
+                    key={f.id}
+                    type="button"
+                    onClick={() => setRecipientStatusFilter(f.id)}
+                    className={`px-2.5 py-1 rounded-md font-semibold border transition-colors ${
+                      recipientStatusFilter === f.id
+                        ? 'bg-[#132B67] text-white border-[#132B67]'
+                        : 'bg-white dark:bg-slate-900 text-slate-600 dark:text-slate-300 border-slate-200 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800'
+                    }`}
+                  >
+                    {f.label}
+                  </button>
+                ))}
+              </div>
+
+              {loadingRecipients ? (
+                <div className="p-8 text-center text-xs text-slate-500 border border-slate-200 dark:border-slate-800 rounded-xl">
+                  Loading individual recipient delivery records...
+                </div>
+              ) : selectedRecipients.length === 0 ? (
+                <div className="p-6 text-center text-xs text-slate-500 border border-dashed border-slate-200 dark:border-slate-800 rounded-xl space-y-1">
+                  <div className="font-semibold text-slate-700 dark:text-slate-300">
+                    No individual SMS recipient records stored for this log
+                  </div>
+                  <p>
+                    {selectedLog.channel === 'in_app'
+                      ? 'This broadcast was sent via In-App notifications only.'
+                      : 'This broadcast was created before per-recipient NextSMS delivery tracking was enabled.'}
+                  </p>
+                  {selectedLog.recipientSamples && selectedLog.recipientSamples.length > 0 && (
+                    <p className="pt-1 text-slate-600 dark:text-slate-400">
+                      <strong>Legacy Recipient Samples:</strong> {selectedLog.recipientSamples.join(', ')}
+                    </p>
+                  )}
+                </div>
+              ) : filteredSelectedRecipients.length === 0 ? (
+                <div className="p-6 text-center text-xs text-slate-500 border border-slate-200 dark:border-slate-800 rounded-xl">
+                  No recipients match the selected filter.
+                </div>
+              ) : (
+                <div className="border border-slate-200 dark:border-slate-800 rounded-xl overflow-x-auto">
+                  <table className="w-full text-left border-collapse text-xs">
+                    <thead>
+                      <tr className="bg-slate-50 dark:bg-slate-800/70 border-b border-slate-200 dark:border-slate-800 text-[11px] font-semibold text-slate-500">
+                        <th className="py-2.5 px-3">Recipient & Phone</th>
+                        <th className="py-2.5 px-3">Status</th>
+                        <th className="py-2.5 px-3">HTTP & Gateway</th>
+                        <th className="py-2.5 px-3">Delivery / Failure Reason</th>
+                        <th className="py-2.5 px-3 text-right">Action</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                      {filteredSelectedRecipients.map((rcpt) => {
+                        const canRetry = rcpt.status === 'failed' || rcpt.status === 'rejected';
+                        const isExpanded = expandedRawId === rcpt.id;
+                        return (
+                          <tr key={rcpt.id} className="align-top hover:bg-slate-50/70 dark:hover:bg-slate-800/30">
+                            <td className="py-2.5 px-3 whitespace-nowrap">
+                              <div className="font-semibold text-slate-900 dark:text-white">
+                                {rcpt.recipientName || rcpt.normalizedPhone || rcpt.phone}
+                              </div>
+                              <div className="font-mono text-[11px] text-slate-500 tabular-nums">
+                                {rcpt.normalizedPhone || rcpt.phone || '—'}
+                              </div>
+                              {rcpt.tenantName && (
+                                <div className="text-[10px] text-slate-400">{rcpt.tenantName}</div>
+                              )}
+                            </td>
+                            <td className="py-2.5 px-3 whitespace-nowrap space-y-1">
+                              <div>{renderRecipientStatusBadge(rcpt.status)}</div>
+                              {rcpt.failureCategory && rcpt.failureCategory !== 'none' && (
+                                <div className="text-[10px] font-semibold text-rose-700 dark:text-rose-400">
+                                  {FAILURE_CATEGORY_LABELS[rcpt.failureCategory] || rcpt.failureCategory}
+                                </div>
+                              )}
+                              <div className="text-[10px] text-slate-400 tabular-nums">
+                                Attempt #{rcpt.attemptCount}
+                              </div>
+                            </td>
+                            <td className="py-2.5 px-3 whitespace-nowrap font-mono text-[11px] tabular-nums space-y-0.5">
+                              <div className="text-slate-700 dark:text-slate-300">
+                                {rcpt.httpStatus > 0 ? `HTTP ${rcpt.httpStatus}` : 'Local check'}
+                              </div>
+                              {rcpt.providerStatusName && (
+                                <div className="text-[10px] text-slate-500">{rcpt.providerStatusName}</div>
+                              )}
+                              {rcpt.providerMessageId && (
+                                <div className="text-[10px] text-slate-400" title="NextSMS Message ID">
+                                  ID: {rcpt.providerMessageId.slice(0, 18)}
+                                </div>
+                              )}
+                            </td>
+                            <td className="py-2.5 px-3 max-w-md space-y-1">
+                              <div
+                                className={`text-xs leading-relaxed break-words ${
+                                  canRetry
+                                    ? 'text-rose-800 dark:text-rose-300 font-medium'
+                                    : 'text-slate-700 dark:text-slate-300'
+                                }`}
+                              >
+                                {rcpt.failureReason || rcpt.providerMessage || 'No provider notes.'}
+                              </div>
+                              {rcpt.rawResponseSnippet && (
+                                <div>
+                                  <button
+                                    type="button"
+                                    onClick={() => setExpandedRawId(isExpanded ? null : rcpt.id)}
+                                    className="text-[10px] font-semibold text-[#132B67] dark:text-sky-400 hover:underline"
+                                  >
+                                    {isExpanded ? 'Hide raw provider response' : 'View raw provider response'}
+                                  </button>
+                                  {isExpanded && (
+                                    <pre className="mt-1 p-2 rounded bg-slate-100 dark:bg-slate-800 text-[10px] font-mono text-slate-700 dark:text-slate-300 whitespace-pre-wrap break-all">
+                                      {rcpt.rawResponseSnippet}
+                                    </pre>
+                                  )}
+                                </div>
+                              )}
+                            </td>
+                            <td className="py-2.5 px-3 text-right whitespace-nowrap">
+                              {canRetry ? (
+                                <button
+                                  type="button"
+                                  disabled={retryingFailed || retryingSingleId === rcpt.id || refreshingDlr}
+                                  onClick={() => void handleRetryFailed(rcpt.id)}
+                                  className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-semibold text-rose-700 dark:text-rose-300 border border-rose-200 dark:border-rose-800 rounded-md hover:bg-rose-50 dark:hover:bg-rose-950/40 disabled:opacity-40"
+                                >
+                                  <RefreshCw className={`w-3 h-3 ${retryingSingleId === rcpt.id ? 'animate-spin' : ''}`} />
+                                  {retryingSingleId === rcpt.id ? 'Retrying...' : 'Retry'}
+                                </button>
+                              ) : (
+                                <span className="text-[10px] text-slate-400 font-medium">Preserved</span>
+                              )}
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
                 </div>
               )}
             </div>
 
-            <div className="flex justify-end">
+            <div className="flex justify-end pt-2 border-t border-slate-200 dark:border-slate-800">
               <button
                 type="button"
                 onClick={() => setSelectedLog(null)}
                 className="px-4 py-2 text-xs font-semibold text-white bg-[#132B67] rounded-lg"
               >
-                Close
+                Close Report
               </button>
             </div>
           </div>

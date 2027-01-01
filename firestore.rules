@@ -2409,7 +2409,7 @@ service cloud.firestore {
           'deliveredCount', 'failedCount', 'pendingCount', 'estimatedSmsSegments',
           'status', 'senderUid', 'senderEmail', 'senderName', 'targetTenantIds',
           'recipientSamples', 'createdAt', 'updatedAt'
-        ], ['templateId', 'templateName', 'errorSummary'])
+        ], ['templateId', 'templateName', 'errorSummary', 'acceptedCount', 'rejectedCount', 'inAppDeliveredCount', 'retryCount', 'idempotencyKey'])
         && reqStr(data.title, 140)
         && reqStr(data.message, 1200)
         && isOptString(data, 'templateId', 128)
@@ -2425,13 +2425,37 @@ service cloud.firestore {
         && isNonNegNumber(data.failedCount)
         && isNonNegNumber(data.pendingCount)
         && isNonNegNumber(data.estimatedSmsSegments)
-        && data.status in ['sent', 'delivered', 'partial', 'failed', 'pending']
-        && data.senderUid == request.auth.uid
+        && isOptNonNegNumber(data, 'acceptedCount')
+        && isOptNonNegNumber(data, 'rejectedCount')
+        && isOptNonNegNumber(data, 'inAppDeliveredCount')
+        && isOptNonNegNumber(data, 'retryCount')
+        && isOptString(data, 'idempotencyKey', 96)
+        && data.status in ['sent', 'accepted', 'delivered', 'partial', 'failed', 'pending']
+        && isValidId(data.senderUid)
         && isValidString(data.senderEmail, 3, 200)
         && reqStr(data.senderName, 120)
         && isOptStringList(data, 'targetTenantIds', 50)
         && isOptStringList(data, 'recipientSamples', 20)
-        && isOptString(data, 'errorSummary', 400)
+        && isOptString(data, 'errorSummary', 800)
+        && hasTs(data);
+    }
+
+    function isValidPlatformCommRecipient(data, logId) {
+      return hasKeys(data, [
+          'logId', 'recipientName', 'phone', 'normalizedPhone', 'tenantId', 'tenantName',
+          'role', 'channel', 'status', 'httpStatus', 'providerMessageId', 'providerReference',
+          'providerGroupName', 'providerStatusName', 'providerMessage', 'failureCategory',
+          'failureReason', 'rawResponseSnippet', 'attemptCount', 'lastAttemptAtIso',
+          'deliveredAtIso', 'createdAt', 'updatedAt'
+        ], [])
+        && data.logId == logId
+        && data.channel == 'sms'
+        && data.status in ['accepted', 'delivered', 'pending', 'rejected', 'failed']
+        && isNonNegNumber(data.httpStatus)
+        && isNonNegNumber(data.attemptCount)
+        && data.phone is string && data.phone.size() <= 40
+        && data.normalizedPhone is string && data.normalizedPhone.size() <= 40
+        && data.failureReason is string && data.failureReason.size() <= 360
         && hasTs(data);
     }
 
@@ -3843,15 +3867,40 @@ service cloud.firestore {
       allow delete: if isAdmin() && isValidId(templateId);
     }
 
-    // 21. Super Admin Communication Broadcast History (Immutable audit trail; strictly Super Admin only)
+    // 21. Super Admin Communication Broadcast History (Strictly Super Admin only; delivery counters & recipient reports updatable on DLR/retry)
     match /platformCommLogs/{logId} {
       allow read: if isAdmin();
       allow create: if isAdmin()
         && isValidId(logId)
         && isValidPlatformCommLog(incoming())
+        && incoming().senderUid == request.auth.uid
         && incoming().createdAt == request.time
         && incoming().updatedAt == request.time;
-      allow update, delete: if false;
+      allow update: if isAdmin()
+        && isValidId(logId)
+        && isValidPlatformCommLog(incoming())
+        && incoming().createdAt == existing().createdAt
+        && incoming().senderUid == existing().senderUid
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['sentCount', 'acceptedCount', 'deliveredCount', 'pendingCount', 'rejectedCount', 'failedCount', 'retryCount', 'status', 'errorSummary', 'updatedAt']);
+      allow delete: if false;
+
+      match /recipients/{recipientId} {
+        allow read: if isAdmin();
+        allow create: if isAdmin()
+          && isValidId(logId)
+          && isValidId(recipientId)
+          && isValidPlatformCommRecipient(incoming(), logId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time;
+        allow update: if isAdmin()
+          && isValidId(logId)
+          && isValidId(recipientId)
+          && isValidPlatformCommRecipient(incoming(), logId)
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time;
+        allow delete: if false;
+      }
     }
   }
 }

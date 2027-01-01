@@ -163,14 +163,17 @@ const VALID_ID_REGEX = /^[a-zA-Z0-9_-]{1,128}$/;
 const NEXTSMS_ORIGIN = 'https://messaging-service.co.tz';
 const NEXTSMS_V2_BALANCE_URL = `${NEXTSMS_ORIGIN}/api/v2/balance`;
 const NEXTSMS_V2_SINGLE_URL = `${NEXTSMS_ORIGIN}/api/sms/v2/text/single`;
+const NEXTSMS_V2_REPORTS_URL = `${NEXTSMS_ORIGIN}/api/sms/v2/reports`;
 const NEXTSMS_V1_BALANCE_URL = `${NEXTSMS_ORIGIN}/api/sms/v1/balance`;
 const NEXTSMS_V1_SINGLE_URL = `${NEXTSMS_ORIGIN}/api/sms/v1/text/single`;
+const NEXTSMS_V1_REPORTS_URL = `${NEXTSMS_ORIGIN}/api/sms/v1/reports`;
 
 function buildNextSmsAuth(rawCredential: string): {
   headerValue: string;
   mode: 'v2_bearer' | 'v1_basic';
   balanceUrl: string;
   singleUrl: string;
+  reportsUrl: string;
 } {
   const trimmed = rawCredential.trim();
   if (/^Basic\s+/i.test(trimmed)) {
@@ -179,6 +182,7 @@ function buildNextSmsAuth(rawCredential: string): {
       mode: 'v1_basic',
       balanceUrl: NEXTSMS_V1_BALANCE_URL,
       singleUrl: NEXTSMS_V1_SINGLE_URL,
+      reportsUrl: NEXTSMS_V1_REPORTS_URL,
     };
   }
   if (/^Bearer\s+/i.test(trimmed)) {
@@ -187,6 +191,7 @@ function buildNextSmsAuth(rawCredential: string): {
       mode: 'v2_bearer',
       balanceUrl: NEXTSMS_V2_BALANCE_URL,
       singleUrl: NEXTSMS_V2_SINGLE_URL,
+      reportsUrl: NEXTSMS_V2_REPORTS_URL,
     };
   }
   // If user pasted "username:password" (with colon, no spaces), treat as NextSMS v1 Basic Auth
@@ -197,6 +202,7 @@ function buildNextSmsAuth(rawCredential: string): {
       mode: 'v1_basic',
       balanceUrl: NEXTSMS_V1_BALANCE_URL,
       singleUrl: NEXTSMS_V1_SINGLE_URL,
+      reportsUrl: NEXTSMS_V1_REPORTS_URL,
     };
   }
   // Default: NextSMS API v2 Bearer Token
@@ -205,6 +211,7 @@ function buildNextSmsAuth(rawCredential: string): {
     mode: 'v2_bearer',
     balanceUrl: NEXTSMS_V2_BALANCE_URL,
     singleUrl: NEXTSMS_V2_SINGLE_URL,
+    reportsUrl: NEXTSMS_V2_REPORTS_URL,
   };
 }
 
@@ -883,16 +890,477 @@ async function callNextSmsBalance(apiToken: string): Promise<NextSmsBalanceResul
   }
 }
 
+type SmsFailureCategory =
+  | 'none'
+  | 'invalid_phone'
+  | 'sender_id'
+  | 'insufficient_balance'
+  | 'auth_error'
+  | 'rate_limited'
+  | 'network_delivery'
+  | 'provider_server_error'
+  | 'unexpected_html_response'
+  | 'api_rejection'
+  | 'timeout'
+  | 'network_error';
+
+type SmsRecipientDeliveryStatus = 'accepted' | 'delivered' | 'pending' | 'rejected' | 'failed';
+
 interface NextSmsSendResult {
   ok: boolean;
   status: number;
+  httpStatus: number;
   deliveryStatus: 'submitted' | 'delivered' | 'rejected' | 'failed';
+  providerStatus: SmsRecipientDeliveryStatus;
   messageId: string;
+  reference: string;
   endpointUsed: string;
   authMode: 'v2_bearer' | 'v1_basic';
+  providerGroupName: string;
+  providerStatusName: string;
+  providerDescription: string;
+  failureCategory: SmsFailureCategory;
+  rawResponseSnippet: string;
   errorCode?: string;
   error?: string;
   raw?: unknown;
+}
+
+function extractHtmlErrorSummary(rawHtml: string): string {
+  const titleMatch = rawHtml.match(/<title[^>]*>([\s\S]*?)<\/title>/i);
+  const h1Match = rawHtml.match(/<h1[^>]*>([\s\S]*?)<\/h1>/i);
+  const cleanTag = (s: string) => s.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
+  const titleText = titleMatch ? cleanTag(titleMatch[1]) : '';
+  const h1Text = h1Match ? cleanTag(h1Match[1]) : '';
+  if (titleText && h1Text && !h1Text.toLowerCase().includes(titleText.toLowerCase())) {
+    return `${titleText} — ${h1Text}`.slice(0, 180);
+  }
+  if (titleText) return titleText.slice(0, 180);
+  if (h1Text) return h1Text.slice(0, 180);
+  const plainText = rawHtml
+    .replace(/<script[\s\S]*?<\/script>/gi, ' ')
+    .replace(/<style[\s\S]*?<\/style>/gi, ' ')
+    .replace(/<[^>]+>/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  return plainText.slice(0, 180);
+}
+
+function classifyNextSmsFailureCategory(
+  httpStatus: number,
+  groupName: string,
+  statusName: string,
+  detailText: string,
+  isHtml: boolean
+): SmsFailureCategory {
+  const hay = `${groupName} ${statusName} ${detailText}`.toUpperCase();
+
+  if (httpStatus === 429 || hay.includes('TOO MANY REQUESTS') || hay.includes('RATE LIMIT') || hay.includes('THROTTL')) {
+    return 'rate_limited';
+  }
+  if (
+    hay.includes('NOT_ENOUGH_CREDIT') ||
+    hay.includes('INSUFFICIENT') ||
+    hay.includes('LOW_BALANCE') ||
+    hay.includes('NO_CREDIT') ||
+    hay.includes('OUT OF CREDIT') ||
+    (hay.includes('BALANCE') && (hay.includes('LOW') || hay.includes('ZERO') || hay.includes('INSUFFICIENT')))
+  ) {
+    return 'insufficient_balance';
+  }
+  if (
+    hay.includes('REJECTED_SENDER') ||
+    hay.includes('INVALID_SENDER') ||
+    hay.includes('UNREGISTERED_SENDER') ||
+    hay.includes('SENDER_ID') ||
+    hay.includes('SENDER ID') ||
+    hay.includes('INVALID FROM') ||
+    (hay.includes('SENDER') && (hay.includes('REJECT') || hay.includes('INVALID') || hay.includes('APPROV') || hay.includes('ALLOW')))
+  ) {
+    return 'sender_id';
+  }
+  if (
+    hay.includes('INVALID_DESTINATION') ||
+    hay.includes('REJECTED_DESTINATION') ||
+    hay.includes('BAD_NUMBER') ||
+    hay.includes('INVALID_NUMBER') ||
+    hay.includes('INVALID_PHONE') ||
+    hay.includes('INVALID_MSISDN') ||
+    hay.includes('INVALID_RECIPIENT') ||
+    hay.includes('DESTINATION_NUMBER') ||
+    hay.includes('NOT A VALID PHONE') ||
+    hay.includes('UNROUTABLE') ||
+    hay.includes('BLACKLISTED') ||
+    hay.includes('DND')
+  ) {
+    return 'invalid_phone';
+  }
+  if (
+    httpStatus === 401 ||
+    (httpStatus === 403 && !isHtml) ||
+    hay.includes('UNAUTHORIZED') ||
+    hay.includes('INVALID_TOKEN') ||
+    hay.includes('INVALID CREDENTIAL') ||
+    hay.includes('AUTHENTICATION')
+  ) {
+    return 'auth_error';
+  }
+  if (
+    groupName === 'UNDELIVERABLE' ||
+    groupName === 'EXPIRED' ||
+    hay.includes('UNDELIVERABLE') ||
+    hay.includes('EXPIRED') ||
+    hay.includes('ABSENT_SUBSCRIBER') ||
+    hay.includes('UNREACHABLE') ||
+    hay.includes('NETWORK_ERROR') ||
+    hay.includes('OPERATOR') ||
+    hay.includes('CARRIER')
+  ) {
+    return 'network_delivery';
+  }
+  if (httpStatus >= 500) {
+    return 'provider_server_error';
+  }
+  if (isHtml) {
+    return httpStatus === 403 ? 'rate_limited' : 'unexpected_html_response';
+  }
+  return 'api_rejection';
+}
+
+function buildHumanFailureReason(
+  category: SmsFailureCategory,
+  httpStatus: number,
+  providerLabel: string,
+  detail: string
+): string {
+  const cleanDetail = detail.replace(/\s+/g, ' ').trim().slice(0, 220);
+  const httpTag = httpStatus > 0 ? `HTTP ${httpStatus}` : 'No HTTP response';
+  switch (category) {
+    case 'invalid_phone':
+      return `Invalid or unreachable recipient phone number (${httpTag}${providerLabel ? `, ${providerLabel}` : ''})${cleanDetail ? `: ${cleanDetail}` : ''}.`;
+    case 'sender_id':
+      return `Sender ID rejected or unapproved by NextSMS (${httpTag}${providerLabel ? `, ${providerLabel}` : ''})${cleanDetail ? `: ${cleanDetail}` : ''}.`;
+    case 'insufficient_balance':
+      return `Insufficient NextSMS SMS credit balance (${httpTag}${providerLabel ? `, ${providerLabel}` : ''})${cleanDetail ? `: ${cleanDetail}` : ''}.`;
+    case 'auth_error':
+      return `NextSMS API authentication failed (${httpTag})${cleanDetail ? `: ${cleanDetail}` : '. Verify API token/credentials.'}`;
+    case 'rate_limited':
+      return `NextSMS gateway rate-limited or blocked burst request (${httpTag})${cleanDetail ? `: ${cleanDetail}` : ''} — safe to retry failed recipients.`;
+    case 'network_delivery':
+      return `Mobile carrier/network delivery failure (${providerLabel || httpTag})${cleanDetail ? `: ${cleanDetail}` : ''}.`;
+    case 'provider_server_error':
+      return `NextSMS server error (${httpTag}${cleanDetail ? `: ${cleanDetail}` : ''}) — temporary provider outage or overload; safe to retry.`;
+    case 'unexpected_html_response':
+      return `NextSMS returned an HTML page instead of JSON (${httpTag}${cleanDetail ? `: "${cleanDetail}"` : ''}) — temporary gateway/proxy response; safe to retry.`;
+    case 'timeout':
+      return `NextSMS request timed out after 15 seconds (${httpTag}) — safe to retry.`;
+    case 'network_error':
+      return `Network connection error reaching NextSMS${cleanDetail ? `: ${cleanDetail}` : ''}.`;
+    case 'api_rejection':
+      return `NextSMS API rejected message (${httpTag}${providerLabel ? `, ${providerLabel}` : ''})${cleanDetail ? `: ${cleanDetail}` : ''}.`;
+    default:
+      return cleanDetail || `NextSMS response (${httpTag}).`;
+  }
+}
+
+function classifyNextSmsMessageStatus(
+  httpStatus: number,
+  groupNameRaw: string,
+  statusNameRaw: string,
+  descriptionRaw: string
+): {
+  ok: boolean;
+  deliveryStatus: 'submitted' | 'delivered' | 'rejected' | 'failed';
+  providerStatus: SmsRecipientDeliveryStatus;
+  failureCategory: SmsFailureCategory;
+  reason: string;
+} {
+  const groupName = groupNameRaw.trim().toUpperCase();
+  const statusName = statusNameRaw.trim().toUpperCase();
+  const description = descriptionRaw.trim();
+  const providerLabel = [groupName, statusName].filter(Boolean).join('/');
+
+  if (
+    groupName === 'DELIVERED' ||
+    statusName === 'DELIVERED_TO_HANDSET' ||
+    statusName === 'DELIVERED'
+  ) {
+    return {
+      ok: true,
+      deliveryStatus: 'delivered',
+      providerStatus: 'delivered',
+      failureCategory: 'none',
+      reason: description || 'Confirmed delivered to recipient handset.',
+    };
+  }
+
+  if (
+    groupName === 'REJECTED' ||
+    statusName.includes('REJECTED') ||
+    statusName.includes('INVALID') ||
+    statusName.includes('NOT_ENOUGH_CREDITS')
+  ) {
+    const category = classifyNextSmsFailureCategory(httpStatus, groupName, statusName, description, false);
+    return {
+      ok: false,
+      deliveryStatus: 'rejected',
+      providerStatus: 'rejected',
+      failureCategory: category,
+      reason: buildHumanFailureReason(category, httpStatus, providerLabel, description || statusName || 'Rejected by gateway'),
+    };
+  }
+
+  if (
+    groupName === 'UNDELIVERABLE' ||
+    groupName === 'EXPIRED' ||
+    groupName === 'FAILED' ||
+    statusName.includes('UNDELIVERABLE') ||
+    statusName.includes('EXPIRED') ||
+    statusName.includes('FAILED')
+  ) {
+    const category = classifyNextSmsFailureCategory(httpStatus, groupName, statusName, description, false);
+    return {
+      ok: false,
+      deliveryStatus: 'failed',
+      providerStatus: 'failed',
+      failureCategory: category,
+      reason: buildHumanFailureReason(category, httpStatus, providerLabel, description || statusName || 'Undeliverable on carrier network'),
+    };
+  }
+
+  if (
+    statusName === 'PENDING_WAITING_DELIVERY' ||
+    statusName === 'PENDING_SENDING' ||
+    groupName === 'QUEUED'
+  ) {
+    return {
+      ok: true,
+      deliveryStatus: 'submitted',
+      providerStatus: 'pending',
+      failureCategory: 'none',
+      reason: description || 'Queued at NextSMS gateway; awaiting carrier confirmation.',
+    };
+  }
+
+  // PENDING_ACCEPTED / PENDING_ENROUTE / ACCEPTED / SENT -> accepted by provider, NOT yet confirmed delivered!
+  return {
+    ok: true,
+    deliveryStatus: 'submitted',
+    providerStatus: 'accepted',
+    failureCategory: 'none',
+    reason: description || 'Accepted by NextSMS for delivery (awaiting handset delivery report).',
+  };
+}
+
+function parseNextSmsSendResponse(
+  httpStatus: number,
+  contentType: string,
+  rawText: string,
+  endpointUsed: string,
+  authMode: 'v2_bearer' | 'v1_basic',
+  reference: string
+): NextSmsSendResult {
+  const trimmed = rawText.trim();
+  const isHtmlContentType = contentType.toLowerCase().includes('text/html');
+  const looksLikeHtml =
+    isHtmlContentType ||
+    trimmed.startsWith('<!doctype') ||
+    trimmed.startsWith('<!DOCTYPE') ||
+    trimmed.startsWith('<html') ||
+    trimmed.startsWith('<HTML') ||
+    /^<(head|body|title|h1|center)\b/i.test(trimmed);
+
+  let parsed: unknown = null;
+  let isJson = false;
+  if (trimmed && !looksLikeHtml) {
+    try {
+      parsed = JSON.parse(trimmed);
+      isJson = true;
+    } catch {
+      parsed = trimmed;
+    }
+  } else {
+    parsed = trimmed;
+  }
+
+  if (looksLikeHtml) {
+    const htmlSummary = extractHtmlErrorSummary(trimmed);
+    const category = classifyNextSmsFailureCategory(httpStatus, 'HTML_RESPONSE', `HTTP_${httpStatus || 502}_HTML`, htmlSummary, true);
+    const reason = buildHumanFailureReason(category, httpStatus || 502, `HTTP_${httpStatus || 502}_HTML`, htmlSummary);
+    return {
+      ok: false,
+      status: httpStatus || 502,
+      httpStatus: httpStatus || 502,
+      deliveryStatus: 'failed',
+      providerStatus: 'failed',
+      messageId: '',
+      reference,
+      endpointUsed,
+      authMode,
+      providerGroupName: 'HTML_RESPONSE',
+      providerStatusName: `HTTP_${httpStatus || 502}_HTML`,
+      providerDescription: htmlSummary || `Unexpected HTML response (HTTP ${httpStatus || 502})`,
+      failureCategory: category,
+      rawResponseSnippet: (htmlSummary || trimmed).slice(0, 320),
+      raw: trimmed.slice(0, 320),
+      errorCode: category === 'rate_limited' ? 'PROVIDER_RATE_LIMITED' : category === 'provider_server_error' ? `PROVIDER_HTTP_${httpStatus || 502}` : 'PROVIDER_HTML_RESPONSE',
+      error: reason,
+    };
+  }
+
+  if (httpStatus < 200 || httpStatus >= 300) {
+    let detail = trimmed.slice(0, 240);
+    let groupName = `HTTP_${httpStatus}`;
+    let statusName = `HTTP_${httpStatus}`;
+    if (isJson && typeof parsed === 'object' && parsed !== null) {
+      const obj = parsed as Record<string, unknown>;
+      const reqErr = (obj.requestError as Record<string, unknown> | undefined)?.serviceException as Record<string, unknown> | undefined;
+      if (reqErr) {
+        statusName = String(reqErr.messageId || statusName);
+        detail = String(reqErr.text || JSON.stringify(reqErr)).slice(0, 240);
+      } else if (typeof obj.message === 'string' && obj.message.trim()) {
+        detail = obj.message.trim().slice(0, 240);
+      } else if (typeof obj.error === 'string' && obj.error.trim()) {
+        detail = obj.error.trim().slice(0, 240);
+      } else {
+        detail = JSON.stringify(obj).slice(0, 240);
+      }
+    }
+    const category = classifyNextSmsFailureCategory(httpStatus, groupName, statusName, detail, false);
+    const isApiRejected = httpStatus === 400 || httpStatus === 422 || category === 'invalid_phone' || category === 'sender_id' || category === 'insufficient_balance';
+    const reason = buildHumanFailureReason(category, httpStatus, statusName, detail);
+    return {
+      ok: false,
+      status: httpStatus,
+      httpStatus,
+      deliveryStatus: isApiRejected ? 'rejected' : 'failed',
+      providerStatus: isApiRejected ? 'rejected' : 'failed',
+      messageId: '',
+      reference,
+      endpointUsed,
+      authMode,
+      providerGroupName: groupName,
+      providerStatusName: statusName,
+      providerDescription: detail || `HTTP ${httpStatus}`,
+      failureCategory: category,
+      rawResponseSnippet: trimmed.slice(0, 320),
+      raw: parsed,
+      errorCode: category === 'auth_error' ? 'PROVIDER_AUTH_FAILED' : `PROVIDER_HTTP_${httpStatus}`,
+      error: reason,
+    };
+  }
+
+  let messageId = '';
+  if (isJson && typeof parsed === 'object' && parsed !== null) {
+    const obj = parsed as Record<string, unknown>;
+    if (typeof obj.messageId === 'string' || typeof obj.messageId === 'number') {
+      messageId = String(obj.messageId);
+    } else if (typeof obj.data === 'object' && obj.data !== null) {
+      const d = obj.data as Record<string, unknown>;
+      if (typeof d.messageId === 'string' || typeof d.messageId === 'number') {
+        messageId = String(d.messageId);
+      }
+    }
+
+    if (Array.isArray(obj.messages) && obj.messages.length > 0) {
+      const first = obj.messages[0] as Record<string, unknown>;
+      if (typeof first.messageId === 'string' || typeof first.messageId === 'number') {
+        messageId = String(first.messageId);
+      }
+      const st = first.status as Record<string, unknown> | undefined;
+      const groupName = typeof st?.groupName === 'string' ? st.groupName.toUpperCase() : '';
+      const statusName = typeof st?.name === 'string' ? st.name.toUpperCase() : '';
+      const description = typeof st?.description === 'string' ? st.description : '';
+      const classified = classifyNextSmsMessageStatus(httpStatus, groupName, statusName, description);
+      return {
+        ok: classified.ok,
+        status: classified.ok ? httpStatus : 422,
+        httpStatus,
+        deliveryStatus: classified.deliveryStatus,
+        providerStatus: classified.providerStatus,
+        messageId,
+        reference,
+        endpointUsed,
+        authMode,
+        providerGroupName: groupName || (classified.ok ? 'ACCEPTED' : 'REJECTED'),
+        providerStatusName: statusName || (classified.ok ? 'PENDING_ACCEPTED' : 'REJECTED'),
+        providerDescription: classified.reason,
+        failureCategory: classified.failureCategory,
+        rawResponseSnippet: trimmed.slice(0, 320),
+        raw: parsed,
+        errorCode: classified.ok ? undefined : `NEXTSMS_${statusName || groupName || 'REJECTED'}`,
+        error: classified.ok ? undefined : classified.reason,
+      };
+    }
+
+    if (obj.success === false || obj.error) {
+      const detail = String(obj.error || obj.message || JSON.stringify(obj)).slice(0, 240);
+      const category = classifyNextSmsFailureCategory(httpStatus, 'REJECTED', 'ERROR_BODY', detail, false);
+      const reason = buildHumanFailureReason(category, httpStatus, 'REJECTED', detail);
+      return {
+        ok: false,
+        status: 422,
+        httpStatus,
+        deliveryStatus: 'rejected',
+        providerStatus: 'rejected',
+        messageId,
+        reference,
+        endpointUsed,
+        authMode,
+        providerGroupName: 'REJECTED',
+        providerStatusName: 'NEXTSMS_ERROR_BODY',
+        providerDescription: detail,
+        failureCategory: category,
+        rawResponseSnippet: trimmed.slice(0, 320),
+        raw: parsed,
+        errorCode: 'NEXTSMS_ERROR_BODY',
+        error: reason,
+      };
+    }
+  }
+
+  // Non-JSON 2xx body with no structured confirmation -> treat cautiously as failed rather than fake delivered
+  if (!isJson && trimmed) {
+    const detail = trimmed.slice(0, 200);
+    return {
+      ok: false,
+      status: httpStatus,
+      httpStatus,
+      deliveryStatus: 'failed',
+      providerStatus: 'failed',
+      messageId: '',
+      reference,
+      endpointUsed,
+      authMode,
+      providerGroupName: 'UNEXPECTED_BODY',
+      providerStatusName: 'NON_JSON_RESPONSE',
+      providerDescription: detail,
+      failureCategory: 'unexpected_html_response',
+      rawResponseSnippet: trimmed.slice(0, 320),
+      raw: trimmed.slice(0, 320),
+      errorCode: 'PROVIDER_NON_JSON',
+      error: `NextSMS returned an unexpected non-JSON response (HTTP ${httpStatus}): ${detail}`,
+    };
+  }
+
+  // Generic HTTP 200 JSON accepted response without explicit DELIVERED_TO_HANDSET -> accepted (NOT delivered)
+  return {
+    ok: true,
+    status: httpStatus,
+    httpStatus,
+    deliveryStatus: 'submitted',
+    providerStatus: 'accepted',
+    messageId,
+    reference,
+    endpointUsed,
+    authMode,
+    providerGroupName: 'ACCEPTED',
+    providerStatusName: 'PROVIDER_ACCEPTED',
+    providerDescription: 'Accepted by NextSMS gateway (awaiting handset delivery report).',
+    failureCategory: 'none',
+    rawResponseSnippet: trimmed.slice(0, 320),
+    raw: parsed,
+  };
 }
 
 async function callNextSmsSendSingle(
@@ -921,140 +1389,153 @@ async function callNextSmsSendSingle(
       signal: AbortSignal.timeout(15_000),
     });
     const rawText = await resp.text();
+    const contentType = resp.headers.get('content-type') || '';
+    return parseNextSmsSendResponse(resp.status, contentType, rawText, authCfg.singleUrl, authCfg.mode, reference);
+  } catch (err) {
+    const isTimeout = err instanceof Error && (err.name === 'TimeoutError' || err.name === 'AbortError');
+    const category: SmsFailureCategory = isTimeout ? 'timeout' : 'network_error';
+    const rawMsg = err instanceof Error ? err.message : 'Unknown network error';
+    const reason = buildHumanFailureReason(category, isTimeout ? 504 : 0, isTimeout ? 'TIMEOUT' : 'NETWORK_ERROR', rawMsg);
+    return {
+      ok: false,
+      status: isTimeout ? 504 : 502,
+      httpStatus: isTimeout ? 504 : 0,
+      deliveryStatus: 'failed',
+      providerStatus: 'failed',
+      messageId: '',
+      reference,
+      endpointUsed: authCfg.singleUrl,
+      authMode: authCfg.mode,
+      providerGroupName: isTimeout ? 'TIMEOUT' : 'NETWORK_ERROR',
+      providerStatusName: isTimeout ? 'PROVIDER_TIMEOUT' : 'PROVIDER_NETWORK_ERROR',
+      providerDescription: reason,
+      failureCategory: category,
+      rawResponseSnippet: rawMsg.slice(0, 320),
+      errorCode: isTimeout ? 'PROVIDER_TIMEOUT' : 'PROVIDER_NETWORK_ERROR',
+      error: reason,
+    };
+  }
+}
+
+interface NextSmsDeliveryReportLookup {
+  found: boolean;
+  httpStatus: number;
+  providerStatus: SmsRecipientDeliveryStatus;
+  providerGroupName: string;
+  providerStatusName: string;
+  providerDescription: string;
+  failureCategory: SmsFailureCategory;
+  deliveredAtIso?: string;
+  rawResponseSnippet: string;
+}
+
+async function callNextSmsFetchDeliveryReport(
+  apiToken: string,
+  messageId: string,
+  reference?: string
+): Promise<NextSmsDeliveryReportLookup> {
+  const authCfg = buildNextSmsAuth(apiToken);
+  const qs = new URLSearchParams();
+  if (messageId) qs.set('messageId', messageId);
+  else if (reference) qs.set('reference', reference);
+  const url = `${authCfg.reportsUrl}?${qs.toString()}`;
+  try {
+    const resp = await fetch(url, {
+      method: 'GET',
+      headers: {
+        Authorization: authCfg.headerValue,
+        Accept: 'application/json',
+      },
+      signal: AbortSignal.timeout(12_000),
+    });
+    const rawText = await resp.text();
     const trimmed = rawText.trim();
+    const contentType = (resp.headers.get('content-type') || '').toLowerCase();
     const looksLikeHtml =
+      contentType.includes('text/html') ||
       trimmed.startsWith('<!doctype') ||
       trimmed.startsWith('<!DOCTYPE') ||
       trimmed.startsWith('<html') ||
       trimmed.startsWith('<HTML');
 
-    let parsed: unknown = null;
-    if (trimmed && !looksLikeHtml) {
-      try {
-        parsed = JSON.parse(trimmed);
-      } catch {
-        parsed = trimmed;
-      }
-    } else {
-      parsed = trimmed;
-    }
-
-    if (looksLikeHtml) {
+    if (looksLikeHtml || !resp.ok) {
+      const summary = looksLikeHtml ? extractHtmlErrorSummary(trimmed) : trimmed.slice(0, 200);
       return {
-        ok: false,
-        status: resp.status || 502,
-        deliveryStatus: 'failed',
-        messageId: '',
-        endpointUsed: authCfg.singleUrl,
-        authMode: authCfg.mode,
-        raw: trimmed.slice(0, 220),
-        errorCode: 'PROVIDER_HTML_RESPONSE',
-        error: `NextSMS (${authCfg.singleUrl}) returned an unexpected HTML page (HTTP ${resp.status}). Verify endpoint and credentials.`,
+        found: false,
+        httpStatus: resp.status,
+        providerStatus: 'accepted',
+        providerGroupName: 'DLR_UNAVAILABLE',
+        providerStatusName: `HTTP_${resp.status}`,
+        providerDescription: summary || `Delivery report endpoint returned HTTP ${resp.status}`,
+        failureCategory: 'none',
+        rawResponseSnippet: (summary || trimmed).slice(0, 320),
       };
     }
 
-    if (!resp.ok) {
-      const detail =
-        typeof parsed === 'object' && parsed !== null
-          ? JSON.stringify(parsed).slice(0, 220)
-          : trimmed.slice(0, 220);
+    let parsed: Record<string, unknown> | null = null;
+    try {
+      parsed = JSON.parse(trimmed) as Record<string, unknown>;
+    } catch {
       return {
-        ok: false,
-        status: resp.status,
-        deliveryStatus: resp.status === 400 || resp.status === 422 ? 'rejected' : 'failed',
-        messageId: '',
-        endpointUsed: authCfg.singleUrl,
-        authMode: authCfg.mode,
-        raw: parsed,
-        errorCode: resp.status === 401 || resp.status === 403 ? 'PROVIDER_AUTH_FAILED' : `PROVIDER_HTTP_${resp.status}`,
-        error: `NextSMS (${authCfg.singleUrl}) HTTP ${resp.status}: ${detail || 'Request failed'}`,
+        found: false,
+        httpStatus: resp.status,
+        providerStatus: 'accepted',
+        providerGroupName: 'DLR_UNPARSEABLE',
+        providerStatusName: 'NON_JSON',
+        providerDescription: 'Delivery report response was not JSON.',
+        failureCategory: 'none',
+        rawResponseSnippet: trimmed.slice(0, 320),
       };
     }
 
-    let messageId = '';
-    let deliveryStatus: 'submitted' | 'delivered' | 'rejected' | 'failed' = 'submitted';
-
-    if (typeof parsed === 'object' && parsed !== null) {
-      const obj = parsed as Record<string, unknown>;
-      if (typeof obj.messageId === 'string' || typeof obj.messageId === 'number') {
-        messageId = String(obj.messageId);
-      } else if (typeof obj.data === 'object' && obj.data !== null) {
-        const d = obj.data as Record<string, unknown>;
-        if (typeof d.messageId === 'string' || typeof d.messageId === 'number') {
-          messageId = String(d.messageId);
-        }
-      }
-
-      // Inspect NextSMS messages[] array for real provider messageId and status group
-      if (Array.isArray(obj.messages) && obj.messages.length > 0) {
-        const first = obj.messages[0] as Record<string, unknown>;
-        if (typeof first.messageId === 'string' || typeof first.messageId === 'number') {
-          messageId = String(first.messageId);
-        }
-        const st = first.status as Record<string, unknown> | undefined;
-        const groupName = typeof st?.groupName === 'string' ? st.groupName.toUpperCase() : '';
-        const statusName = typeof st?.name === 'string' ? st.name.toUpperCase() : '';
-        if (
-          groupName === 'REJECTED' ||
-          groupName === 'UNDELIVERABLE' ||
-          groupName === 'EXPIRED' ||
-          statusName.includes('REJECTED')
-        ) {
-          return {
-            ok: false,
-            status: 422,
-            deliveryStatus: 'rejected',
-            messageId,
-            endpointUsed: authCfg.singleUrl,
-            authMode: authCfg.mode,
-            raw: parsed,
-            errorCode: `NEXTSMS_${groupName || 'REJECTED'}`,
-            error: `NextSMS ${groupName || 'REJECTED'}: ${String(st?.description || st?.name || 'Message rejected by gateway')}`,
-          };
-        }
-        if (groupName === 'DELIVERED' || statusName === 'DELIVERED_TO_HANDSET') {
-          deliveryStatus = 'delivered';
-        } else {
-          // PENDING / ACCEPTED / SENT = submitted to provider, awaiting handset DLR
-          deliveryStatus = 'submitted';
-        }
-      } else if (obj.success === false || obj.error) {
-        return {
-          ok: false,
-          status: 422,
-          deliveryStatus: 'rejected',
-          messageId,
-          endpointUsed: authCfg.singleUrl,
-          authMode: authCfg.mode,
-          raw: parsed,
-          errorCode: 'NEXTSMS_ERROR_BODY',
-          error: `NextSMS rejected the message: ${String(obj.error || obj.message || JSON.stringify(obj).slice(0, 180))}`,
-        };
-      }
+    const list = Array.isArray(parsed.results)
+      ? parsed.results
+      : Array.isArray(parsed.messages)
+        ? parsed.messages
+        : Array.isArray(parsed.data)
+          ? parsed.data
+          : [];
+    if (list.length === 0) {
+      return {
+        found: false,
+        httpStatus: resp.status,
+        providerStatus: 'accepted',
+        providerGroupName: 'PENDING',
+        providerStatusName: 'DLR_NOT_YET_AVAILABLE',
+        providerDescription: 'No carrier delivery report received yet; SMS remains accepted/in transit.',
+        failureCategory: 'none',
+        rawResponseSnippet: trimmed.slice(0, 320),
+      };
     }
 
+    const entry = list[0] as Record<string, unknown>;
+    const st = (entry.status || {}) as Record<string, unknown>;
+    const groupName = typeof st.groupName === 'string' ? st.groupName.toUpperCase() : '';
+    const statusName = typeof st.name === 'string' ? st.name.toUpperCase() : '';
+    const description = typeof st.description === 'string' ? st.description : '';
+    const doneAt = typeof entry.doneAt === 'string' ? entry.doneAt : typeof entry.sentAt === 'string' ? entry.sentAt : '';
+    const classified = classifyNextSmsMessageStatus(resp.status, groupName, statusName, description);
     return {
-      ok: true,
-      status: resp.status,
-      deliveryStatus,
-      messageId,
-      endpointUsed: authCfg.singleUrl,
-      authMode: authCfg.mode,
-      raw: parsed,
+      found: true,
+      httpStatus: resp.status,
+      providerStatus: classified.providerStatus,
+      providerGroupName: groupName || 'PENDING',
+      providerStatusName: statusName || 'PENDING',
+      providerDescription: classified.reason,
+      failureCategory: classified.failureCategory,
+      deliveredAtIso: classified.providerStatus === 'delivered' ? doneAt || new Date().toISOString() : undefined,
+      rawResponseSnippet: trimmed.slice(0, 320),
     };
   } catch (err) {
-    const isTimeout = err instanceof Error && (err.name === 'TimeoutError' || err.name === 'AbortError');
     return {
-      ok: false,
-      status: isTimeout ? 504 : 502,
-      deliveryStatus: 'failed',
-      messageId: '',
-      endpointUsed: authCfg.singleUrl,
-      authMode: authCfg.mode,
-      errorCode: isTimeout ? 'PROVIDER_TIMEOUT' : 'PROVIDER_NETWORK_ERROR',
-      error: isTimeout
-        ? `NextSMS (${authCfg.singleUrl}) timed out after 15 seconds. Please retry.`
-        : `Network error calling NextSMS (${authCfg.singleUrl}): ${err instanceof Error ? err.message : 'Unknown'}`,
+      found: false,
+      httpStatus: 0,
+      providerStatus: 'accepted',
+      providerGroupName: 'DLR_FETCH_ERROR',
+      providerStatusName: 'DLR_FETCH_ERROR',
+      providerDescription: err instanceof Error ? err.message : 'Unable to query NextSMS delivery report.',
+      failureCategory: 'none',
+      rawResponseSnippet: (err instanceof Error ? err.message : '').slice(0, 320),
     };
   }
 }
@@ -9131,7 +9612,218 @@ ${JSON.stringify(compactCustomers)}`;
     }
   });
 
+  // =========================================================================
+  // SUPER ADMIN COMMUNICATION BROADCAST, PER-RECIPIENT TRACKING, DLR & RETRY
+  // =========================================================================
+
+  const commBroadcastInFlight = new Set<string>();
+  const commBroadcastIdemCache = new Map<string, { expiresAt: number; payload: Record<string, unknown> }>();
+  const commRetryInFlight = new Set<string>();
+  const commRetryIdemCache = new Map<string, { expiresAt: number; payload: Record<string, unknown> }>();
+
+  const sleepMs = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+
+  function pruneIdemMap(map: Map<string, { expiresAt: number; payload: Record<string, unknown> }>) {
+    const now = Date.now();
+    if (map.size > 200) {
+      for (const [k, v] of map.entries()) {
+        if (v.expiresAt <= now) map.delete(k);
+      }
+    }
+  }
+
+  function makeRecipientDocId(index: number, normalizedPhone: string, rawSeed: string): string {
+    const safePhone = normalizedPhone.replace(/[^0-9]/g, '').slice(-15);
+    if (safePhone) {
+      return `rcpt_${String(index).padStart(4, '0')}_${safePhone}`.slice(0, 100);
+    }
+    const hash = crypto.createHash('sha1').update(`${index}:${rawSeed}`).digest('hex').slice(0, 12);
+    return `rcpt_${String(index).padStart(4, '0')}_${hash}`;
+  }
+
+  async function resolvePlatformNextSmsConfig(
+    idToken: string
+  ): Promise<{ token: string; senderId: string }> {
+    const platSettings = (await fetchFirestoreDocAsUser('platformSettings/default', idToken).catch(() => null)) || {};
+    let nextSmsToken = process.env.PLATFORM_NEXTSMS_API_TOKEN || '';
+    if (!nextSmsToken) {
+      const secretDoc = await fetchFirestoreDocAsUser('platformSecrets/nextsms', idToken).catch(() => null);
+      if (secretDoc) {
+        nextSmsToken = decryptSecret(secretDoc);
+      }
+    }
+    const nextSmsSenderId = String(
+      platSettings.platformSmsSenderId || process.env.PLATFORM_NEXTSMS_SENDER_ID || ''
+    ).trim();
+    return { token: nextSmsToken, senderId: nextSmsSenderId };
+  }
+
+  interface CommRecipientRecord {
+    id: string;
+    logId: string;
+    recipientName: string;
+    phone: string;
+    normalizedPhone: string;
+    tenantId: string;
+    tenantName: string;
+    role: string;
+    channel: 'sms';
+    status: SmsRecipientDeliveryStatus;
+    httpStatus: number;
+    providerMessageId: string;
+    providerReference: string;
+    providerGroupName: string;
+    providerStatusName: string;
+    providerMessage: string;
+    failureCategory: SmsFailureCategory;
+    failureReason: string;
+    rawResponseSnippet: string;
+    attemptCount: number;
+    lastAttemptAtIso: string;
+    deliveredAtIso: string;
+  }
+
+  const FAILURE_CATEGORY_LABELS: Record<SmsFailureCategory, string> = {
+    none: 'No Error',
+    invalid_phone: 'Invalid Phone Number',
+    sender_id: 'Sender ID Rejected',
+    insufficient_balance: 'Insufficient NextSMS Balance',
+    auth_error: 'NextSMS Auth Error',
+    rate_limited: 'Gateway Rate Limit',
+    network_delivery: 'Network/Carrier Delivery Failure',
+    provider_server_error: 'NextSMS Server Error',
+    unexpected_html_response: 'Unexpected HTML Response',
+    api_rejection: 'NextSMS API Rejection',
+    timeout: 'Provider Timeout',
+    network_error: 'Network Connection Error',
+  };
+
+  function computeCommAggregateFromRecipients(
+    recipients: CommRecipientRecord[],
+    inAppDeliveredCount: number,
+    inAppFailedCount: number
+  ): {
+    deliveredCount: number;
+    acceptedCount: number;
+    sentCount: number;
+    pendingCount: number;
+    rejectedCount: number;
+    failedCount: number;
+    status: 'delivered' | 'accepted' | 'sent' | 'partial' | 'failed' | 'pending';
+    errorSummary: string;
+  } {
+    let deliveredCount = 0;
+    let acceptedCount = 0;
+    let pendingCount = 0;
+    let rejectedCount = 0;
+    let failedCount = 0;
+    const categoryBuckets = new Map<string, { count: number; sampleReason: string }>();
+
+    for (const r of recipients) {
+      if (r.status === 'delivered') deliveredCount += 1;
+      else if (r.status === 'accepted') acceptedCount += 1;
+      else if (r.status === 'pending') pendingCount += 1;
+      else if (r.status === 'rejected') rejectedCount += 1;
+      else failedCount += 1;
+
+      if (r.status === 'failed' || r.status === 'rejected') {
+        const cat = r.failureCategory && r.failureCategory !== 'none' ? r.failureCategory : 'api_rejection';
+        const httpLabel = r.httpStatus > 0 ? `HTTP ${r.httpStatus}` : '';
+        const bucketKey = `${FAILURE_CATEGORY_LABELS[cat] || cat}${httpLabel ? ` (${httpLabel})` : ''}`;
+        const existing = categoryBuckets.get(bucketKey);
+        if (existing) {
+          existing.count += 1;
+        } else {
+          categoryBuckets.set(bucketKey, {
+            count: 1,
+            sampleReason: (r.failureReason || r.providerMessage || 'Delivery failed').slice(0, 180),
+          });
+        }
+      }
+    }
+
+    const totalSms = recipients.length;
+    const totalUnsuccessful = failedCount + rejectedCount + inAppFailedCount;
+    const totalProgressed = deliveredCount + acceptedCount + pendingCount + inAppDeliveredCount;
+
+    let status: 'delivered' | 'accepted' | 'sent' | 'partial' | 'failed' | 'pending' = 'pending';
+    if (totalUnsuccessful > 0 && totalProgressed === 0) {
+      status = 'failed';
+    } else if (totalUnsuccessful > 0 && totalProgressed > 0) {
+      status = 'partial';
+    } else if (totalSms > 0) {
+      if (deliveredCount === totalSms) {
+        status = 'delivered';
+      } else if (acceptedCount > 0 || deliveredCount > 0) {
+        status = 'accepted';
+      } else {
+        status = 'pending';
+      }
+    } else if (inAppDeliveredCount > 0) {
+      status = 'delivered';
+    }
+
+    const summaryParts: string[] = [];
+    for (const [label, info] of categoryBuckets.entries()) {
+      summaryParts.push(`${label} ×${info.count}: ${info.sampleReason}`);
+    }
+    if (inAppFailedCount > 0) {
+      summaryParts.push(`In-App notification write failed ×${inAppFailedCount}`);
+    }
+    const errorSummary = clampServerStr(summaryParts.join(' | '), 780);
+
+    return {
+      deliveredCount,
+      acceptedCount,
+      sentCount: acceptedCount,
+      pendingCount,
+      rejectedCount,
+      failedCount,
+      status,
+      errorSummary,
+    };
+  }
+
+  function parseStoredRecipientDoc(doc: Record<string, unknown>, logId: string): CommRecipientRecord {
+    const rawStatus = String(doc.status || 'failed');
+    const status: SmsRecipientDeliveryStatus =
+      rawStatus === 'delivered' ||
+      rawStatus === 'accepted' ||
+      rawStatus === 'pending' ||
+      rawStatus === 'rejected' ||
+      rawStatus === 'failed'
+        ? rawStatus
+        : 'failed';
+    const rawCat = String(doc.failureCategory || 'none') as SmsFailureCategory;
+    const validCat: SmsFailureCategory = rawCat in FAILURE_CATEGORY_LABELS ? rawCat : 'none';
+    return {
+      id: String(doc.id || ''),
+      logId: String(doc.logId || logId),
+      recipientName: String(doc.recipientName || ''),
+      phone: String(doc.phone || ''),
+      normalizedPhone: String(doc.normalizedPhone || ''),
+      tenantId: String(doc.tenantId || ''),
+      tenantName: String(doc.tenantName || ''),
+      role: String(doc.role || 'external'),
+      channel: 'sms',
+      status,
+      httpStatus: Number(doc.httpStatus || 0),
+      providerMessageId: String(doc.providerMessageId || ''),
+      providerReference: String(doc.providerReference || ''),
+      providerGroupName: String(doc.providerGroupName || ''),
+      providerStatusName: String(doc.providerStatusName || ''),
+      providerMessage: String(doc.providerMessage || ''),
+      failureCategory: validCat,
+      failureReason: String(doc.failureReason || ''),
+      rawResponseSnippet: String(doc.rawResponseSnippet || ''),
+      attemptCount: Math.max(1, Number(doc.attemptCount || 1)),
+      lastAttemptAtIso: String(doc.lastAttemptAtIso || ''),
+      deliveredAtIso: String(doc.deliveredAtIso || ''),
+    };
+  }
+
   app.post('/api/admin/communication/broadcast', async (req: Request, res: Response) => {
+    let activeIdemKey = '';
     try {
       const admin = await requireSuperAdmin(req);
       const body = (req.body || {}) as {
@@ -9145,7 +9837,32 @@ ${JSON.stringify(compactCustomers)}`;
         broadcastAllTenants?: unknown;
         recipients?: unknown;
         targetTenantIds?: unknown;
+        idempotencyKey?: unknown;
       };
+
+      const rawIdemKey =
+        typeof body.idempotencyKey === 'string'
+          ? body.idempotencyKey.trim().replace(/[^A-Za-z0-9_-]/g, '').slice(0, 80)
+          : '';
+      if (rawIdemKey) {
+        pruneIdemMap(commBroadcastIdemCache);
+        const scopedKey = `${admin.uid}:${rawIdemKey}`;
+        const cached = commBroadcastIdemCache.get(scopedKey);
+        if (cached && cached.expiresAt > Date.now()) {
+          res.json({ ...cached.payload, deduplicated: true });
+          return;
+        }
+        if (commBroadcastInFlight.has(scopedKey)) {
+          res.status(409).json({
+            success: false,
+            errorCode: 'DUPLICATE_SUBMISSION_IN_PROGRESS',
+            error: 'This broadcast is already being dispatched. Please wait to avoid duplicate SMS sends.',
+          });
+          return;
+        }
+        activeIdemKey = scopedKey;
+        commBroadcastInFlight.add(scopedKey);
+      }
 
       const title = typeof body.title === 'string' ? body.title.trim().slice(0, 140) : '';
       const message = typeof body.message === 'string' ? body.message.trim().slice(0, 1200) : '';
@@ -9179,7 +9896,22 @@ ${JSON.stringify(compactCustomers)}`;
 
       const rawRecipients = Array.isArray(body.recipients) ? body.recipients.slice(0, 500) : [];
       const seenPhones = new Set<string>();
-      const validSmsTargets: Array<{ phone: string; name: string }> = [];
+      const validSmsTargets: Array<{
+        phone: string;
+        rawPhone: string;
+        name: string;
+        tenantId: string;
+        tenantName: string;
+        role: string;
+      }> = [];
+      const invalidSmsTargets: Array<{
+        rawPhone: string;
+        name: string;
+        tenantId: string;
+        tenantName: string;
+        role: string;
+        reason: string;
+      }> = [];
       const tenantIdSet = new Set<string>();
       const sampleLabels: string[] = [];
 
@@ -9188,6 +9920,8 @@ ${JSON.stringify(compactCustomers)}`;
         const rec = item as Record<string, unknown>;
         const name = typeof rec.name === 'string' ? rec.name.trim().slice(0, 80) : '';
         const tid = typeof rec.tenantId === 'string' ? rec.tenantId.trim() : '';
+        const tenantName = typeof rec.tenantName === 'string' ? rec.tenantName.trim().slice(0, 100) : '';
+        const role = typeof rec.role === 'string' ? rec.role.trim().slice(0, 32) : 'external';
         if (tid && VALID_ID_REGEX.test(tid)) {
           tenantIdSet.add(tid);
         }
@@ -9199,12 +9933,30 @@ ${JSON.stringify(compactCustomers)}`;
               : '';
         if (rawPhone) {
           const check = normalizeAndValidatePhone(rawPhone);
-          if (check.valid && !seenPhones.has(check.normalized)) {
-            seenPhones.add(check.normalized);
-            validSmsTargets.push({ phone: check.normalized, name: name || check.normalized });
-            if (sampleLabels.length < 15) {
-              sampleLabels.push(name ? `${name} (${check.normalized})` : check.normalized);
+          if (check.valid) {
+            if (!seenPhones.has(check.normalized)) {
+              seenPhones.add(check.normalized);
+              validSmsTargets.push({
+                phone: check.normalized,
+                rawPhone,
+                name: name || check.normalized,
+                tenantId: VALID_ID_REGEX.test(tid) ? tid : '',
+                tenantName,
+                role,
+              });
+              if (sampleLabels.length < 15) {
+                sampleLabels.push(name ? `${name} (${check.normalized})` : check.normalized);
+              }
             }
+          } else {
+            invalidSmsTargets.push({
+              rawPhone: rawPhone.slice(0, 40),
+              name: name || rawPhone.slice(0, 40),
+              tenantId: VALID_ID_REGEX.test(tid) ? tid : '',
+              tenantName,
+              role,
+              reason: check.reason || 'Invalid phone number format',
+            });
           }
         } else if (name && sampleLabels.length < 15) {
           sampleLabels.push(name);
@@ -9226,7 +9978,7 @@ ${JSON.stringify(compactCustomers)}`;
       const wantsSms = channel === 'sms' || channel === 'both';
       const wantsInApp = channel === 'in_app' || channel === 'both';
 
-      if (wantsSms && validSmsTargets.length === 0 && !wantsInApp) {
+      if (wantsSms && validSmsTargets.length === 0 && invalidSmsTargets.length === 0 && !wantsInApp) {
         res.status(400).json({
           success: false,
           errorCode: 'NO_VALID_PHONES',
@@ -9247,15 +9999,9 @@ ${JSON.stringify(compactCustomers)}`;
       let nextSmsToken = '';
       let nextSmsSenderId = '';
       if (wantsSms && validSmsTargets.length > 0) {
-        const platSettings = (await fetchFirestoreDocAsUser('platformSettings/default', admin.token).catch(() => null)) || {};
-        nextSmsToken = process.env.PLATFORM_NEXTSMS_API_TOKEN || '';
-        if (!nextSmsToken) {
-          const secretDoc = await fetchFirestoreDocAsUser('platformSecrets/nextsms', admin.token).catch(() => null);
-          if (secretDoc) {
-            nextSmsToken = decryptSecret(secretDoc);
-          }
-        }
-        nextSmsSenderId = String(platSettings.platformSmsSenderId || process.env.PLATFORM_NEXTSMS_SENDER_ID || '').trim();
+        const smsCfg = await resolvePlatformNextSmsConfig(admin.token);
+        nextSmsToken = smsCfg.token;
+        nextSmsSenderId = smsCfg.senderId;
         if (!nextSmsToken) {
           res.status(400).json({
             success: false,
@@ -9276,46 +10022,97 @@ ${JSON.stringify(compactCustomers)}`;
 
       const logId = makeMultiShopId('comm');
       const smsEstimate = estimateSmsSegments(message, wantsSms ? validSmsTargets.length : 0);
+      const recipientRecords: CommRecipientRecord[] = [];
+      let rcptIdx = 0;
 
-      let sentCount = 0;
-      let deliveredCount = 0;
-      let failedCount = 0;
-      let pendingCount = 0;
-      const errorSamples: string[] = [];
+      // Record any invalid phone numbers independently as failed (never silently dropped)
+      if (wantsSms && invalidSmsTargets.length > 0) {
+        const nowIso = new Date().toISOString();
+        for (const inv of invalidSmsTargets) {
+          const id = makeRecipientDocId(rcptIdx, '', `${inv.rawPhone}:${inv.name}`);
+          rcptIdx += 1;
+          recipientRecords.push({
+            id,
+            logId,
+            recipientName: clampServerStr(inv.name, 100),
+            phone: clampServerStr(inv.rawPhone, 40),
+            normalizedPhone: '',
+            tenantId: inv.tenantId,
+            tenantName: clampServerStr(inv.tenantName, 100),
+            role: clampServerStr(inv.role, 32),
+            channel: 'sms',
+            status: 'failed',
+            httpStatus: 0,
+            providerMessageId: '',
+            providerReference: '',
+            providerGroupName: 'VALIDATION_FAILED',
+            providerStatusName: 'INVALID_PHONE_NUMBER',
+            providerMessage: inv.reason,
+            failureCategory: 'invalid_phone',
+            failureReason: `Invalid phone number (${inv.rawPhone}): ${inv.reason}`,
+            rawResponseSnippet: '',
+            attemptCount: 1,
+            lastAttemptAtIso: nowIso,
+            deliveredAtIso: '',
+          });
+        }
+      }
 
-      // 1. Chunked / batched SMS dispatch via existing NextSMS v2 integration
+      // 1. Paced SMS dispatch via existing NextSMS v2/v1 integration (concurrency=2 + 180ms pacing to avoid gateway HTML throttling)
       if (wantsSms && validSmsTargets.length > 0) {
-        const smsChunks = chunkArray(validSmsTargets, 8);
+        const smsChunks = chunkArray(validSmsTargets, 2);
         for (let cIdx = 0; cIdx < smsChunks.length; cIdx += 1) {
+          if (cIdx > 0) {
+            await sleepMs(180);
+          }
           const chunk = smsChunks[cIdx];
           const results = await Promise.all(
             chunk.map((target, tIdx) => {
               const ref = `${logId}_${cIdx}_${tIdx}`.slice(0, 64);
               return callNextSmsSendSingle(nextSmsToken, nextSmsSenderId, target.phone, message, ref).then((r) => ({
                 target,
+                ref,
                 result: r,
               }));
             })
           );
-          for (const { target, result } of results) {
-            if (result.ok) {
-              if (result.deliveryStatus === 'delivered') {
-                deliveredCount += 1;
-              } else {
-                sentCount += 1;
-              }
-            } else {
-              failedCount += 1;
-              if (errorSamples.length < 5) {
-                errorSamples.push(`${target.phone}: ${String(result.error || result.errorCode || 'Failed').slice(0, 90)}`);
-              }
-            }
+          const attemptIso = new Date().toISOString();
+          for (const { target, ref, result } of results) {
+            const id = makeRecipientDocId(rcptIdx, target.phone, target.name);
+            rcptIdx += 1;
+            const status: SmsRecipientDeliveryStatus = result.providerStatus;
+            recipientRecords.push({
+              id,
+              logId,
+              recipientName: clampServerStr(target.name, 100),
+              phone: clampServerStr(target.rawPhone || target.phone, 40),
+              normalizedPhone: target.phone,
+              tenantId: target.tenantId,
+              tenantName: clampServerStr(target.tenantName, 100),
+              role: clampServerStr(target.role, 32),
+              channel: 'sms',
+              status,
+              httpStatus: result.httpStatus,
+              providerMessageId: clampServerStr(result.messageId, 120),
+              providerReference: clampServerStr(result.reference || ref, 64),
+              providerGroupName: clampServerStr(result.providerGroupName, 64),
+              providerStatusName: clampServerStr(result.providerStatusName, 96),
+              providerMessage: clampServerStr(result.providerDescription || result.error || '', 320),
+              failureCategory: result.failureCategory,
+              failureReason: result.ok ? '' : clampServerStr(result.error || result.providerDescription || 'Delivery failed', 360),
+              rawResponseSnippet: clampServerStr(result.rawResponseSnippet, 340),
+              attemptCount: 1,
+              lastAttemptAtIso: attemptIso,
+              deliveredAtIso: status === 'delivered' ? attemptIso : '',
+            });
           }
         }
       }
 
       // 2. Chunked / batched In-App Notification dispatch via existing platformNotifications collection
       let inAppTenantCount = 0;
+      let inAppDeliveredCount = 0;
+      let inAppFailedCount = 0;
       if (wantsInApp) {
         const notifTargets = broadcastAllTenants ? ['all'] : targetTenantIds;
         inAppTenantCount = notifTargets.length;
@@ -9335,39 +10132,22 @@ ${JSON.stringify(compactCustomers)}`;
         for (const chunk of writeChunks) {
           try {
             await commitFirestoreBatchAsUser(chunk, admin.token);
-            deliveredCount += chunk.length;
-          } catch (batchErr) {
-            failedCount += chunk.length;
-            if (errorSamples.length < 5) {
-              errorSamples.push(
-                `In-app batch failed: ${batchErr instanceof Error ? batchErr.message.slice(0, 90) : 'Write error'}`
-              );
-            }
+            inAppDeliveredCount += chunk.length;
+          } catch {
+            inAppFailedCount += chunk.length;
           }
         }
       }
 
-      const totalSucceeded = sentCount + deliveredCount;
-      const status: 'sent' | 'delivered' | 'partial' | 'failed' | 'pending' =
-        totalSucceeded === 0 && failedCount > 0
-          ? 'failed'
-          : failedCount > 0 && totalSucceeded > 0
-            ? 'partial'
-            : deliveredCount > 0 && sentCount === 0
-              ? 'delivered'
-              : totalSucceeded > 0
-                ? 'sent'
-                : 'pending';
-
+      const agg = computeCommAggregateFromRecipients(recipientRecords, inAppDeliveredCount, inAppFailedCount);
       const totalRecipients = Math.max(
+        recipientRecords.length,
         rawRecipients.length,
-        validSmsTargets.length,
         broadcastAllTenants ? Math.max(1, targetTenantIds.length) : targetTenantIds.length
       );
       const adminName = clampServerStr(admin.email.split('@')[0] || 'Super Admin', 120) || 'Super Admin';
-      const errorSummary = clampServerStr(errorSamples.join(' | '), 400);
 
-      // Persist Communication Log + Central Audit Log atomically
+      // Persist parent Communication Log + Audit Log
       const auditId = makeMultiShopId('log');
       const persistWrites: FirestoreBatchWriteSpec[] = [
         {
@@ -9381,20 +10161,25 @@ ${JSON.stringify(compactCustomers)}`;
             recipientMethod,
             recipientMethodLabel: RECIPIENT_METHOD_LABELS[recipientMethod],
             totalRecipients,
-            smsRecipientCount: wantsSms ? validSmsTargets.length : 0,
+            smsRecipientCount: wantsSms ? recipientRecords.length : 0,
             inAppTenantCount,
-            sentCount,
-            deliveredCount,
-            failedCount,
-            pendingCount,
+            inAppDeliveredCount,
+            sentCount: agg.sentCount,
+            acceptedCount: agg.acceptedCount,
+            deliveredCount: agg.deliveredCount,
+            pendingCount: agg.pendingCount,
+            rejectedCount: agg.rejectedCount,
+            failedCount: agg.failedCount,
+            retryCount: 0,
+            idempotencyKey: rawIdemKey,
             estimatedSmsSegments: smsEstimate.totalEstimatedUnits,
-            status,
+            status: agg.status,
             senderUid: admin.uid,
             senderEmail: clampServerStr(admin.email, 200),
             senderName: adminName,
             targetTenantIds: broadcastAllTenants ? ['all'] : targetTenantIds.slice(0, 50),
             recipientSamples: sampleLabels.slice(0, 15),
-            errorSummary,
+            errorSummary: agg.errorSummary,
           },
           serverTimestampFields: ['createdAt', 'updatedAt'],
         },
@@ -9409,10 +10194,10 @@ ${JSON.stringify(compactCustomers)}`;
             entityType: 'platformCommLog',
             entityId: logId,
             summary: clampServerStr(
-              `Super Admin sent ${channel.toUpperCase()} broadcast "${title}" to ${totalRecipients} recipient(s) via ${RECIPIENT_METHOD_LABELS[recipientMethod]} (status=${status}, ok=${totalSucceeded}, failed=${failedCount}).`,
+              `Super Admin sent ${channel.toUpperCase()} broadcast "${title}" to ${totalRecipients} recipient(s) (status=${agg.status}, delivered=${agg.deliveredCount}, accepted=${agg.acceptedCount}, rejected=${agg.rejectedCount}, failed=${agg.failedCount}, inApp=${inAppDeliveredCount}).`,
               400
             ),
-            newValue: status,
+            newValue: agg.status,
           },
           serverTimestampFields: ['createdAt'],
         },
@@ -9420,20 +10205,68 @@ ${JSON.stringify(compactCustomers)}`;
 
       await commitFirestoreBatchAsUser(persistWrites, admin.token);
 
-      res.json({
-        success: status !== 'failed',
+      // Persist individual recipient delivery logs under platformCommLogs/{logId}/recipients/{recipientId}
+      if (recipientRecords.length > 0) {
+        const rcptWrites: FirestoreBatchWriteSpec[] = recipientRecords.map((r) => ({
+          docPath: `platformCommLogs/${logId}/recipients/${r.id}`,
+          fields: {
+            logId,
+            recipientName: r.recipientName,
+            phone: r.phone,
+            normalizedPhone: r.normalizedPhone,
+            tenantId: r.tenantId,
+            tenantName: r.tenantName,
+            role: r.role,
+            channel: 'sms',
+            status: r.status,
+            httpStatus: r.httpStatus,
+            providerMessageId: r.providerMessageId,
+            providerReference: r.providerReference,
+            providerGroupName: r.providerGroupName,
+            providerStatusName: r.providerStatusName,
+            providerMessage: r.providerMessage,
+            failureCategory: r.failureCategory,
+            failureReason: r.failureReason,
+            rawResponseSnippet: r.rawResponseSnippet,
+            attemptCount: r.attemptCount,
+            lastAttemptAtIso: r.lastAttemptAtIso,
+            deliveredAtIso: r.deliveredAtIso,
+          },
+          serverTimestampFields: ['createdAt', 'updatedAt'],
+        }));
+        for (const chunk of chunkArray(rcptWrites, 80)) {
+          await commitFirestoreBatchAsUser(chunk, admin.token);
+        }
+      }
+
+      const responsePayload: Record<string, unknown> = {
+        success: agg.status !== 'failed',
         logId,
-        status,
+        status: agg.status,
         totalRecipients,
-        smsRecipientCount: wantsSms ? validSmsTargets.length : 0,
+        smsRecipientCount: wantsSms ? recipientRecords.length : 0,
         inAppTenantCount,
-        sentCount,
-        deliveredCount,
-        failedCount,
-        pendingCount,
+        inAppDeliveredCount,
+        sentCount: agg.sentCount,
+        acceptedCount: agg.acceptedCount,
+        deliveredCount: agg.deliveredCount,
+        pendingCount: agg.pendingCount,
+        rejectedCount: agg.rejectedCount,
+        failedCount: agg.failedCount,
+        retryCount: 0,
         estimatedSmsSegments: smsEstimate.totalEstimatedUnits,
-        errorSummary,
-      });
+        errorSummary: agg.errorSummary,
+        recipients: recipientRecords,
+      };
+
+      if (activeIdemKey) {
+        commBroadcastIdemCache.set(activeIdemKey, {
+          expiresAt: Date.now() + 5 * 60_000,
+          payload: responsePayload,
+        });
+      }
+
+      res.json(responsePayload);
     } catch (err) {
       if (err instanceof AdminAuthError) {
         res.status(403).json({ success: false, errorCode: err.errorCode, error: err.diagnosticMessage });
@@ -9449,6 +10282,566 @@ ${JSON.stringify(compactCustomers)}`;
         return;
       }
       res.status(500).json({ success: false, errorCode: 'ADMIN_COMM_BROADCAST_ERROR', error: msg });
+    } finally {
+      if (activeIdemKey) {
+        commBroadcastInFlight.delete(activeIdemKey);
+      }
+    }
+  });
+
+  app.get('/api/admin/communication/broadcast/:logId/recipients', async (req: Request, res: Response) => {
+    try {
+      const admin = await requireSuperAdmin(req);
+      const logId = String(req.params.logId || '').trim();
+      if (!logId || !VALID_ID_REGEX.test(logId)) {
+        res.status(400).json({ success: false, errorCode: 'INVALID_LOG_ID', error: 'Valid broadcast log ID is required.' });
+        return;
+      }
+      const [logDoc, rawRecipients] = await Promise.all([
+        fetchFirestoreDocAsUser(`platformCommLogs/${logId}`, admin.token),
+        fetchFirestoreCollectionAllAsUser(`platformCommLogs/${logId}/recipients`, admin.token, 200, 600),
+      ]);
+      if (!logDoc) {
+        res.status(404).json({ success: false, errorCode: 'LOG_NOT_FOUND', error: 'Broadcast log record not found.' });
+        return;
+      }
+      const recipients = rawRecipients
+        .map((d) => parseStoredRecipientDoc(d, logId))
+        .sort((a, b) => a.id.localeCompare(b.id));
+      res.json({
+        success: true,
+        log: logDoc,
+        recipients,
+      });
+    } catch (err) {
+      if (err instanceof AdminAuthError) {
+        res.status(403).json({ success: false, errorCode: err.errorCode, error: err.diagnosticMessage });
+        return;
+      }
+      if (err instanceof FirestoreAccessError) {
+        res.status(err.firestoreStatus).json({ success: false, errorCode: 'FIRESTORE_DENIED', error: err.firestoreDetail });
+        return;
+      }
+      const msg = err instanceof Error ? err.message : 'Failed to load individual recipient delivery logs.';
+      if (msg === 'UNAUTHENTICATED') {
+        res.status(401).json({ success: false, errorCode: 'UNAUTHENTICATED', error: 'Authentication required.' });
+        return;
+      }
+      res.status(500).json({ success: false, errorCode: 'ADMIN_COMM_RECIPIENT_LOGS_ERROR', error: msg });
+    }
+  });
+
+  app.post('/api/admin/communication/broadcast/:logId/retry-failed', async (req: Request, res: Response) => {
+    let lockKey = '';
+    let idemScopedKey = '';
+    try {
+      const admin = await requireSuperAdmin(req);
+      const logId = String(req.params.logId || '').trim();
+      if (!logId || !VALID_ID_REGEX.test(logId)) {
+        res.status(400).json({ success: false, errorCode: 'INVALID_LOG_ID', error: 'Valid broadcast log ID is required.' });
+        return;
+      }
+
+      const body = (req.body || {}) as {
+        recipientIds?: unknown;
+        idempotencyKey?: unknown;
+      };
+      const rawIdemKey =
+        typeof body.idempotencyKey === 'string'
+          ? body.idempotencyKey.trim().replace(/[^A-Za-z0-9_-]/g, '').slice(0, 80)
+          : '';
+      if (rawIdemKey) {
+        pruneIdemMap(commRetryIdemCache);
+        idemScopedKey = `${admin.uid}:${logId}:${rawIdemKey}`;
+        const cached = commRetryIdemCache.get(idemScopedKey);
+        if (cached && cached.expiresAt > Date.now()) {
+          res.json({ ...cached.payload, deduplicated: true });
+          return;
+        }
+      }
+
+      lockKey = logId;
+      if (commRetryInFlight.has(lockKey)) {
+        res.status(409).json({
+          success: false,
+          errorCode: 'RETRY_ALREADY_IN_PROGRESS',
+          error: 'A retry for this broadcast is already running. Please wait to prevent duplicate SMS sends.',
+        });
+        return;
+      }
+      commRetryInFlight.add(lockKey);
+
+      const [logDoc, rawRecipients] = await Promise.all([
+        fetchFirestoreDocAsUser(`platformCommLogs/${logId}`, admin.token),
+        fetchFirestoreCollectionAllAsUser(`platformCommLogs/${logId}/recipients`, admin.token, 200, 600),
+      ]);
+      if (!logDoc) {
+        res.status(404).json({ success: false, errorCode: 'LOG_NOT_FOUND', error: 'Broadcast log record not found.' });
+        return;
+      }
+
+      const message = String(logDoc.message || '').trim();
+      if (!message) {
+        res.status(400).json({ success: false, errorCode: 'EMPTY_MESSAGE', error: 'Original broadcast message body is empty.' });
+        return;
+      }
+
+      const allRecipients = rawRecipients
+        .map((d) => parseStoredRecipientDoc(d, logId))
+        .sort((a, b) => a.id.localeCompare(b.id));
+
+      const requestedIds = Array.isArray(body.recipientIds)
+        ? new Set(body.recipientIds.filter((x): x is string => typeof x === 'string' && VALID_ID_REGEX.test(x.trim())).map((x) => x.trim()))
+        : null;
+
+      // STRICT GUARD: ONLY failed or rejected recipients may ever be retried; NEVER delivered, accepted, or pending!
+      const retryTargets = allRecipients.filter((r) => {
+        if (r.status !== 'failed' && r.status !== 'rejected') return false;
+        if (requestedIds && requestedIds.size > 0 && !requestedIds.has(r.id)) return false;
+        return true;
+      });
+
+      const preservedCount = allRecipients.filter(
+        (r) => r.status === 'delivered' || r.status === 'accepted' || r.status === 'pending'
+      ).length;
+
+      if (retryTargets.length === 0) {
+        res.json({
+          success: true,
+          logId,
+          retriedCount: 0,
+          newlyAcceptedOrDelivered: 0,
+          stillFailedCount: 0,
+          preservedSucceededCount: preservedCount,
+          message: 'No failed or rejected SMS recipients require retrying. All existing successful records remain intact.',
+          recipients: allRecipients,
+        });
+        return;
+      }
+
+      const smsCfg = await resolvePlatformNextSmsConfig(admin.token);
+      if (!smsCfg.token || !smsCfg.senderId) {
+        res.status(400).json({
+          success: false,
+          errorCode: 'SMS_NOT_CONFIGURED',
+          error: 'Platform NextSMS API token and Sender ID must be configured before retrying failed SMS.',
+        });
+        return;
+      }
+
+      const nextRetryNumber = Number(logDoc.retryCount || 0) + 1;
+      const updatedMap = new Map<string, CommRecipientRecord>();
+      let newlyProgressed = 0;
+      let stillFailed = 0;
+
+      // Dispatch ONLY eligible failed/rejected recipients with gentle pacing (concurrency 2 + 180ms delay)
+      const retryChunks = chunkArray(retryTargets, 2);
+      for (let cIdx = 0; cIdx < retryChunks.length; cIdx += 1) {
+        if (cIdx > 0) {
+          await sleepMs(180);
+        }
+        const chunk = retryChunks[cIdx];
+        const results = await Promise.all(
+          chunk.map(async (rcpt, tIdx) => {
+            const phoneCheck = normalizeAndValidatePhone(rcpt.normalizedPhone || rcpt.phone);
+            if (!phoneCheck.valid) {
+              return {
+                rcpt,
+                invalidReason: phoneCheck.reason || 'Invalid phone number format',
+                result: null as NextSmsSendResult | null,
+                ref: '',
+              };
+            }
+            const ref = `${logId}_r${nextRetryNumber}_${cIdx}_${tIdx}`.slice(0, 64);
+            const result = await callNextSmsSendSingle(smsCfg.token, smsCfg.senderId, phoneCheck.normalized, message, ref);
+            return { rcpt, invalidReason: '', result, ref, normalizedPhone: phoneCheck.normalized };
+          })
+        );
+
+        const attemptIso = new Date().toISOString();
+        for (const entry of results) {
+          const prev = entry.rcpt;
+          if (!entry.result) {
+            stillFailed += 1;
+            updatedMap.set(prev.id, {
+              ...prev,
+              status: 'failed',
+              httpStatus: 0,
+              failureCategory: 'invalid_phone',
+              failureReason: `Invalid phone number (${prev.phone}): ${entry.invalidReason}`,
+              providerGroupName: 'VALIDATION_FAILED',
+              providerStatusName: 'INVALID_PHONE_NUMBER',
+              providerMessage: entry.invalidReason,
+              attemptCount: prev.attemptCount + 1,
+              lastAttemptAtIso: attemptIso,
+            });
+            continue;
+          }
+
+          const r = entry.result;
+          if (r.ok) {
+            newlyProgressed += 1;
+          } else {
+            stillFailed += 1;
+          }
+          updatedMap.set(prev.id, {
+            ...prev,
+            normalizedPhone: entry.normalizedPhone || prev.normalizedPhone,
+            status: r.providerStatus,
+            httpStatus: r.httpStatus,
+            providerMessageId: clampServerStr(r.messageId || prev.providerMessageId, 120),
+            providerReference: clampServerStr(r.reference || entry.ref, 64),
+            providerGroupName: clampServerStr(r.providerGroupName, 64),
+            providerStatusName: clampServerStr(r.providerStatusName, 96),
+            providerMessage: clampServerStr(r.providerDescription || r.error || '', 320),
+            failureCategory: r.failureCategory,
+            failureReason: r.ok ? '' : clampServerStr(r.error || r.providerDescription || 'Retry failed', 360),
+            rawResponseSnippet: clampServerStr(r.rawResponseSnippet, 340),
+            attemptCount: prev.attemptCount + 1,
+            lastAttemptAtIso: attemptIso,
+            deliveredAtIso: r.providerStatus === 'delivered' ? attemptIso : prev.deliveredAtIso,
+          });
+        }
+      }
+
+      // Persist ONLY the retried recipient documents (successful recipients remain 100% untouched!)
+      const retriedWrites: FirestoreBatchWriteSpec[] = Array.from(updatedMap.values()).map((r) => ({
+        docPath: `platformCommLogs/${logId}/recipients/${r.id}`,
+        fields: {
+          normalizedPhone: r.normalizedPhone,
+          status: r.status,
+          httpStatus: r.httpStatus,
+          providerMessageId: r.providerMessageId,
+          providerReference: r.providerReference,
+          providerGroupName: r.providerGroupName,
+          providerStatusName: r.providerStatusName,
+          providerMessage: r.providerMessage,
+          failureCategory: r.failureCategory,
+          failureReason: r.failureReason,
+          rawResponseSnippet: r.rawResponseSnippet,
+          attemptCount: r.attemptCount,
+          lastAttemptAtIso: r.lastAttemptAtIso,
+          deliveredAtIso: r.deliveredAtIso,
+        },
+        updateMaskFields: [
+          'normalizedPhone',
+          'status',
+          'httpStatus',
+          'providerMessageId',
+          'providerReference',
+          'providerGroupName',
+          'providerStatusName',
+          'providerMessage',
+          'failureCategory',
+          'failureReason',
+          'rawResponseSnippet',
+          'attemptCount',
+          'lastAttemptAtIso',
+          'deliveredAtIso',
+        ],
+        serverTimestampFields: ['updatedAt'],
+      }));
+
+      for (const chunk of chunkArray(retriedWrites, 80)) {
+        await commitFirestoreBatchAsUser(chunk, admin.token);
+      }
+
+      const mergedRecipients = allRecipients.map((r) => updatedMap.get(r.id) || r);
+      const inAppDeliveredCount = Number(logDoc.inAppDeliveredCount || 0);
+      const agg = computeCommAggregateFromRecipients(mergedRecipients, inAppDeliveredCount, 0);
+      const adminName = clampServerStr(admin.email.split('@')[0] || 'Super Admin', 120) || 'Super Admin';
+
+      await commitFirestoreBatchAsUser(
+        [
+          {
+            docPath: `platformCommLogs/${logId}`,
+            fields: {
+              sentCount: agg.sentCount,
+              acceptedCount: agg.acceptedCount,
+              deliveredCount: agg.deliveredCount,
+              pendingCount: agg.pendingCount,
+              rejectedCount: agg.rejectedCount,
+              failedCount: agg.failedCount,
+              retryCount: nextRetryNumber,
+              status: agg.status,
+              errorSummary: agg.errorSummary,
+            },
+            updateMaskFields: [
+              'sentCount',
+              'acceptedCount',
+              'deliveredCount',
+              'pendingCount',
+              'rejectedCount',
+              'failedCount',
+              'retryCount',
+              'status',
+              'errorSummary',
+            ],
+            serverTimestampFields: ['updatedAt'],
+          },
+          {
+            docPath: `auditLogs/${makeMultiShopId('log')}`,
+            fields: {
+              tenantId: '',
+              actorUid: admin.uid,
+              actorEmail: clampServerStr(admin.email, 200),
+              actorName: adminName,
+              action: 'SUPER_ADMIN_COMM_RETRY_FAILED',
+              entityType: 'platformCommLog',
+              entityId: logId,
+              summary: clampServerStr(
+                `Retried ${retryTargets.length} failed/rejected SMS recipient(s) for broadcast ${logId} (preserved ${preservedCount} already succeeded): ${newlyProgressed} now accepted/delivered, ${stillFailed} still failed.`,
+                400
+              ),
+              newValue: agg.status,
+            },
+            serverTimestampFields: ['createdAt'],
+          },
+        ],
+        admin.token
+      );
+
+      const responsePayload: Record<string, unknown> = {
+        success: true,
+        logId,
+        retriedCount: retryTargets.length,
+        newlyAcceptedOrDelivered: newlyProgressed,
+        stillFailedCount: stillFailed,
+        preservedSucceededCount: preservedCount,
+        status: agg.status,
+        sentCount: agg.sentCount,
+        acceptedCount: agg.acceptedCount,
+        deliveredCount: agg.deliveredCount,
+        pendingCount: agg.pendingCount,
+        rejectedCount: agg.rejectedCount,
+        failedCount: agg.failedCount,
+        retryCount: nextRetryNumber,
+        errorSummary: agg.errorSummary,
+        recipients: mergedRecipients,
+      };
+
+      if (idemScopedKey) {
+        commRetryIdemCache.set(idemScopedKey, {
+          expiresAt: Date.now() + 5 * 60_000,
+          payload: responsePayload,
+        });
+      }
+
+      res.json(responsePayload);
+    } catch (err) {
+      if (err instanceof AdminAuthError) {
+        res.status(403).json({ success: false, errorCode: err.errorCode, error: err.diagnosticMessage });
+        return;
+      }
+      if (err instanceof FirestoreAccessError) {
+        res.status(err.firestoreStatus).json({ success: false, errorCode: 'FIRESTORE_DENIED', error: err.firestoreDetail });
+        return;
+      }
+      const msg = err instanceof Error ? err.message : 'Failed to retry failed recipients.';
+      if (msg === 'UNAUTHENTICATED') {
+        res.status(401).json({ success: false, errorCode: 'UNAUTHENTICATED', error: 'Authentication required.' });
+        return;
+      }
+      res.status(500).json({ success: false, errorCode: 'ADMIN_COMM_RETRY_ERROR', error: msg });
+    } finally {
+      if (lockKey) {
+        commRetryInFlight.delete(lockKey);
+      }
+    }
+  });
+
+  app.post('/api/admin/communication/broadcast/:logId/refresh-reports', async (req: Request, res: Response) => {
+    try {
+      const admin = await requireSuperAdmin(req);
+      const logId = String(req.params.logId || '').trim();
+      if (!logId || !VALID_ID_REGEX.test(logId)) {
+        res.status(400).json({ success: false, errorCode: 'INVALID_LOG_ID', error: 'Valid broadcast log ID is required.' });
+        return;
+      }
+
+      const [logDoc, rawRecipients] = await Promise.all([
+        fetchFirestoreDocAsUser(`platformCommLogs/${logId}`, admin.token),
+        fetchFirestoreCollectionAllAsUser(`platformCommLogs/${logId}/recipients`, admin.token, 200, 600),
+      ]);
+      if (!logDoc) {
+        res.status(404).json({ success: false, errorCode: 'LOG_NOT_FOUND', error: 'Broadcast log record not found.' });
+        return;
+      }
+
+      const allRecipients = rawRecipients
+        .map((d) => parseStoredRecipientDoc(d, logId))
+        .sort((a, b) => a.id.localeCompare(b.id));
+
+      const checkable = allRecipients.filter(
+        (r) =>
+          (r.status === 'accepted' || r.status === 'pending') &&
+          Boolean(r.providerMessageId || r.providerReference)
+      );
+
+      if (checkable.length === 0) {
+        res.json({
+          success: true,
+          logId,
+          checkedCount: 0,
+          updatedCount: 0,
+          message: 'No accepted or pending SMS messages require a NextSMS delivery report check.',
+          recipients: allRecipients,
+        });
+        return;
+      }
+
+      const smsCfg = await resolvePlatformNextSmsConfig(admin.token);
+      if (!smsCfg.token) {
+        res.status(400).json({
+          success: false,
+          errorCode: 'SMS_NOT_CONFIGURED',
+          error: 'Platform NextSMS API token is not configured.',
+        });
+        return;
+      }
+
+      const updatedMap = new Map<string, CommRecipientRecord>();
+      let updatedCount = 0;
+
+      for (let cIdx = 0; cIdx < Math.ceil(checkable.length / 2); cIdx += 1) {
+        if (cIdx > 0) await sleepMs(140);
+        const chunk = checkable.slice(cIdx * 2, cIdx * 2 + 2);
+        const lookups = await Promise.all(
+          chunk.map((rcpt) =>
+            callNextSmsFetchDeliveryReport(smsCfg.token, rcpt.providerMessageId, rcpt.providerReference).then((dlr) => ({
+              rcpt,
+              dlr,
+            }))
+          )
+        );
+        for (const { rcpt, dlr } of lookups) {
+          if (!dlr.found) continue;
+          // Never downgrade an already confirmed delivered recipient
+          const nextStatus: SmsRecipientDeliveryStatus =
+            rcpt.status === 'delivered' ? 'delivered' : dlr.providerStatus;
+          if (
+            nextStatus !== rcpt.status ||
+            dlr.providerStatusName !== rcpt.providerStatusName ||
+            dlr.providerDescription !== rcpt.providerMessage
+          ) {
+            updatedCount += 1;
+            updatedMap.set(rcpt.id, {
+              ...rcpt,
+              status: nextStatus,
+              httpStatus: dlr.httpStatus || rcpt.httpStatus,
+              providerGroupName: clampServerStr(dlr.providerGroupName, 64),
+              providerStatusName: clampServerStr(dlr.providerStatusName, 96),
+              providerMessage: clampServerStr(dlr.providerDescription, 320),
+              failureCategory: nextStatus === 'failed' || nextStatus === 'rejected' ? dlr.failureCategory : 'none',
+              failureReason:
+                nextStatus === 'failed' || nextStatus === 'rejected'
+                  ? clampServerStr(dlr.providerDescription, 360)
+                  : '',
+              rawResponseSnippet: clampServerStr(dlr.rawResponseSnippet, 340),
+              deliveredAtIso: dlr.deliveredAtIso || rcpt.deliveredAtIso,
+            });
+          }
+        }
+      }
+
+      if (updatedMap.size > 0) {
+        const writes: FirestoreBatchWriteSpec[] = Array.from(updatedMap.values()).map((r) => ({
+          docPath: `platformCommLogs/${logId}/recipients/${r.id}`,
+          fields: {
+            status: r.status,
+            httpStatus: r.httpStatus,
+            providerGroupName: r.providerGroupName,
+            providerStatusName: r.providerStatusName,
+            providerMessage: r.providerMessage,
+            failureCategory: r.failureCategory,
+            failureReason: r.failureReason,
+            rawResponseSnippet: r.rawResponseSnippet,
+            deliveredAtIso: r.deliveredAtIso,
+          },
+          updateMaskFields: [
+            'status',
+            'httpStatus',
+            'providerGroupName',
+            'providerStatusName',
+            'providerMessage',
+            'failureCategory',
+            'failureReason',
+            'rawResponseSnippet',
+            'deliveredAtIso',
+          ],
+          serverTimestampFields: ['updatedAt'],
+        }));
+        for (const chunk of chunkArray(writes, 80)) {
+          await commitFirestoreBatchAsUser(chunk, admin.token);
+        }
+      }
+
+      const mergedRecipients = allRecipients.map((r) => updatedMap.get(r.id) || r);
+      const inAppDeliveredCount = Number(logDoc.inAppDeliveredCount || 0);
+      const agg = computeCommAggregateFromRecipients(mergedRecipients, inAppDeliveredCount, 0);
+
+      if (updatedMap.size > 0) {
+        await commitFirestoreBatchAsUser(
+          [
+            {
+              docPath: `platformCommLogs/${logId}`,
+              fields: {
+                sentCount: agg.sentCount,
+                acceptedCount: agg.acceptedCount,
+                deliveredCount: agg.deliveredCount,
+                pendingCount: agg.pendingCount,
+                rejectedCount: agg.rejectedCount,
+                failedCount: agg.failedCount,
+                status: agg.status,
+                errorSummary: agg.errorSummary,
+              },
+              updateMaskFields: [
+                'sentCount',
+                'acceptedCount',
+                'deliveredCount',
+                'pendingCount',
+                'rejectedCount',
+                'failedCount',
+                'status',
+                'errorSummary',
+              ],
+              serverTimestampFields: ['updatedAt'],
+            },
+          ],
+          admin.token
+        );
+      }
+
+      res.json({
+        success: true,
+        logId,
+        checkedCount: checkable.length,
+        updatedCount,
+        status: agg.status,
+        sentCount: agg.sentCount,
+        acceptedCount: agg.acceptedCount,
+        deliveredCount: agg.deliveredCount,
+        pendingCount: agg.pendingCount,
+        rejectedCount: agg.rejectedCount,
+        failedCount: agg.failedCount,
+        errorSummary: agg.errorSummary,
+        recipients: mergedRecipients,
+      });
+    } catch (err) {
+      if (err instanceof AdminAuthError) {
+        res.status(403).json({ success: false, errorCode: err.errorCode, error: err.diagnosticMessage });
+        return;
+      }
+      if (err instanceof FirestoreAccessError) {
+        res.status(err.firestoreStatus).json({ success: false, errorCode: 'FIRESTORE_DENIED', error: err.firestoreDetail });
+        return;
+      }
+      const msg = err instanceof Error ? err.message : 'Failed to refresh NextSMS delivery reports.';
+      if (msg === 'UNAUTHENTICATED') {
+        res.status(401).json({ success: false, errorCode: 'UNAUTHENTICATED', error: 'Authentication required.' });
+        return;
+      }
+      res.status(500).json({ success: false, errorCode: 'ADMIN_COMM_DLR_ERROR', error: msg });
     }
   });
 

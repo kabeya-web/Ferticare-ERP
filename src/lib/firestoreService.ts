@@ -91,8 +91,10 @@ import {
   type PaymentMethod,
   type PaymentPurpose,
   type PlatformCommChannel,
+  type PlatformCommDeliveryStatus,
   type PlatformCommLog,
   type PlatformCommRecipient,
+  type PlatformCommRecipientLog,
   type PlatformCommRecipientMethod,
   type PlatformCommTemplate,
   type PlatformCommTemplateCategory,
@@ -9921,16 +9923,22 @@ export async function fetchAdminCommDirectory(tenantId?: string): Promise<AdminC
 export interface AdminCommBroadcastResult {
   success: boolean;
   logId: string;
-  status: 'sent' | 'delivered' | 'partial' | 'failed' | 'pending';
+  status: PlatformCommDeliveryStatus;
   totalRecipients: number;
   smsRecipientCount: number;
   inAppTenantCount: number;
+  inAppDeliveredCount?: number;
   sentCount: number;
+  acceptedCount?: number;
   deliveredCount: number;
+  rejectedCount?: number;
   failedCount: number;
   pendingCount: number;
+  retryCount?: number;
   estimatedSmsSegments: number;
   errorSummary?: string;
+  deduplicated?: boolean;
+  recipients?: PlatformCommRecipientLog[];
 }
 
 export async function sendAdminCommBroadcast(params: {
@@ -9942,11 +9950,14 @@ export async function sendAdminCommBroadcast(params: {
   templateName?: string;
   severity?: 'info' | 'warning' | 'urgent';
   broadcastAllTenants?: boolean;
+  idempotencyKey?: string;
   recipients: Array<{
     name: string;
     phone?: string;
     normalizedPhone?: string;
     tenantId?: string;
+    tenantName?: string;
+    role?: string;
     uid?: string;
   }>;
   targetTenantIds?: string[];
@@ -9967,6 +9978,132 @@ export async function sendAdminCommBroadcast(params: {
   );
   if (!res.ok || !res.data) {
     throw new Error(res.error || 'Failed to send broadcast.');
+  }
+  return res.data;
+}
+
+export async function fetchAdminCommBroadcastRecipients(
+  logId: string
+): Promise<{ log: PlatformCommLog | null; recipients: PlatformCommRecipientLog[] }> {
+  const user = auth.currentUser;
+  if (!user) throw new Error('Not signed in');
+  const safeId = sanitizeId(logId, 'comm');
+  try {
+    const idToken = await user.getIdToken();
+    const res = await safeFetchJson<{
+      success: boolean;
+      log?: PlatformCommLog;
+      recipients?: PlatformCommRecipientLog[];
+      error?: string;
+    }>(`/api/admin/communication/broadcast/${encodeURIComponent(safeId)}/recipients`, {
+      method: 'GET',
+      headers: {
+        Authorization: `Bearer ${idToken}`,
+      },
+    });
+    if (res.ok && res.data && Array.isArray(res.data.recipients)) {
+      return {
+        log: res.data.log || null,
+        recipients: res.data.recipients,
+      };
+    }
+  } catch {
+    // Fallback to direct authenticated Firestore read below
+  }
+
+  const [logSnap, rcptSnap] = await Promise.all([
+    getDoc(doc(db, 'platformCommLogs', safeId)),
+    getDocs(query(collection(db, 'platformCommLogs', safeId, 'recipients'), limit(500))),
+  ]);
+  const log = logSnap.exists() ? ({ id: logSnap.id, ...logSnap.data() } as PlatformCommLog) : null;
+  const recipients = mapDocs<PlatformCommRecipientLog>(rcptSnap).sort((a, b) => a.id.localeCompare(b.id));
+  return { log, recipients };
+}
+
+export interface AdminCommRetryResult {
+  success: boolean;
+  logId: string;
+  retriedCount: number;
+  newlyAcceptedOrDelivered: number;
+  stillFailedCount: number;
+  preservedSucceededCount: number;
+  status?: PlatformCommDeliveryStatus;
+  sentCount?: number;
+  acceptedCount?: number;
+  deliveredCount?: number;
+  pendingCount?: number;
+  rejectedCount?: number;
+  failedCount?: number;
+  retryCount?: number;
+  errorSummary?: string;
+  message?: string;
+  deduplicated?: boolean;
+  recipients: PlatformCommRecipientLog[];
+}
+
+export async function retryAdminCommFailedRecipients(
+  logId: string,
+  options?: { recipientIds?: string[]; idempotencyKey?: string }
+): Promise<AdminCommRetryResult> {
+  const user = auth.currentUser;
+  if (!user) throw new Error('Not signed in');
+  const idToken = await user.getIdToken();
+  const safeId = sanitizeId(logId, 'comm');
+  const res = await safeFetchJson<AdminCommRetryResult & { error?: string }>(
+    `/api/admin/communication/broadcast/${encodeURIComponent(safeId)}/retry-failed`,
+    {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${idToken}`,
+      },
+      body: JSON.stringify({
+        recipientIds: options?.recipientIds,
+        idempotencyKey: options?.idempotencyKey,
+      }),
+    }
+  );
+  if (!res.ok || !res.data) {
+    throw new Error(res.error || 'Failed to retry failed SMS recipients.');
+  }
+  return res.data;
+}
+
+export interface AdminCommRefreshDlrResult {
+  success: boolean;
+  logId: string;
+  checkedCount: number;
+  updatedCount: number;
+  status?: PlatformCommDeliveryStatus;
+  sentCount?: number;
+  acceptedCount?: number;
+  deliveredCount?: number;
+  pendingCount?: number;
+  rejectedCount?: number;
+  failedCount?: number;
+  errorSummary?: string;
+  message?: string;
+  recipients: PlatformCommRecipientLog[];
+}
+
+export async function refreshAdminCommDeliveryReports(logId: string): Promise<AdminCommRefreshDlrResult> {
+  const user = auth.currentUser;
+  if (!user) throw new Error('Not signed in');
+  const idToken = await user.getIdToken();
+  const safeId = sanitizeId(logId, 'comm');
+  const res = await safeFetchJson<AdminCommRefreshDlrResult & { error?: string }>(
+    `/api/admin/communication/broadcast/${encodeURIComponent(safeId)}/refresh-reports`,
+    {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${idToken}`,
+      },
+      body: JSON.stringify({}),
+    }
+  );
+  if (!res.ok || !res.data) {
+    throw new Error(res.error || 'Failed to refresh NextSMS delivery reports.');
   }
   return res.data;
 }

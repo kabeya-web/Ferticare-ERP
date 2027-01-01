@@ -1189,22 +1189,58 @@
         "totalRecipients": { "type": "number" },
         "smsRecipientCount": { "type": "number" },
         "inAppTenantCount": { "type": "number" },
+        "inAppDeliveredCount": { "type": "number" },
         "sentCount": { "type": "number" },
+        "acceptedCount": { "type": "number" },
         "deliveredCount": { "type": "number" },
+        "rejectedCount": { "type": "number" },
         "failedCount": { "type": "number" },
         "pendingCount": { "type": "number" },
+        "retryCount": { "type": "number" },
+        "idempotencyKey": { "type": "string", "maxLength": 96 },
         "estimatedSmsSegments": { "type": "number" },
-        "status": { "type": "string", "enum": ["sent", "delivered", "partial", "failed", "pending"] },
+        "status": { "type": "string", "enum": ["sent", "accepted", "delivered", "partial", "failed", "pending"] },
         "senderUid": { "type": "string", "minLength": 1, "maxLength": 128 },
         "senderEmail": { "type": "string", "maxLength": 200 },
         "senderName": { "type": "string", "maxLength": 120 },
         "targetTenantIds": { "type": "array" },
         "recipientSamples": { "type": "array" },
-        "errorSummary": { "type": "string", "maxLength": 400 },
+        "errorSummary": { "type": "string", "maxLength": 800 },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["title", "message", "channel", "recipientMethod", "recipientMethodLabel", "totalRecipients", "smsRecipientCount", "inAppTenantCount", "sentCount", "deliveredCount", "failedCount", "pendingCount", "estimatedSmsSegments", "status", "senderUid", "senderEmail", "senderName", "targetTenantIds", "recipientSamples", "createdAt", "updatedAt"]
+    },
+    "PlatformCommRecipientLog": {
+      "title": "Individual Recipient NextSMS Delivery Log",
+      "description": "Independent per-recipient SMS delivery tracking with HTTP status, NextSMS messageId, failure category, delivery reason, and retry count.",
+      "type": "object",
+      "properties": {
+        "logId": { "type": "string", "maxLength": 128 },
+        "recipientName": { "type": "string", "maxLength": 100 },
+        "phone": { "type": "string", "maxLength": 40 },
+        "normalizedPhone": { "type": "string", "maxLength": 40 },
+        "tenantId": { "type": "string", "maxLength": 128 },
+        "tenantName": { "type": "string", "maxLength": 100 },
+        "role": { "type": "string", "maxLength": 32 },
+        "channel": { "type": "string", "enum": ["sms"] },
+        "status": { "type": "string", "enum": ["accepted", "delivered", "pending", "rejected", "failed"] },
+        "httpStatus": { "type": "number" },
+        "providerMessageId": { "type": "string", "maxLength": 120 },
+        "providerReference": { "type": "string", "maxLength": 64 },
+        "providerGroupName": { "type": "string", "maxLength": 64 },
+        "providerStatusName": { "type": "string", "maxLength": 96 },
+        "providerMessage": { "type": "string", "maxLength": 320 },
+        "failureCategory": { "type": "string", "maxLength": 48 },
+        "failureReason": { "type": "string", "maxLength": 360 },
+        "rawResponseSnippet": { "type": "string", "maxLength": 340 },
+        "attemptCount": { "type": "number" },
+        "lastAttemptAtIso": { "type": "string", "maxLength": 48 },
+        "deliveredAtIso": { "type": "string", "maxLength": 48 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["logId", "recipientName", "phone", "normalizedPhone", "tenantId", "tenantName", "role", "channel", "status", "httpStatus", "providerMessageId", "providerReference", "providerGroupName", "providerStatusName", "providerMessage", "failureCategory", "failureReason", "rawResponseSnippet", "attemptCount", "lastAttemptAtIso", "deliveredAtIso", "createdAt", "updatedAt"]
     },
     "OwnershipTransferRequest": {
       "title": "Shop Ownership Transfer Request or Invitation",
@@ -1347,7 +1383,8 @@
     "/supportTickets/{ticketId}": { "schema": { "$ref": "#/entities/SupportTicket" }, "description": "Tenant support requests." },
     "/platformNotifications/{notifId}": { "schema": { "$ref": "#/entities/PlatformNotification" }, "description": "Platform announcements." },
     "/platformCommTemplates/{templateId}": { "schema": { "$ref": "#/entities/PlatformCommTemplate" }, "description": "Super Admin Communication Center custom bilingual templates." },
-    "/platformCommLogs/{logId}": { "schema": { "$ref": "#/entities/PlatformCommLog" }, "description": "Super Admin Communication Center broadcast delivery history." }
+    "/platformCommLogs/{logId}": { "schema": { "$ref": "#/entities/PlatformCommLog" }, "description": "Super Admin Communication Center broadcast delivery history." },
+    "/platformCommLogs/{logId}/recipients/{recipientId}": { "schema": { "$ref": "#/entities/PlatformCommRecipientLog" }, "description": "Individual per-recipient NextSMS delivery records for a broadcast." }
   }
 }
 

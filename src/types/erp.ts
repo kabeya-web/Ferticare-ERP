@@ -1850,10 +1850,59 @@ export type PlatformCommTemplateCategory =
 
 export type PlatformCommDeliveryStatus =
   | 'sent'
+  | 'accepted'
   | 'delivered'
   | 'partial'
   | 'failed'
   | 'pending';
+
+export type PlatformCommRecipientDeliveryStatus =
+  | 'accepted'
+  | 'delivered'
+  | 'pending'
+  | 'rejected'
+  | 'failed';
+
+export type SmsFailureCategory =
+  | 'none'
+  | 'invalid_phone'
+  | 'sender_id'
+  | 'insufficient_balance'
+  | 'auth_error'
+  | 'rate_limited'
+  | 'network_delivery'
+  | 'provider_server_error'
+  | 'unexpected_html_response'
+  | 'api_rejection'
+  | 'timeout'
+  | 'network_error';
+
+export interface PlatformCommRecipientLog {
+  id: string;
+  logId: string;
+  recipientName: string;
+  phone: string;
+  normalizedPhone: string;
+  tenantId: string;
+  tenantName: string;
+  role: string;
+  channel: 'sms';
+  status: PlatformCommRecipientDeliveryStatus;
+  httpStatus: number;
+  providerMessageId: string;
+  providerReference: string;
+  providerGroupName: string;
+  providerStatusName: string;
+  providerMessage: string;
+  failureCategory: SmsFailureCategory;
+  failureReason: string;
+  rawResponseSnippet: string;
+  attemptCount: number;
+  lastAttemptAtIso: string;
+  deliveredAtIso: string;
+  createdAt?: Timestamp | null;
+  updatedAt?: Timestamp | null;
+}
 
 export interface PlatformCommTemplate {
   id: string;
@@ -1893,10 +1942,15 @@ export interface PlatformCommLog {
   totalRecipients: number;
   smsRecipientCount: number;
   inAppTenantCount: number;
+  inAppDeliveredCount?: number;
   sentCount: number;
+  acceptedCount?: number;
   deliveredCount: number;
+  rejectedCount?: number;
   failedCount: number;
   pendingCount: number;
+  retryCount?: number;
+  idempotencyKey?: string;
   estimatedSmsSegments: number;
   status: PlatformCommDeliveryStatus;
   senderUid: string;
