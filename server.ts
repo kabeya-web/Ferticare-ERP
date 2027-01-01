@@ -6,12 +6,88 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createRemoteJWKSet, jwtVerify } from 'jose';
 import { GoogleGenAI } from '@google/genai';
-import {
-  chunkArray,
-  estimateSmsSegments,
-  normalizeAndValidatePhone,
-  RECIPIENT_METHOD_LABELS,
-} from './src/lib/communicationCenterEngine';
+
+const COMM_GSM7_REGEX =
+  /^[@£$¥èéùìòÇ\nØø\rÅåΔ_ΦΓΛΩΠΨΣΘΞÆæßÉ !"#¤%&'()*+,\-./0-9:;<=>?¡A-ZÄÖÑÜ§¿a-zäöñüà^{}\\[~\]|€]*$/;
+
+const RECIPIENT_METHOD_LABELS: Record<string, string> = {
+  paste_phones: 'Pasted Phone Numbers',
+  shop_owners: 'Shop Owners',
+  customers: 'Customers',
+  specific_shops: 'Specific Shops',
+  staff_members: 'Staff Members',
+  all_users: 'All Registered Users',
+  custom_selection: 'Custom Selection',
+};
+
+function normalizeAndValidatePhone(raw: string): {
+  raw: string;
+  valid: boolean;
+  normalized: string;
+  format: 'tanzania' | 'international' | 'invalid';
+  reason?: string;
+} {
+  const trimmed = String(raw || '').trim();
+  if (!trimmed) return { raw, valid: false, normalized: '', format: 'invalid', reason: 'Empty phone number' };
+  const cleaned = trimmed.replace(/[\s\-().]/g, '');
+  if (!/^\+?\d+$/.test(cleaned)) {
+    return { raw: trimmed, valid: false, normalized: '', format: 'invalid', reason: 'Contains invalid non-numeric characters' };
+  }
+  const e164Candidate = cleaned.startsWith('00') ? `+${cleaned.slice(2)}` : cleaned;
+  if (/^0[67]\d{8}$/.test(e164Candidate)) {
+    return { raw: trimmed, valid: true, normalized: `255${e164Candidate.slice(1)}`, format: 'tanzania' };
+  }
+  if (/^[67]\d{8}$/.test(e164Candidate)) {
+    return { raw: trimmed, valid: true, normalized: `255${e164Candidate}`, format: 'tanzania' };
+  }
+  const digitsOnly = e164Candidate.startsWith('+') ? e164Candidate.slice(1) : e164Candidate;
+  if (/^255[67]\d{8}$/.test(digitsOnly)) {
+    return { raw: trimmed, valid: true, normalized: digitsOnly, format: 'tanzania' };
+  }
+  if (digitsOnly.startsWith('255') || e164Candidate.startsWith('0')) {
+    return { raw: trimmed, valid: false, normalized: '', format: 'invalid', reason: 'Invalid Tanzanian mobile format' };
+  }
+  if (/^[1-9]\d{7,14}$/.test(digitsOnly)) {
+    return { raw: trimmed, valid: true, normalized: digitsOnly, format: 'international' };
+  }
+  return { raw: trimmed, valid: false, normalized: '', format: 'invalid', reason: 'Phone length must be 8–15 digits' };
+}
+
+function estimateSmsSegments(message: string, smsRecipientCount: number): {
+  charCount: number;
+  encoding: 'GSM-7' | 'Unicode';
+  segmentsPerMessage: number;
+  charsPerSegment: number;
+  totalEstimatedUnits: number;
+} {
+  const text = String(message || '');
+  const charCount = text.length;
+  if (charCount === 0) {
+    return { charCount: 0, encoding: 'GSM-7', segmentsPerMessage: 0, charsPerSegment: 160, totalEstimatedUnits: 0 };
+  }
+  const isGsm7 = COMM_GSM7_REGEX.test(text);
+  const singleLimit = isGsm7 ? 160 : 70;
+  const multiLimit = isGsm7 ? 153 : 67;
+  const segmentsPerMessage = charCount <= singleLimit ? 1 : Math.ceil(charCount / multiLimit);
+  const charsPerSegment = segmentsPerMessage === 1 ? singleLimit : multiLimit;
+  const safeRecipients = Math.max(0, Math.floor(smsRecipientCount));
+  return {
+    charCount,
+    encoding: isGsm7 ? 'GSM-7' : 'Unicode',
+    segmentsPerMessage,
+    charsPerSegment,
+    totalEstimatedUnits: segmentsPerMessage * safeRecipients,
+  };
+}
+
+function chunkArray<T>(items: T[], chunkSize: number): T[][] {
+  const size = Math.max(1, Math.floor(chunkSize));
+  const out: T[][] = [];
+  for (let i = 0; i < items.length; i += size) {
+    out.push(items.slice(i, i + size));
+  }
+  return out;
+}
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
