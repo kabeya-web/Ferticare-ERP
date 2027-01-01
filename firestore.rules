@@ -577,6 +577,10 @@ service cloud.firestore {
       return val is string && val.size() <= maxLen;
     }
 
+    function reqStr(val, maxLen) {
+      return val is string && val.size() >= 1 && val.size() <= maxLen;
+    }
+
     function isOptString(data, key, maxLen) {
       let v = data.get(key, '');
       return v is string && v.size() <= maxLen;
@@ -604,6 +608,23 @@ service cloud.firestore {
     function isOptId(data, key) {
       let v = data.get(key, '');
       return v == '' || isValidId(v);
+    }
+
+    function isOptTs(data, key) {
+      return !(key in data) || data[key] is timestamp;
+    }
+
+    function isOptEnum(data, key, vals) {
+      return !(key in data) || data[key] in vals;
+    }
+
+    function isOptMapList(data, key, maxItems) {
+      let v = data.get(key, []);
+      return v is list && v.size() <= maxItems && (v.size() == 0 || v[0] is map);
+    }
+
+    function hasTs(data) {
+      return data.createdAt is timestamp && data.updatedAt is timestamp;
     }
 
     function isValidStaffRole(role) {
@@ -635,7 +656,7 @@ service cloud.firestore {
         && data.keys().size() == 4
         && isValidId(data.uid)
         && isValidString(data.email, 3, 200)
-        && isValidString(data.displayName, 1, 120)
+        && reqStr(data.displayName, 120)
         && data.createdAt is timestamp;
     }
 
@@ -643,18 +664,17 @@ service cloud.firestore {
       return hasKeys(data, ['uid', 'email', 'displayName', 'phone', 'role', 'tenantId', 'createdAt', 'updatedAt'], ['authorizedTenantIds'])
         && isValidId(data.uid)
         && isValidString(data.email, 3, 200)
-        && isValidString(data.displayName, 1, 120)
-        && isValidString(data.phone, 0, 40)
+        && reqStr(data.displayName, 120)
+        && optStr(data.phone, 40)
         && data.role in ['super_admin', 'shop_owner', 'shop_staff', 'customer']
         && (data.tenantId == '' || isValidId(data.tenantId))
         && isOptStringList(data, 'authorizedTenantIds', 50)
-        && data.createdAt is timestamp
-        && data.updatedAt is timestamp;
+        && hasTs(data);
     }
 
     function isValidPlatformSettings(data) {
       return hasKeys(data, ['platformName', 'updatedAt'], ['platformLogoUrl', 'platformDescription', 'primaryColor', 'supportPhone', 'supportEmail', 'website', 'mobileMoneyNumber', 'mobileMoneyAccountName', 'bankAccountNumber', 'bankName', 'bankAccountName', 'defaultReceiptBranding', 'platformSmsEnabled', 'platformSmsSenderId', 'platformSmsHasToken', 'platformSmsBalance', 'platformSmsLastCheckedAt'])
-        && isValidString(data.platformName, 1, 120)
+        && reqStr(data.platformName, 120)
         && isOptString(data, 'platformLogoUrl', 200000)
         && isOptString(data, 'platformDescription', 500)
         && isOptBool(data, 'platformSmsEnabled')
@@ -665,17 +685,17 @@ service cloud.firestore {
     function isValidEncryptedSecret(data) {
       return data.keys().hasAll(['provider', 'ciphertext', 'iv', 'tag', 'updatedBy', 'updatedAt'])
         && data.keys().size() == 6
-        && isValidString(data.provider, 1, 40)
-        && isValidString(data.ciphertext, 1, 4096)
-        && isValidString(data.iv, 1, 128)
-        && isValidString(data.tag, 1, 128)
+        && reqStr(data.provider, 40)
+        && reqStr(data.ciphertext, 4096)
+        && reqStr(data.iv, 128)
+        && reqStr(data.tag, 128)
         && isValidId(data.updatedBy)
         && data.updatedAt is timestamp;
     }
 
     function isValidSubscriptionPlan(data) {
       return hasKeys(data, ['name', 'billingCycle', 'price', 'currency', 'durationDays', 'maxProducts', 'maxEmployees', 'description', 'isActive', 'createdAt', 'updatedAt'], ['trialDays', 'maxUsers', 'features'])
-        && isValidString(data.name, 1, 80)
+        && reqStr(data.name, 80)
         && data.billingCycle in ['monthly', 'quarterly', 'semi_annual', 'annual']
         && isNonNegNumber(data.price)
         && isValidString(data.currency, 3, 10)
@@ -685,19 +705,18 @@ service cloud.firestore {
         && data.maxEmployees is int && data.maxEmployees >= 1 && data.maxEmployees <= 10000
         && isOptIntRange(data, 'maxUsers', 1, 10000)
         && isOptStringList(data, 'features', 20)
-        && isValidString(data.description, 0, 500)
+        && optStr(data.description, 500)
         && data.isActive is bool
-        && data.createdAt is timestamp
-        && data.updatedAt is timestamp;
+        && hasTs(data);
     }
 
     function isValidPublicSiteContent(data) {
       return hasKeys(data, ['heroHeadingSw', 'heroHeadingEn', 'updatedAt'], ['brandTaglineSw', 'brandTaglineEn', 'heroEyebrowSw', 'heroEyebrowEn', 'heroSubheadingSw', 'heroSubheadingEn', 'heroTrustStatementSw', 'heroTrustStatementEn', 'heroImageUrl', 'aboutHeadingSw', 'aboutHeadingEn', 'aboutIntroSw', 'aboutIntroEn', 'visionSw', 'visionEn', 'missionSw', 'missionEn', 'commitmentSw', 'commitmentEn', 'contactPhone', 'contactWhatsapp', 'contactEmail', 'officeLocation', 'workingHours', 'facebookUrl', 'instagramUrl', 'linkedinUrl', 'twitterUrl', 'youtubeUrl', 'customServices', 'customFaqs'])
-        && isValidString(data.heroHeadingSw, 1, 200)
-        && isValidString(data.heroHeadingEn, 1, 200)
+        && reqStr(data.heroHeadingSw, 200)
+        && reqStr(data.heroHeadingEn, 200)
         && isOptString(data, 'heroImageUrl', 200000)
-        && (!('customServices' in data) || (data.customServices is list && data.customServices.size() <= 20 && (data.customServices.size() == 0 || data.customServices[0] is map)))
-        && (!('customFaqs' in data) || (data.customFaqs is list && data.customFaqs.size() <= 30 && (data.customFaqs.size() == 0 || data.customFaqs[0] is map)))
+        && isOptMapList(data, 'customServices', 20)
+        && isOptMapList(data, 'customFaqs', 30)
         && data.updatedAt is timestamp;
     }
 
@@ -707,19 +726,18 @@ service cloud.firestore {
           'category', 'imageUrl', 'publishedDate', 'authorName', 'published', 'createdAt', 'updatedAt'
         ])
         && data.keys().size() == 13
-        && isValidString(data.titleSw, 1, 180)
-        && isValidString(data.titleEn, 1, 180)
-        && isValidString(data.summarySw, 0, 400)
-        && isValidString(data.summaryEn, 0, 400)
-        && isValidString(data.bodySw, 0, 8000)
-        && isValidString(data.bodyEn, 0, 8000)
+        && reqStr(data.titleSw, 180)
+        && reqStr(data.titleEn, 180)
+        && optStr(data.summarySw, 400)
+        && optStr(data.summaryEn, 400)
+        && optStr(data.bodySw, 8000)
+        && optStr(data.bodyEn, 8000)
         && data.category in ['update', 'feature', 'announcement', 'tutorial', 'business_tip']
-        && isValidString(data.imageUrl, 0, 200000)
+        && optStr(data.imageUrl, 200000)
         && isValidString(data.publishedDate, 4, 30)
-        && isValidString(data.authorName, 1, 120)
+        && reqStr(data.authorName, 120)
         && data.published is bool
-        && data.createdAt is timestamp
-        && data.updatedAt is timestamp;
+        && hasTs(data);
     }
 
     function isValidPublicTestimonial(data) {
@@ -727,15 +745,14 @@ service cloud.firestore {
           'authorName', 'roleTitle', 'businessName', 'location', 'quoteSw', 'quoteEn', 'published', 'createdAt', 'updatedAt'
         ])
         && data.keys().size() == 9
-        && isValidString(data.authorName, 1, 120)
-        && isValidString(data.roleTitle, 0, 120)
-        && isValidString(data.businessName, 1, 140)
-        && isValidString(data.location, 0, 120)
-        && isValidString(data.quoteSw, 1, 800)
-        && isValidString(data.quoteEn, 1, 800)
+        && reqStr(data.authorName, 120)
+        && optStr(data.roleTitle, 120)
+        && reqStr(data.businessName, 140)
+        && optStr(data.location, 120)
+        && reqStr(data.quoteSw, 800)
+        && reqStr(data.quoteEn, 800)
         && data.published is bool
-        && data.createdAt is timestamp
-        && data.updatedAt is timestamp;
+        && hasTs(data);
     }
 
     function isValidContactInquiry(data) {
@@ -745,13 +762,13 @@ service cloud.firestore {
         && data.keys().size() == 10
         && isValidString(data.fullName, 2, 120)
         && isValidString(data.email, 5, 200)
-        && isValidString(data.phone, 0, 40)
-        && isValidString(data.businessName, 0, 120)
+        && optStr(data.phone, 40)
+        && optStr(data.businessName, 120)
         && isValidString(data.subject, 2, 160)
         && isValidString(data.message, 10, 2000)
         && data.language in ['sw', 'en']
         && data.status in ['new', 'reviewed', 'replied']
-        && isValidString(data.adminNotes, 0, 1000)
+        && optStr(data.adminNotes, 1000)
         && data.createdAt is timestamp;
     }
 
@@ -764,41 +781,40 @@ service cloud.firestore {
           'pharmacy_clinic', 'pharmacy_dental_clinic', 'hospital_pharmacy'
         ]
         && isValidId(data.ownerId)
-        && isValidString(data.ownerName, 1, 120)
-        && isValidString(data.phone, 0, 40)
-        && isValidString(data.address, 0, 240)
-        && (!('fulfilmentMethod' in data) || data.fulfilmentMethod in ['collection', 'delivery', 'both'])
+        && reqStr(data.ownerName, 120)
+        && optStr(data.phone, 40)
+        && optStr(data.address, 240)
+        && isOptEnum(data, 'fulfilmentMethod', ['collection', 'delivery', 'both'])
         && isOptBool(data, 'isVerified')
         && isOptIntRange(data, 'maxStaffAccounts', 1, 10000)
         && isOptStringList(data, 'enabledModules', 32)
         && isValidString(data.currency, 3, 10)
-        && isValidString(data.logoUrl, 0, 200000)
+        && optStr(data.logoUrl, 200000)
         && data.isPublicStorefront is bool
-        && isValidString(data.subscriptionPlanId, 0, 128)
-        && isValidString(data.subscriptionPlanName, 0, 80)
+        && optStr(data.subscriptionPlanId, 128)
+        && optStr(data.subscriptionPlanName, 80)
         && data.subscriptionStatus in ['trial', 'active', 'expired', 'suspended']
         && data.subscriptionStartAt is timestamp
         && data.subscriptionExpiresAt is timestamp
         && data.subscriptionExpiresAt >= data.subscriptionStartAt
-        && (!('nextPaymentDueAt' in data) || data.nextPaymentDueAt is timestamp)
-        && data.createdAt is timestamp
-        && data.updatedAt is timestamp;
+        && isOptTs(data, 'nextPaymentDueAt')
+        && hasTs(data);
     }
 
     function isValidSubscriptionHistory(data) {
       return hasKeys(data, ['tenantId', 'tenantName', 'actionType', 'previousPlanId', 'previousPlanName', 'newPlanId', 'newPlanName', 'previousStatus', 'newStatus', 'previousStartAt', 'previousExpiresAt', 'newStartAt', 'newExpiresAt', 'newNextPaymentDueAt', 'durationDays', 'adminUid', 'adminEmail', 'adminName', 'reason', 'createdAt'], ['previousNextPaymentDueAt', 'paymentId', 'transactionReference'])
         && isValidId(data.tenantId)
-        && isValidString(data.tenantName, 1, 120)
+        && reqStr(data.tenantName, 120)
         && data.actionType in ['payment_approval', 'date_adjustment', 'extension', 'shortening', 'status_change', 'package_change']
-        && isValidString(data.previousPlanId, 0, 128)
-        && isValidString(data.previousPlanName, 0, 80)
-        && isValidString(data.newPlanId, 0, 128)
-        && isValidString(data.newPlanName, 0, 80)
+        && optStr(data.previousPlanId, 128)
+        && optStr(data.previousPlanName, 80)
+        && optStr(data.newPlanId, 128)
+        && optStr(data.newPlanName, 80)
         && data.previousStatus in ['trial', 'active', 'expired', 'suspended']
         && data.newStatus in ['trial', 'active', 'expired', 'suspended']
         && data.previousStartAt is timestamp
         && data.previousExpiresAt is timestamp
-        && (!('previousNextPaymentDueAt' in data) || data.previousNextPaymentDueAt is timestamp)
+        && isOptTs(data, 'previousNextPaymentDueAt')
         && data.newStartAt is timestamp
         && data.newExpiresAt is timestamp
         && data.newExpiresAt >= data.newStartAt
@@ -807,9 +823,9 @@ service cloud.firestore {
         && isOptString(data, 'paymentId', 128)
         && isOptString(data, 'transactionReference', 120)
         && isValidId(data.adminUid)
-        && isValidString(data.adminEmail, 0, 200)
-        && isValidString(data.adminName, 0, 120)
-        && isValidString(data.reason, 1, 500)
+        && optStr(data.adminEmail, 200)
+        && optStr(data.adminName, 120)
+        && reqStr(data.reason, 500)
         && data.createdAt is timestamp;
     }
 
@@ -846,10 +862,10 @@ service cloud.firestore {
           'claimedAtIso', 'replacedByInviteId'
         ])
         && isValidId(data.tenantId)
-        && isValidString(data.tenantName, 1, 120)
+        && reqStr(data.tenantName, 120)
         && isOptString(data, 'branchName', 120)
-        && isValidString(data.email, 0, 200)
-        && isValidString(data.fullName, 1, 120)
+        && optStr(data.email, 200)
+        && reqStr(data.fullName, 120)
         && isValidStaffRole(data.role)
         && hasValidStaffPermissions(data)
         && (!('pharmacyPermissions' in data) || (data.pharmacyPermissions is map && data.pharmacyPermissions.size() <= 80))
@@ -866,8 +882,7 @@ service cloud.firestore {
         && isOptString(data, 'claimedAtIso', 40)
         && isOptString(data, 'replacedByInviteId', 128)
         && isValidId(data.createdBy)
-        && data.createdAt is timestamp
-        && data.updatedAt is timestamp;
+        && hasTs(data);
     }
 
     function isValidStaffInvitePreview(data) {
@@ -876,7 +891,7 @@ service cloud.firestore {
         ], ['branchName', 'expiresAtIso', 'maskedEmail'])
         && isValidId(data.code)
         && isValidId(data.tenantId)
-        && isValidString(data.tenantName, 1, 120)
+        && reqStr(data.tenantName, 120)
         && isOptString(data, 'branchName', 120)
         && isValidStaffRole(data.role)
         && data.status in ['pending', 'claimed', 'revoked']
@@ -908,7 +923,7 @@ service cloud.firestore {
         && isValidId(data.userId)
         && (data.inviteId == '' || isValidId(data.inviteId))
         && isValidString(data.email, 3, 200)
-        && isValidString(data.fullName, 1, 120)
+        && reqStr(data.fullName, 120)
         && isValidStaffRole(data.role)
         && isOptString(data, 'branchName', 120)
         && hasValidStaffPermissions(data)
@@ -918,11 +933,10 @@ service cloud.firestore {
         && isOptBool(data, 'autoApproveSales')
         && isOptString(data, 'phone', 40)
         && isOptString(data, 'username', 64)
-        && (!('status' in data) || data.status in ['active', 'inactive', 'suspended'])
+        && isOptEnum(data, 'status', ['active', 'inactive', 'suspended'])
         && isOptString(data, 'suspendedReason', 300)
         && data.isActive is bool
-        && data.createdAt is timestamp
-        && data.updatedAt is timestamp;
+        && hasTs(data);
     }
 
     function optPermMatches(data, inv, key) {
@@ -1001,20 +1015,19 @@ service cloud.firestore {
           'defaultFollowUpIntervalDays', 'defaultFollowUpDays', 'defaultFollowUpRecurring', 'followUpInstructions'
         ])
         && data.tenantId == tenantId
-        && isValidString(data.sku, 1, 64)
-        && isValidString(data.name, 1, 160)
-        && isValidString(data.category, 1, 80)
+        && reqStr(data.sku, 64)
+        && reqStr(data.name, 160)
+        && reqStr(data.category, 80)
         && optStr(data.description, 800)
         && optStr(data.expiryDate, 32)
-        && isValidString(data.unit, 1, 32)
+        && reqStr(data.unit, 32)
         && isNonNegNumber(data.purchasePrice)
         && isNonNegNumber(data.sellingPrice)
         && isNonNegNumber(data.stockQuantity)
         && isNonNegNumber(data.lowStockThreshold)
         && data.isPublic is bool
         && isValidId(data.createdBy)
-        && data.createdAt is timestamp
-        && data.updatedAt is timestamp
+        && hasTs(data)
         && isOptString(data, 'imageUrl', 200000)
         && isOptBool(data, 'isVisible')
         && isOptBool(data, 'requiresPrescription')
@@ -1044,15 +1057,15 @@ service cloud.firestore {
         ], ['intendedUse', 'dosageInfo', 'precautions', 'availableStock'])
         && data.productId == productId
         && data.tenantId == tenantId
-        && isValidString(data.tenantName, 1, 120)
-        && isValidString(data.name, 1, 160)
-        && isValidString(data.category, 1, 80)
+        && reqStr(data.tenantName, 120)
+        && reqStr(data.name, 160)
+        && reqStr(data.category, 80)
         && optStr(data.imageUrl, 200000)
         && isNonNegNumber(data.sellingPrice)
         && isValidString(data.currency, 3, 10)
         && data.isAvailable is bool
         && data.requiresPrescription is bool
-        && isValidString(data.unit, 1, 32)
+        && reqStr(data.unit, 32)
         && data.updatedAt is timestamp
         && isOptNonNeg(data, 'availableStock');
     }
@@ -1064,7 +1077,7 @@ service cloud.firestore {
         ], ['batchNumber', 'expiryDate', 'unitCost', 'referenceId', 'destinationShop'])
         && data.tenantId == tenantId
         && isValidId(data.productId)
-        && isValidString(data.productName, 1, 160)
+        && reqStr(data.productName, 160)
         && data.type in ['in', 'out', 'adjustment', 'sale', 'return', 'transfer_in', 'transfer_out', 'stock_take', 'loss', 'damage', 'expiry']
         && isAnyNumber(data.quantityChange)
         && isNonNegNumber(data.previousStock)
@@ -1076,7 +1089,7 @@ service cloud.firestore {
         && optStr(data.get('referenceId', ''), 128)
         && optStr(data.get('destinationShop', ''), 140)
         && data.performedBy == request.auth.uid
-        && isValidString(data.performedByName, 1, 120)
+        && reqStr(data.performedByName, 120)
         && data.createdAt is timestamp;
     }
 
@@ -1086,23 +1099,22 @@ service cloud.firestore {
           'items', 'status', 'notes', 'createdByUid', 'createdByName', 'createdAt', 'updatedAt'
         ], ['approvedByUid', 'approvedByName', 'approvedAtIso', 'sourceTenantId', 'destinationTenantId', 'linkedTransferId'])
         && data.tenantId == tenantId
-        && isValidString(data.transferNumber, 1, 64)
+        && reqStr(data.transferNumber, 64)
         && data.direction in ['outgoing', 'incoming']
-        && isValidString(data.sourceLocation, 1, 140)
-        && isValidString(data.destinationLocation, 1, 140)
+        && reqStr(data.sourceLocation, 140)
+        && reqStr(data.destinationLocation, 140)
         && isOptId(data, 'sourceTenantId')
         && isOptId(data, 'destinationTenantId')
         && isOptId(data, 'linkedTransferId')
         && data.items is list && data.items.size() >= 1 && data.items.size() <= 100 && data.items[0] is map
         && data.status in ['pending', 'approved', 'completed', 'rejected', 'cancelled']
-        && isValidString(data.notes, 0, 500)
+        && optStr(data.notes, 500)
         && isOptId(data, 'approvedByUid')
         && isOptString(data, 'approvedByName', 120)
         && isOptString(data, 'approvedAtIso', 48)
         && isValidId(data.createdByUid)
-        && isValidString(data.createdByName, 1, 120)
-        && data.createdAt is timestamp
-        && data.updatedAt is timestamp;
+        && reqStr(data.createdByName, 120)
+        && hasTs(data);
     }
 
     function isValidStockTake(data, tenantId) {
@@ -1111,18 +1123,17 @@ service cloud.firestore {
           'totalVarianceQty', 'status', 'notes', 'createdByUid', 'createdByName', 'createdAt', 'updatedAt'
         ], ['totalVarianceValue'])
         && data.tenantId == tenantId
-        && isValidString(data.referenceNumber, 1, 64)
+        && reqStr(data.referenceNumber, 64)
         && isValidString(data.takeDate, 4, 32)
         && data.items is list && data.items.size() >= 1 && data.items.size() <= 200 && data.items[0] is map
         && isNonNegNumber(data.totalItemsCounted)
         && isAnyNumber(data.totalVarianceQty)
         && (!('totalVarianceValue' in data) || isAnyNumber(data.totalVarianceValue))
         && data.status in ['draft', 'completed']
-        && isValidString(data.notes, 0, 500)
+        && optStr(data.notes, 500)
         && isValidId(data.createdByUid)
-        && isValidString(data.createdByName, 1, 120)
-        && data.createdAt is timestamp
-        && data.updatedAt is timestamp;
+        && reqStr(data.createdByName, 120)
+        && hasTs(data);
     }
 
     function isValidPreOrder(data, tenantId) {
@@ -1132,22 +1143,21 @@ service cloud.firestore {
         ], ['productId', 'genericName', 'strength', 'estimatedPrice', 'depositPaid', 'customerId', 'expectedDate'])
         && data.tenantId == tenantId
         && isOptId(data, 'productId')
-        && isValidString(data.medicineName, 1, 160)
+        && reqStr(data.medicineName, 160)
         && isOptString(data, 'genericName', 120)
         && isOptString(data, 'strength', 80)
         && isNonNegNumber(data.requestedQty) && data.requestedQty > 0
         && isOptNonNeg(data, 'estimatedPrice')
         && isOptNonNeg(data, 'depositPaid')
         && isOptId(data, 'customerId')
-        && isValidString(data.customerName, 1, 120)
-        && isValidString(data.customerPhone, 0, 40)
+        && reqStr(data.customerName, 120)
+        && optStr(data.customerPhone, 40)
         && isOptString(data, 'expectedDate', 32)
         && data.status in ['pending', 'ordered', 'arrived', 'notified', 'fulfilled', 'cancelled']
-        && isValidString(data.notes, 0, 500)
+        && optStr(data.notes, 500)
         && isValidId(data.createdByUid)
-        && isValidString(data.createdByName, 1, 120)
-        && data.createdAt is timestamp
-        && data.updatedAt is timestamp;
+        && reqStr(data.createdByName, 120)
+        && hasTs(data);
     }
 
     function isValidPettyCash(data, tenantId) {
@@ -1157,17 +1167,16 @@ service cloud.firestore {
         ], ['receiptRef'])
         && data.tenantId == tenantId
         && data.entryType in ['top_up', 'disbursement', 'return']
-        && isValidString(data.title, 1, 160)
-        && isValidString(data.category, 1, 80)
+        && reqStr(data.title, 160)
+        && reqStr(data.category, 80)
         && isNonNegNumber(data.amount) && data.amount > 0
         && isValidString(data.entryDate, 4, 32)
         && isOptString(data, 'receiptRef', 120)
-        && isValidString(data.notes, 0, 400)
+        && optStr(data.notes, 400)
         && data.status in ['active', 'voided']
         && isValidId(data.recordedByUid)
-        && isValidString(data.recordedByName, 1, 120)
-        && data.createdAt is timestamp
-        && data.updatedAt is timestamp;
+        && reqStr(data.recordedByName, 120)
+        && hasTs(data);
     }
 
     function isValidCustomer(data, tenantId) {
@@ -1176,26 +1185,25 @@ service cloud.firestore {
           'totalPurchases', 'totalDebt', 'lastFollowUpDate', 'createdBy', 'createdAt', 'updatedAt'
         ], ['altPhone', 'region', 'district', 'customerType', 'optOutMarketing', 'assignedStaffName', 'archived', 'preferredLanguage', 'sourceRecordId'])
         && data.tenantId == tenantId
-        && isValidString(data.fullName, 1, 120)
-        && isValidString(data.phone, 0, 40)
+        && reqStr(data.fullName, 120)
+        && optStr(data.phone, 40)
         && isOptString(data, 'altPhone', 40)
-        && isValidString(data.email, 0, 200)
-        && isValidString(data.address, 0, 240)
+        && optStr(data.email, 200)
+        && optStr(data.address, 240)
         && isOptString(data, 'region', 80)
         && isOptString(data, 'district', 80)
-        && (!('customerType' in data) || data.customerType in ['existing', 'potential', 'inactive'])
+        && isOptEnum(data, 'customerType', ['existing', 'potential', 'inactive'])
         && isOptBool(data, 'optOutMarketing')
         && isOptString(data, 'assignedStaffName', 120)
         && isOptBool(data, 'archived')
-        && (!('preferredLanguage' in data) || data.preferredLanguage in ['sw', 'en'])
-        && isValidString(data.notes, 0, 800)
+        && isOptEnum(data, 'preferredLanguage', ['sw', 'en'])
+        && optStr(data.notes, 800)
         && isNonNegNumber(data.totalPurchases)
         && isNonNegNumber(data.totalDebt)
-        && isValidString(data.lastFollowUpDate, 0, 32)
+        && optStr(data.lastFollowUpDate, 32)
         && isOptString(data, 'sourceRecordId', 128)
         && isValidId(data.createdBy)
-        && data.createdAt is timestamp
-        && data.updatedAt is timestamp;
+        && hasTs(data);
     }
 
     function isValidLineItemsList(items) {
@@ -1230,9 +1238,9 @@ service cloud.firestore {
           'posOperatorId', 'posOperatorName', 'officePosMode'
         ])
         && data.tenantId == tenantId
-        && isValidString(data.receiptNumber, 1, 64)
+        && reqStr(data.receiptNumber, 64)
         && (data.customerId == '' || isValidId(data.customerId))
-        && isValidString(data.customerName, 1, 120)
+        && reqStr(data.customerName, 120)
         && isValidLineItemsList(data.items)
         && isNonNegNumber(data.subtotal)
         && isNonNegNumber(data.discount)
@@ -1247,17 +1255,16 @@ service cloud.firestore {
         && data.paymentStatus in ['paid', 'partial', 'unpaid']
         && data.status in ['pending', 'confirmed', 'purchased', 'ready_pickup', 'ready_delivery', 'delivered', 'collected', 'completed', 'cancelled', 'unspecified']
         && isValidId(data.soldByUid)
-        && isValidString(data.soldByName, 1, 120)
-        && isValidString(data.notes, 0, 400)
+        && reqStr(data.soldByName, 120)
+        && optStr(data.notes, 400)
         && isValidString(data.saleDate, 4, 32)
         && isOptIntRange(data, 'receiptVersion', 1, 100)
-        && (!('receiptVersions' in data) || (data.receiptVersions is list && data.receiptVersions.size() <= 30 && (data.receiptVersions.size() == 0 || data.receiptVersions[0] is map)))
-        && (!('approvalStatus' in data) || data.approvalStatus in ['pending_approval', 'approved', 'rejected', 'cancelled'])
+        && isOptMapList(data, 'receiptVersions', 30)
+        && isOptEnum(data, 'approvalStatus', ['pending_approval', 'approved', 'rejected', 'cancelled'])
         && isOptBool(data, 'approvalRequired')
         && isOptBool(data, 'stockDeducted')
         && isOptNonNeg(data, 'refundAmount')
-        && data.createdAt is timestamp
-        && data.updatedAt is timestamp;
+        && hasTs(data);
     }
 
     function isValidSaleFinancial(data, tenantId, saleId) {
@@ -1270,20 +1277,19 @@ service cloud.firestore {
         ])
         && data.tenantId == tenantId
         && data.saleId == saleId
-        && isValidString(data.receiptNumber, 1, 64)
+        && reqStr(data.receiptNumber, 64)
         && isNonNegNumber(data.totalCost)
         && (!('directCost' in data) || isNonNegNumber(data.directCost))
         && isNonNegNumber(data.totalSales)
         && isAnyNumber(data.profit)
         && data.itemCosts is list && data.itemCosts.size() <= 50 && (data.itemCosts.size() == 0 || data.itemCosts[0] is map)
-        && (!('costStatus' in data) || data.costStatus in ['complete', 'partial', 'missing'])
+        && isOptEnum(data, 'costStatus', ['complete', 'partial', 'missing'])
         && isOptNonNeg(data, 'missingCostItemCount')
         && isOptString(data, 'lastCostEditedBy', 120)
         && isOptId(data, 'lastCostEditedByUid')
         && isOptString(data, 'lastCostEditedAtIso', 60)
         && isOptString(data, 'lastCostEditReason', 300)
-        && data.createdAt is timestamp
-        && data.updatedAt is timestamp;
+        && hasTs(data);
     }
 
     function isValidExpense(data, tenantId) {
@@ -1293,18 +1299,17 @@ service cloud.firestore {
         ], ['title', 'receiptUrl', 'status', 'sourceRecordId'])
         && data.tenantId == tenantId
         && isOptString(data, 'title', 160)
-        && isValidString(data.category, 1, 80)
-        && isValidString(data.description, 1, 400)
+        && reqStr(data.category, 80)
+        && reqStr(data.description, 400)
         && isNonNegNumber(data.amount)
         && data.paymentMethod in ['cash', 'mobile_money', 'bank_transfer', 'card', 'other']
         && isValidString(data.expenseDate, 4, 32)
         && isOptString(data, 'receiptUrl', 200000)
-        && (!('status' in data) || data.status in ['active', 'voided'])
+        && isOptEnum(data, 'status', ['active', 'voided'])
         && isOptString(data, 'sourceRecordId', 128)
         && isValidId(data.recordedByUid)
-        && isValidString(data.recordedByName, 1, 120)
-        && data.createdAt is timestamp
-        && data.updatedAt is timestamp;
+        && reqStr(data.recordedByName, 120)
+        && hasTs(data);
     }
 
     function isValidDebt(data, tenantId) {
@@ -1315,61 +1320,59 @@ service cloud.firestore {
         ], ['sourceRecordId'])
         && data.tenantId == tenantId
         && (data.customerId == '' || isValidId(data.customerId))
-        && isValidString(data.customerName, 1, 120)
-        && isValidString(data.customerPhone, 0, 40)
+        && reqStr(data.customerName, 120)
+        && optStr(data.customerPhone, 40)
         && (data.saleId == '' || isValidId(data.saleId))
         && isNonNegNumber(data.originalAmount)
         && isNonNegNumber(data.amountPaid)
         && isNonNegNumber(data.balance)
-        && isValidString(data.dueDate, 0, 32)
+        && optStr(data.dueDate, 32)
         && data.status in ['open', 'partial', 'settled']
-        && isValidString(data.notes, 0, 400)
+        && optStr(data.notes, 400)
         && isOptString(data, 'sourceRecordId', 128)
         && isValidId(data.createdBy)
-        && data.createdAt is timestamp
-        && data.updatedAt is timestamp;
+        && hasTs(data);
     }
 
     function isValidDebtPayment(data, tenantId) {
       return hasKeys(data, ['tenantId', 'debtId', 'customerId', 'customerName', 'amount', 'paymentMethod', 'reference', 'recordedByUid', 'recordedByName', 'createdAt'], ['saleId', 'invoiceId', 'paidDate', 'source', 'purpose', 'notes', 'status', 'sourceRecordId'])
         && data.tenantId == tenantId
         && (data.debtId == '' || isValidId(data.debtId))
-        && (!('saleId' in data) || data.saleId == '' || isValidId(data.saleId))
-        && (!('invoiceId' in data) || data.invoiceId == '' || isValidId(data.invoiceId))
+        && isOptId(data, 'saleId')
+        && isOptId(data, 'invoiceId')
         && (data.customerId == '' || isValidId(data.customerId))
-        && isValidString(data.customerName, 1, 120)
+        && reqStr(data.customerName, 120)
         && isNonNegNumber(data.amount) && data.amount > 0
         && data.paymentMethod in ['cash', 'mobile_money', 'bank_transfer', 'card', 'other']
-        && isValidString(data.reference, 0, 120)
+        && optStr(data.reference, 120)
         && isOptString(data, 'paidDate', 32)
-        && (!('source' in data) || data.source in ['debt_repayment', 'sale_payment', 'advance_payment', 'imported'])
-        && (!('purpose' in data) || data.purpose in ['current_sale', 'previous_debt', 'advance_payment', 'partial_payment', 'adjustment', 'reversal'])
+        && isOptEnum(data, 'source', ['debt_repayment', 'sale_payment', 'advance_payment', 'imported'])
+        && isOptEnum(data, 'purpose', ['current_sale', 'previous_debt', 'advance_payment', 'partial_payment', 'adjustment', 'reversal'])
         && isOptString(data, 'notes', 400)
-        && (!('status' in data) || data.status in ['active', 'reversed'])
+        && isOptEnum(data, 'status', ['active', 'reversed'])
         && isOptString(data, 'sourceRecordId', 128)
         && data.recordedByUid == request.auth.uid
-        && isValidString(data.recordedByName, 1, 120)
+        && reqStr(data.recordedByName, 120)
         && data.createdAt is timestamp;
     }
 
     function isValidSupplier(data, tenantId) {
       return hasKeys(data, ['tenantId', 'name', 'contactPerson', 'phone', 'email', 'address', 'productsSupplied', 'totalPurchased', 'totalPaid', 'outstandingBalance', 'notes', 'isActive', 'createdBy', 'createdAt', 'updatedAt'], ['sourceRecordId'])
         && data.tenantId == tenantId
-        && isValidString(data.name, 1, 140)
-        && isValidString(data.contactPerson, 0, 120)
-        && isValidString(data.phone, 0, 40)
-        && isValidString(data.email, 0, 200)
-        && isValidString(data.address, 0, 240)
-        && isValidString(data.productsSupplied, 0, 400)
+        && reqStr(data.name, 140)
+        && optStr(data.contactPerson, 120)
+        && optStr(data.phone, 40)
+        && optStr(data.email, 200)
+        && optStr(data.address, 240)
+        && optStr(data.productsSupplied, 400)
         && isNonNegNumber(data.totalPurchased)
         && isNonNegNumber(data.totalPaid)
         && isNonNegNumber(data.outstandingBalance)
-        && isValidString(data.notes, 0, 800)
+        && optStr(data.notes, 800)
         && data.isActive is bool
         && isOptString(data, 'sourceRecordId', 128)
         && isValidId(data.createdBy)
-        && data.createdAt is timestamp
-        && data.updatedAt is timestamp;
+        && hasTs(data);
     }
 
     function isValidSupplierTransaction(data, tenantId) {
@@ -1381,16 +1384,16 @@ service cloud.firestore {
         && data.keys().size() == 13
         && data.tenantId == tenantId
         && isValidId(data.supplierId)
-        && isValidString(data.supplierName, 1, 140)
+        && reqStr(data.supplierName, 140)
         && data.type in ['purchase', 'payment']
         && isNonNegNumber(data.amount) && data.amount > 0
         && data.paymentMethod in ['cash', 'mobile_money', 'bank_transfer', 'card', 'other']
-        && isValidString(data.reference, 0, 120)
+        && optStr(data.reference, 120)
         && isValidString(data.transactionDate, 4, 32)
-        && isValidString(data.itemsSummary, 0, 400)
-        && isValidString(data.notes, 0, 400)
+        && optStr(data.itemsSummary, 400)
+        && optStr(data.notes, 400)
         && data.recordedByUid == request.auth.uid
-        && isValidString(data.recordedByName, 1, 120)
+        && reqStr(data.recordedByName, 120)
         && data.createdAt is timestamp;
     }
 
@@ -1402,54 +1405,52 @@ service cloud.firestore {
         && data.keys().size() == 9
         && data.tenantId == tenantId
         && data.type in ['savings', 'investment', 'capital', 'withdrawal']
-        && isValidString(data.title, 1, 160)
+        && reqStr(data.title, 160)
         && isNonNegNumber(data.amount)
         && isValidString(data.entryDate, 4, 32)
-        && isValidString(data.notes, 0, 400)
+        && optStr(data.notes, 400)
         && isValidId(data.recordedByUid)
-        && data.createdAt is timestamp
-        && data.updatedAt is timestamp;
+        && hasTs(data);
     }
 
     function isValidSavingsActivity(data, tenantId) {
       return hasKeys(data, ['tenantId', 'name', 'description', 'account', 'contributionAmount', 'dateContributed', 'expectedReturnDate', 'amountExpected', 'principalReturned', 'profitReceived', 'outstandingBalance', 'status', 'notes', 'documentUrl', 'createdBy', 'createdAt', 'updatedAt'], ['savingsAccountId', 'savingsAccountName'])
         && data.tenantId == tenantId
-        && (!('savingsAccountId' in data) || data.savingsAccountId in ['account_1', 'account_2', 'account_3'])
+        && isOptEnum(data, 'savingsAccountId', ['account_1', 'account_2', 'account_3'])
         && isOptString(data, 'savingsAccountName', 120)
-        && isValidString(data.name, 1, 160)
-        && isValidString(data.description, 0, 400)
+        && reqStr(data.name, 160)
+        && optStr(data.description, 400)
         && data.account in ['cash', 'bank_transfer', 'mobile_money', 'other']
         && isNonNegNumber(data.contributionAmount)
         && isValidString(data.dateContributed, 4, 32)
-        && isValidString(data.expectedReturnDate, 0, 32)
+        && optStr(data.expectedReturnDate, 32)
         && isNonNegNumber(data.amountExpected)
         && isNonNegNumber(data.principalReturned)
         && isNonNegNumber(data.profitReceived)
         && isNonNegNumber(data.outstandingBalance)
         && data.status in ['active', 'matured', 'completed', 'overdue']
-        && isValidString(data.notes, 0, 400)
-        && isValidString(data.documentUrl, 0, 200000)
+        && optStr(data.notes, 400)
+        && optStr(data.documentUrl, 200000)
         && isValidId(data.createdBy)
-        && data.createdAt is timestamp
-        && data.updatedAt is timestamp;
+        && hasTs(data);
     }
 
     function isValidSavingsTransaction(data, tenantId) {
       return hasKeys(data, ['tenantId', 'activityId', 'activityName', 'type', 'account', 'amount', 'principalPortion', 'profitPortion', 'transactionDate', 'notes', 'recordedByUid', 'recordedByName', 'createdAt'], ['savingsAccountId', 'savingsAccountName'])
         && data.tenantId == tenantId
-        && (!('savingsAccountId' in data) || data.savingsAccountId in ['account_1', 'account_2', 'account_3'])
+        && isOptEnum(data, 'savingsAccountId', ['account_1', 'account_2', 'account_3'])
         && isOptString(data, 'savingsAccountName', 120)
         && isValidId(data.activityId)
-        && isValidString(data.activityName, 1, 160)
+        && reqStr(data.activityName, 160)
         && data.type in ['contribution', 'principal_return', 'profit', 'withdrawal']
         && data.account in ['cash', 'bank_transfer', 'mobile_money', 'other']
         && isNonNegNumber(data.amount) && data.amount > 0
         && isNonNegNumber(data.principalPortion)
         && isNonNegNumber(data.profitPortion)
         && isValidString(data.transactionDate, 4, 32)
-        && isValidString(data.notes, 0, 400)
+        && optStr(data.notes, 400)
         && data.recordedByUid == request.auth.uid
-        && isValidString(data.recordedByName, 1, 120)
+        && reqStr(data.recordedByName, 120)
         && data.createdAt is timestamp;
     }
 
@@ -1457,13 +1458,13 @@ service cloud.firestore {
       return hasKeys(data, ['tenantId', 'customerId', 'customerName', 'customerPhone', 'dueDate', 'status', 'reason', 'recommendedAction', 'conversations', 'createdBy', 'createdAt', 'updatedAt'], ['scheduledTime', 'recommendedActionCode', 'legacyRecommendedAction', 'lastVisitDate', 'previousPurchasesSummary', 'customerNotes', 'assignedToUid', 'assignedToName', 'completedByUid', 'completedByName', 'completedAtIso', 'escalatedToOwnerAt', 'escalatedByName', 'escalationNotes', 'closedReason', 'movedToCustomerAt', 'movedToCustomerByName'])
         && data.tenantId == tenantId
         && (data.customerId == '' || isValidId(data.customerId))
-        && isValidString(data.customerName, 1, 120)
-        && isValidString(data.customerPhone, 0, 40)
+        && reqStr(data.customerName, 120)
+        && optStr(data.customerPhone, 40)
         && isValidString(data.dueDate, 4, 32)
         && isOptString(data, 'scheduledTime', 16)
         && data.status in ['overdue', 'due_today', 'upcoming', 'interested', 'contacted', 'completed', 'no_further_action', 'moved_to_customers']
-        && isValidString(data.reason, 1, 300)
-        && isValidString(data.recommendedAction, 0, 300)
+        && reqStr(data.reason, 300)
+        && optStr(data.recommendedAction, 300)
         && (!('recommendedActionCode' in data) || isValidFollowUpActionCode(data.recommendedActionCode))
         && isOptString(data, 'legacyRecommendedAction', 300)
         && isOptString(data, 'lastVisitDate', 32)
@@ -1483,17 +1484,16 @@ service cloud.firestore {
         && isOptString(data, 'movedToCustomerAt', 40)
         && isOptString(data, 'movedToCustomerByName', 120)
         && isValidId(data.createdBy)
-        && data.createdAt is timestamp
-        && data.updatedAt is timestamp;
+        && hasTs(data);
     }
 
     function isValidSmsCampaign(data, tenantId) {
       return hasKeys(data, ['tenantId', 'name', 'messageType', 'messageBody', 'recipientCount', 'validRecipientCount', 'smsPartsPerMsg', 'totalSmsParts', 'estimatedCost', 'deliveredCount', 'failedCount', 'status', 'createdByUid', 'createdByName', 'createdAt'], ['internalLabel', 'recipientFilter', 'scheduledFor', 'errorSummary'])
         && data.tenantId == tenantId
-        && isValidString(data.name, 1, 120)
+        && reqStr(data.name, 120)
         && isOptString(data, 'internalLabel', 80)
         && data.messageType in ['transactional', 'marketing']
-        && isValidString(data.messageBody, 1, 1200)
+        && reqStr(data.messageBody, 1200)
         && isOptString(data, 'recipientFilter', 80)
         && data.recipientCount is int && data.recipientCount >= 0
         && data.validRecipientCount is int && data.validRecipientCount >= 0
@@ -1506,7 +1506,7 @@ service cloud.firestore {
         && isOptString(data, 'scheduledFor', 60)
         && isOptString(data, 'errorSummary', 400)
         && data.createdByUid == request.auth.uid
-        && isValidString(data.createdByName, 1, 120)
+        && reqStr(data.createdByName, 120)
         && data.createdAt is timestamp;
     }
 
@@ -1514,7 +1514,7 @@ service cloud.firestore {
       return hasKeys(data, ['tenantId', 'provider', 'senderId', 'costPerPart', 'sendingEnabled', 'usePlatformService', 'hasToken', 'updatedAt'], ['accountStatus', 'lastBalance', 'lastCheckedAt'])
         && data.tenantId == tenantId
         && data.provider == 'nextsms_v2'
-        && isValidString(data.senderId, 0, 40)
+        && optStr(data.senderId, 40)
         && isNonNegNumber(data.costPerPart)
         && data.sendingEnabled is bool
         && data.usePlatformService is bool
@@ -1540,11 +1540,11 @@ service cloud.firestore {
       return hasKeys(data, ['tenantId', 'customerId', 'customerName', 'customerPhone', 'channel', 'category', 'message', 'status', 'sentByUid', 'createdAt'], ['senderId', 'providerMessageId', 'providerResponse', 'approvedByName', 'deliveryError'])
         && data.tenantId == tenantId
         && (data.customerId == '' || isValidId(data.customerId))
-        && isValidString(data.customerName, 1, 120)
-        && isValidString(data.customerPhone, 0, 40)
+        && reqStr(data.customerName, 120)
+        && optStr(data.customerPhone, 40)
         && data.channel in ['whatsapp', 'sms']
         && isValidTemplateCategory(data.category)
-        && isValidString(data.message, 1, 1200)
+        && reqStr(data.message, 1200)
         && data.status in ['pending', 'processing', 'submitted', 'delivered', 'sent', 'logged', 'failed', 'rejected']
         && isOptString(data, 'senderId', 40)
         && isOptString(data, 'providerMessageId', 160)
@@ -1558,15 +1558,14 @@ service cloud.firestore {
     function isValidMessageTemplate(data, tenantId) {
       return hasKeys(data, ['tenantId', 'name', 'category', 'body', 'createdBy', 'createdAt', 'updatedAt'], ['bodySw', 'bodyEn', 'isActive'])
         && data.tenantId == tenantId
-        && isValidString(data.name, 1, 100)
+        && reqStr(data.name, 100)
         && isValidTemplateCategory(data.category)
-        && isValidString(data.body, 1, 1200)
+        && reqStr(data.body, 1200)
         && isOptString(data, 'bodySw', 1200)
         && isOptString(data, 'bodyEn', 1200)
         && isOptBool(data, 'isActive')
         && isValidId(data.createdBy)
-        && data.createdAt is timestamp
-        && data.updatedAt is timestamp;
+        && hasTs(data);
     }
 
     function isValidTenantSettings(data, tenantId) {
@@ -1581,21 +1580,21 @@ service cloud.firestore {
         ])
         && data.tenantId == tenantId
         && data.whatsappProvider in ['whatsapp_cloud_api', 'twilio', 'wa_me_direct']
-        && isValidString(data.whatsappPhoneNumberId, 0, 120)
-        && isValidString(data.whatsappBusinessAccountId, 0, 120)
-        && isValidString(data.senderDisplayName, 0, 120)
-        && isValidString(data.receiptFooter, 0, 300)
+        && optStr(data.whatsappPhoneNumberId, 120)
+        && optStr(data.whatsappBusinessAccountId, 120)
+        && optStr(data.senderDisplayName, 120)
+        && optStr(data.receiptFooter, 300)
         && isNonNegNumber(data.defaultTaxRate) && data.defaultTaxRate <= 100
         && data.followUpDays is int && data.followUpDays >= 0 && data.followUpDays <= 365
         && isOptBool(data, 'showOutOfStock')
         && isOptStringList(data, 'hiddenExpenseCategories', 50)
         && (!('savingsAccounts' in data) || (data.savingsAccounts is list && data.savingsAccounts.size() == 3 && data.savingsAccounts[0] is map))
         && (!('pharmacyApprovalSettings' in data) || (data.pharmacyApprovalSettings is map && data.pharmacyApprovalSettings.size() <= 10))
-        && (!('pharmacyCustomRoles' in data) || (data.pharmacyCustomRoles is list && data.pharmacyCustomRoles.size() <= 25 && (data.pharmacyCustomRoles.size() == 0 || data.pharmacyCustomRoles[0] is map)))
+        && isOptMapList(data, 'pharmacyCustomRoles', 25)
         && isOptBool(data, 'pharmacyOfficePosEnabled')
         && isOptString(data, 'pharmacyOfficePosUpdatedAt', 60)
-        && (!('dosageReminderMode' in data) || data.dosageReminderMode in ['admin_approval', 'automatic'])
-        && (!('dosageDefaultLanguage' in data) || data.dosageDefaultLanguage in ['sw', 'en'])
+        && isOptEnum(data, 'dosageReminderMode', ['admin_approval', 'automatic'])
+        && isOptEnum(data, 'dosageDefaultLanguage', ['sw', 'en'])
         && data.updatedAt is timestamp;
     }
 
@@ -1610,13 +1609,13 @@ service cloud.firestore {
           'completedSaleId', 'completedReceiptNumber'
         ])
         && isValidId(data.tenantId)
-        && isValidString(data.tenantName, 1, 120)
-        && isValidString(data.orderNumber, 1, 64)
+        && reqStr(data.tenantName, 120)
+        && reqStr(data.orderNumber, 64)
         && isValidId(data.customerUid)
-        && isValidString(data.customerName, 1, 120)
-        && isValidString(data.customerPhone, 0, 40)
-        && isValidString(data.deliveryAddress, 0, 240)
-        && (!('fulfilmentType' in data) || data.fulfilmentType in ['collection', 'delivery'])
+        && reqStr(data.customerName, 120)
+        && optStr(data.customerPhone, 40)
+        && optStr(data.deliveryAddress, 240)
+        && isOptEnum(data, 'fulfilmentType', ['collection', 'delivery'])
         && isValidLineItemsList(data.items)
         && isNonNegNumber(data.totalAmount)
         && isNonNegNumber(data.amountPaid)
@@ -1625,14 +1624,13 @@ service cloud.firestore {
         && isOptBool(data, 'requiresPrescription')
         && isOptString(data, 'prescriptionUrl', 200000)
         && isOptString(data, 'prescriptionNotes', 400)
-        && (!('prescriptionStatus' in data) || data.prescriptionStatus in ['not_required', 'pending', 'approved', 'rejected'])
+        && isOptEnum(data, 'prescriptionStatus', ['not_required', 'pending', 'approved', 'rejected'])
         && isOptString(data, 'prescriptionReviewedBy', 120)
         && isOptString(data, 'prescriptionReviewedAt', 60)
         && isOptString(data, 'completedSaleId', 128)
         && isOptString(data, 'completedReceiptNumber', 64)
-        && isValidString(data.notes, 0, 400)
-        && data.createdAt is timestamp
-        && data.updatedAt is timestamp;
+        && optStr(data.notes, 400)
+        && hasTs(data);
     }
 
     function canDispenseOrder(data) {
@@ -1648,25 +1646,24 @@ service cloud.firestore {
           'adminNotes', 'reviewedByUid', 'createdAt', 'updatedAt'
         ], ['proofUrl', 'paymentScope', 'combinedBatchId', 'combinedTotalAmount', 'combinedShopCount', 'discountAmount'])
         && isValidId(data.tenantId)
-        && isValidString(data.tenantName, 1, 120)
+        && reqStr(data.tenantName, 120)
         && isValidId(data.planId)
-        && isValidString(data.planName, 1, 80)
+        && reqStr(data.planName, 80)
         && isNonNegNumber(data.amount)
         && isValidString(data.currency, 3, 10)
         && data.paymentMethod in ['mobile_money', 'bank_transfer', 'card', 'cash', 'other']
-        && isValidString(data.transactionReference, 1, 120)
+        && reqStr(data.transactionReference, 120)
         && isOptString(data, 'proofUrl', 200000)
-        && (!('paymentScope' in data) || data.paymentScope in ['single_shop', 'combined_multi_shop'])
+        && isOptEnum(data, 'paymentScope', ['single_shop', 'combined_multi_shop'])
         && isOptString(data, 'combinedBatchId', 128)
         && isOptNonNeg(data, 'combinedTotalAmount')
         && isOptIntRange(data, 'combinedShopCount', 1, 50)
         && isOptNonNeg(data, 'discountAmount')
         && isValidId(data.submittedByUid)
         && data.status in ['pending', 'approved', 'rejected']
-        && isValidString(data.adminNotes, 0, 400)
+        && optStr(data.adminNotes, 400)
         && (data.reviewedByUid == '' || isValidId(data.reviewedByUid))
-        && data.createdAt is timestamp
-        && data.updatedAt is timestamp;
+        && hasTs(data);
     }
 
     function isValidAuditLog(data) {
@@ -1675,12 +1672,12 @@ service cloud.firestore {
         ], ['actorName', 'previousValue', 'newValue'])
         && (data.tenantId == '' || isValidId(data.tenantId))
         && data.actorUid == request.auth.uid
-        && isValidString(data.actorEmail, 0, 200)
+        && optStr(data.actorEmail, 200)
         && isOptString(data, 'actorName', 120)
-        && isValidString(data.action, 1, 80)
-        && isValidString(data.entityType, 1, 60)
-        && isValidString(data.entityId, 0, 128)
-        && isValidString(data.summary, 1, 400)
+        && reqStr(data.action, 80)
+        && reqStr(data.entityType, 60)
+        && optStr(data.entityId, 128)
+        && reqStr(data.summary, 400)
         && isOptString(data, 'previousValue', 400)
         && isOptString(data, 'newValue', 400)
         && data.createdAt is timestamp;
@@ -1693,7 +1690,7 @@ service cloud.firestore {
           'sales', 'expenses', 'products', 'payments', 'customers',
           'follow_ups', 'debts', 'orders', 'suppliers', 'staff'
         ]
-        && isValidString(data.fileName, 1, 160)
+        && reqStr(data.fileName, 160)
         && data.totalRows is int && data.totalRows >= 0
         && data.createdCount is int && data.createdCount >= 0
         && data.updatedCount is int && data.updatedCount >= 0
@@ -1709,36 +1706,34 @@ service cloud.firestore {
         && (data.updatedSnapshots.size() == 0 || data.updatedSnapshots[0] is map)
         && data.status in ['completed', 'rolled_back']
         && isValidId(data.importedByUid)
-        && isValidString(data.importedByName, 1, 120)
-        && isValidString(data.importedByEmail, 0, 200)
+        && reqStr(data.importedByName, 120)
+        && optStr(data.importedByEmail, 200)
         && isOptString(data, 'rolledBackAt', 60)
         && isOptString(data, 'rolledBackByUid', 128)
         && isOptString(data, 'rolledBackByName', 120)
-        && data.createdAt is timestamp
-        && data.updatedAt is timestamp;
+        && hasTs(data);
     }
 
     function isValidSupportTicket(data) {
       return hasKeys(data, ['tenantId', 'tenantName', 'submittedByUid', 'submittedByEmail', 'subject', 'message', 'priority', 'status', 'adminReply', 'createdAt', 'updatedAt'], ['category'])
         && isValidId(data.tenantId)
-        && isValidString(data.tenantName, 1, 120)
+        && reqStr(data.tenantName, 120)
         && isValidId(data.submittedByUid)
-        && isValidString(data.submittedByEmail, 0, 200)
-        && (!('category' in data) || data.category in ['question', 'complaint', 'suggestion', 'technical_issue', 'billing', 'other'])
-        && isValidString(data.subject, 1, 160)
-        && isValidString(data.message, 1, 1000)
+        && optStr(data.submittedByEmail, 200)
+        && isOptEnum(data, 'category', ['question', 'complaint', 'suggestion', 'technical_issue', 'billing', 'other'])
+        && reqStr(data.subject, 160)
+        && reqStr(data.message, 1000)
         && data.priority in ['low', 'medium', 'high']
         && data.status in ['open', 'in_progress', 'resolved', 'closed']
-        && isValidString(data.adminReply, 0, 1000)
-        && data.createdAt is timestamp
-        && data.updatedAt is timestamp;
+        && optStr(data.adminReply, 1000)
+        && hasTs(data);
     }
 
     function isValidPlatformNotification(data) {
       return data.keys().hasAll(['title', 'message', 'targetTenantId', 'severity', 'createdBy', 'createdAt'])
         && data.keys().size() == 6
-        && isValidString(data.title, 1, 140)
-        && isValidString(data.message, 1, 800)
+        && reqStr(data.title, 140)
+        && reqStr(data.message, 800)
         && (data.targetTenantId == 'all' || isValidId(data.targetTenantId))
         && data.severity in ['info', 'warning', 'urgent']
         && isValidId(data.createdBy)
@@ -1748,13 +1743,12 @@ service cloud.firestore {
     function isValidExpenseCategory(data, tenantId) {
       return hasKeys(data, ['tenantId', 'name', 'description', 'isActive', 'createdBy', 'createdAt', 'updatedAt'], ['isSystem'])
         && data.tenantId == tenantId
-        && isValidString(data.name, 1, 80)
-        && isValidString(data.description, 0, 300)
+        && reqStr(data.name, 80)
+        && optStr(data.description, 300)
         && data.isActive is bool
         && isOptBool(data, 'isSystem')
         && isValidId(data.createdBy)
-        && data.createdAt is timestamp
-        && data.updatedAt is timestamp;
+        && hasTs(data);
     }
 
     function isValidDosageFollowUp(data, tenantId) {
@@ -1771,28 +1765,28 @@ service cloud.firestore {
         ])
         && data.tenantId == tenantId
         && (data.customerId == '' || isValidId(data.customerId))
-        && isValidString(data.patientName, 1, 120)
-        && isValidString(data.phone, 0, 40)
+        && reqStr(data.patientName, 120)
+        && optStr(data.phone, 40)
         && isOptId(data, 'productId')
-        && isValidString(data.productName, 1, 160)
+        && reqStr(data.productName, 160)
         && isValidString(data.dosageDate, 4, 32)
         && isOptString(data, 'firstMedicineDate', 32)
-        && (!('preferredLanguage' in data) || data.preferredLanguage in ['sw', 'en'])
-        && (!('scheduleType' in data) || data.scheduleType in ['milestones_10_20_30', 'custom_interval', 'custom_days'])
+        && isOptEnum(data, 'preferredLanguage', ['sw', 'en'])
+        && isOptEnum(data, 'scheduleType', ['milestones_10_20_30', 'custom_interval', 'custom_days'])
         && isOptIntRange(data, 'intervalDays', 1, 180)
         && (!('customMilestoneDays' in data) || (data.customMilestoneDays is list && data.customMilestoneDays.size() <= 12))
         && isOptBool(data, 'recurring')
         && isOptIntRange(data, 'maxCycles', 1, 12)
         && isOptIntRange(data, 'currentCycle', 1, 12)
-        && (!('planStatus' in data) || data.planStatus in ['active', 'paused', 'completed', 'cancelled'])
+        && isOptEnum(data, 'planStatus', ['active', 'paused', 'completed', 'cancelled'])
         && isOptBool(data, 'scheduleApproved')
         && isOptId(data, 'scheduleApprovedByUid')
         && isOptString(data, 'scheduleApprovedByName', 120)
         && isOptString(data, 'scheduleApprovedAtIso', 60)
         && (!('reminders' in data) || (data.reminders is list && data.reminders.size() <= 60))
-        && isValidString(data.notes, 0, 600)
+        && optStr(data.notes, 600)
         && (data.responsibleStaffUid == '' || isValidId(data.responsibleStaffUid))
-        && isValidString(data.responsibleStaffName, 1, 120)
+        && reqStr(data.responsibleStaffName, 120)
         && data.consentGiven is bool
         && data.preferredChannel in ['whatsapp', 'sms', 'call']
         && data.milestones is map
@@ -1800,41 +1794,39 @@ service cloud.firestore {
         && isOptString(data, 'movedToCustomerAt', 40)
         && isOptString(data, 'movedToCustomerByName', 120)
         && isValidId(data.createdBy)
-        && data.createdAt is timestamp
-        && data.updatedAt is timestamp;
+        && hasTs(data);
     }
 
     function isValidNoPurchaseFollowUp(data, tenantId) {
       return hasKeys(data, ['tenantId', 'customerId', 'customerName', 'phone', 'registeredAt', 'dueAt', 'status', 'messageBody', 'channel', 'createdAt', 'updatedAt'], ['approvedByUid', 'approvedByName', 'handledAt', 'deliveryStatus'])
         && data.tenantId == tenantId
         && isValidId(data.customerId)
-        && isValidString(data.customerName, 1, 120)
-        && isValidString(data.phone, 0, 40)
+        && reqStr(data.customerName, 120)
+        && optStr(data.phone, 40)
         && isValidString(data.registeredAt, 4, 40)
         && isValidString(data.dueAt, 4, 40)
         && data.status in ['pending', 'approved_sent', 'dismissed', 'auto_closed_purchased']
-        && isValidString(data.messageBody, 1, 1200)
+        && reqStr(data.messageBody, 1200)
         && data.channel in ['whatsapp', 'sms']
         && isOptId(data, 'approvedByUid')
         && isOptString(data, 'approvedByName', 120)
         && isOptString(data, 'handledAt', 40)
         && isOptString(data, 'deliveryStatus', 40)
-        && data.createdAt is timestamp
-        && data.updatedAt is timestamp;
+        && hasTs(data);
     }
 
     function isValidBillingDocument(data, tenantId) {
       return hasKeys(data, ['tenantId', 'docType', 'docNumber', 'customerId', 'customerName', 'customerPhone', 'customerAddress', 'items', 'subtotal', 'discount', 'vatEnabled', 'vatMode', 'vatRate', 'vatAmount', 'totalAmount', 'amountPaid', 'balanceDue', 'status', 'issueDate', 'dueDate', 'validUntil', 'paymentInstructions', 'payments', 'notes', 'isTraFiscal', 'createdByUid', 'createdByName', 'createdAt', 'updatedAt'], ['linkedProformaId', 'linkedInvoiceId', 'linkedSaleId'])
         && data.tenantId == tenantId
         && data.docType in ['proforma', 'invoice', 'receipt']
-        && isValidString(data.docNumber, 1, 64)
+        && reqStr(data.docNumber, 64)
         && isOptId(data, 'linkedProformaId')
         && isOptId(data, 'linkedInvoiceId')
         && isOptId(data, 'linkedSaleId')
         && (data.customerId == '' || isValidId(data.customerId))
-        && isValidString(data.customerName, 1, 120)
-        && isValidString(data.customerPhone, 0, 40)
-        && isValidString(data.customerAddress, 0, 240)
+        && reqStr(data.customerName, 120)
+        && optStr(data.customerPhone, 40)
+        && optStr(data.customerAddress, 240)
         && isValidLineItemsList(data.items)
         && isNonNegNumber(data.subtotal)
         && isNonNegNumber(data.discount)
@@ -1847,16 +1839,15 @@ service cloud.firestore {
         && isNonNegNumber(data.balanceDue)
         && data.status in ['draft', 'issued', 'partially_paid', 'paid', 'overdue', 'cancelled']
         && isValidString(data.issueDate, 4, 32)
-        && isValidString(data.dueDate, 0, 32)
-        && isValidString(data.validUntil, 0, 32)
-        && isValidString(data.paymentInstructions, 0, 400)
+        && optStr(data.dueDate, 32)
+        && optStr(data.validUntil, 32)
+        && optStr(data.paymentInstructions, 400)
         && isValidPaymentsList(data.payments)
-        && isValidString(data.notes, 0, 500)
+        && optStr(data.notes, 500)
         && data.isTraFiscal == false
         && isValidId(data.createdByUid)
-        && isValidString(data.createdByName, 1, 120)
-        && data.createdAt is timestamp
-        && data.updatedAt is timestamp;
+        && reqStr(data.createdByName, 120)
+        && hasTs(data);
     }
 
     function isValidLoginAd(data) {
@@ -1867,14 +1858,14 @@ service cloud.firestore {
           'startDate', 'expiryDate', 'createdBy', 'createdAt', 'updatedAt'
         ])
         && data.keys().size() == 19
-        && isValidString(data.advertiserName, 1, 120)
-        && isValidString(data.campaignTitle, 1, 140)
-        && isValidString(data.tagline, 0, 300)
+        && reqStr(data.advertiserName, 120)
+        && reqStr(data.campaignTitle, 140)
+        && optStr(data.tagline, 300)
         && data.mediaType in ['image', 'video']
-        && isValidString(data.mediaUrl, 1, 450000)
+        && reqStr(data.mediaUrl, 450000)
         && data.animationStyle in ['fade', 'slide', 'zoom', 'ken_burns', 'slide_fade', 'pulse_glow']
-        && isValidString(data.ctaText, 0, 60)
-        && isValidString(data.ctaUrl, 0, 300)
+        && optStr(data.ctaText, 60)
+        && optStr(data.ctaUrl, 300)
         && isNonNegNumber(data.paymentAmount)
         && isValidString(data.currency, 3, 10)
         && data.paymentStatus in ['paid', 'pending', 'unpaid']
@@ -1884,8 +1875,7 @@ service cloud.firestore {
         && isValidString(data.startDate, 4, 32)
         && isValidString(data.expiryDate, 4, 32)
         && isValidId(data.createdBy)
-        && data.createdAt is timestamp
-        && data.updatedAt is timestamp;
+        && hasTs(data);
     }
 
     // =========================================================
@@ -1906,35 +1896,34 @@ service cloud.firestore {
         ])
         && data.tenantId == tenantId
         && isValidString(data.patientNumber, 2, 64)
-        && isValidString(data.fullName, 1, 140)
+        && reqStr(data.fullName, 140)
         && isOptString(data, 'photoUrl', 120000)
-        && isValidString(data.dateOfBirth, 0, 32)
+        && optStr(data.dateOfBirth, 32)
         && data.sex in ['male', 'female', 'other']
-        && isValidString(data.phone, 0, 40)
+        && optStr(data.phone, 40)
         && isOptString(data, 'altPhone', 40)
         && isOptString(data, 'email', 200)
-        && isValidString(data.address, 0, 240)
-        && isValidString(data.emergencyContactName, 0, 120)
-        && isValidString(data.emergencyContactPhone, 0, 40)
+        && optStr(data.address, 240)
+        && optStr(data.emergencyContactName, 120)
+        && optStr(data.emergencyContactPhone, 40)
         && isOptString(data, 'nextOfKinName', 120)
         && isOptString(data, 'nextOfKinRelation', 60)
         && isOptString(data, 'bloodGroup', 16)
-        && isValidString(data.allergies, 0, 600)
-        && isValidString(data.chronicConditions, 0, 600)
-        && isValidString(data.medicalHistory, 0, 1200)
+        && optStr(data.allergies, 600)
+        && optStr(data.chronicConditions, 600)
+        && optStr(data.medicalHistory, 1200)
         && isOptId(data, 'insurerId')
         && isOptString(data, 'insurerName', 120)
         && isOptString(data, 'insuranceMembershipNo', 80)
-        && (!('insuranceMemberType' in data) || data.insuranceMemberType in ['principal', 'dependant'])
+        && isOptEnum(data, 'insuranceMemberType', ['principal', 'dependant'])
         && isOptString(data, 'insuranceValidUntil', 32)
         && isOptString(data, 'insuranceCoverageCategory', 80)
-        && (!('insuranceVerificationStatus' in data) || data.insuranceVerificationStatus in ['unverified', 'verified', 'expired', 'rejected'])
+        && isOptEnum(data, 'insuranceVerificationStatus', ['unverified', 'verified', 'expired', 'rejected'])
         && isOptId(data, 'linkedUserUid')
         && isValidString(data.registrationDate, 4, 32)
         && isOptBool(data, 'isDemo')
         && isValidId(data.createdBy)
-        && data.createdAt is timestamp
-        && data.updatedAt is timestamp;
+        && hasTs(data);
     }
 
     function isValidAppointment(data, tenantId) {
@@ -1945,24 +1934,23 @@ service cloud.firestore {
         ], ['linkedPatientUid', 'doctorUid', 'doctorName', 'smsReminderSent'])
         && data.tenantId == tenantId
         && isValidId(data.patientId)
-        && isValidString(data.patientNumber, 1, 64)
-        && isValidString(data.patientName, 1, 140)
-        && isValidString(data.patientPhone, 0, 40)
+        && reqStr(data.patientNumber, 64)
+        && reqStr(data.patientName, 140)
+        && optStr(data.patientPhone, 40)
         && isOptId(data, 'linkedPatientUid')
-        && isValidString(data.department, 1, 80)
+        && reqStr(data.department, 80)
         && isOptId(data, 'doctorUid')
         && isOptString(data, 'doctorName', 120)
         && data.visitType in ['appointment', 'walk_in', 'follow_up', 'emergency']
-        && isValidString(data.queueNumber, 1, 32)
+        && reqStr(data.queueNumber, 32)
         && isValidString(data.appointmentDate, 4, 32)
-        && isValidString(data.appointmentTime, 0, 32)
-        && isValidString(data.reason, 0, 400)
+        && optStr(data.appointmentTime, 32)
+        && optStr(data.reason, 400)
         && data.status in ['scheduled', 'waiting', 'triaged', 'in_consultation', 'completed', 'missed', 'rescheduled', 'cancelled']
         && data.priority in ['normal', 'urgent', 'emergency']
         && isOptBool(data, 'smsReminderSent')
         && isValidId(data.createdBy)
-        && data.createdAt is timestamp
-        && data.updatedAt is timestamp;
+        && hasTs(data);
     }
 
     function isValidTriageRecord(data, tenantId) {
@@ -1974,7 +1962,7 @@ service cloud.firestore {
         ], ['appointmentId', 'bloodGlucoseMmol'])
         && data.tenantId == tenantId
         && isValidId(data.patientId)
-        && isValidString(data.patientName, 1, 140)
+        && reqStr(data.patientName, 140)
         && isOptId(data, 'appointmentId')
         && isNonNegNumber(data.weightKg)
         && isNonNegNumber(data.heightCm)
@@ -1986,12 +1974,12 @@ service cloud.firestore {
         && isNonNegNumber(data.respiratoryRate)
         && isNonNegNumber(data.spo2Percent)
         && isOptNonNeg(data, 'bloodGlucoseMmol')
-        && isValidString(data.chiefComplaints, 0, 600)
-        && isValidString(data.allergiesVerified, 0, 400)
+        && optStr(data.chiefComplaints, 600)
+        && optStr(data.allergiesVerified, 400)
         && isOptStringList(data, 'criticalFlags', 20)
-        && isValidString(data.notes, 0, 800)
+        && optStr(data.notes, 800)
         && data.recordedByUid == request.auth.uid
-        && isValidString(data.recordedByName, 1, 120)
+        && reqStr(data.recordedByName, 120)
         && isValidString(data.recordedAtIso, 4, 48)
         && data.createdAt is timestamp;
     }
@@ -2005,19 +1993,19 @@ service cloud.firestore {
         ], ['appointmentId', 'triageId', 'icdCode', 'followUpDate', 'referralNotes', 'referredTo', 'finalizedAtIso'])
         && data.tenantId == tenantId
         && isValidId(data.patientId)
-        && isValidString(data.patientNumber, 1, 64)
-        && isValidString(data.patientName, 1, 140)
+        && reqStr(data.patientNumber, 64)
+        && reqStr(data.patientName, 140)
         && isOptId(data, 'appointmentId')
         && isOptId(data, 'triageId')
-        && isValidString(data.department, 1, 80)
+        && reqStr(data.department, 80)
         && isValidId(data.doctorUid)
-        && isValidString(data.doctorName, 1, 120)
-        && isValidString(data.chiefComplaint, 0, 600)
-        && isValidString(data.historyOfPresentIllness, 0, 2000)
-        && isValidString(data.examinationFindings, 0, 2000)
-        && isValidString(data.diagnosis, 0, 600)
+        && reqStr(data.doctorName, 120)
+        && optStr(data.chiefComplaint, 600)
+        && optStr(data.historyOfPresentIllness, 2000)
+        && optStr(data.examinationFindings, 2000)
+        && optStr(data.diagnosis, 600)
         && isOptString(data, 'icdCode', 40)
-        && isValidString(data.treatmentPlan, 0, 2000)
+        && optStr(data.treatmentPlan, 2000)
         && isOptString(data, 'followUpDate', 32)
         && isOptString(data, 'referralNotes', 1000)
         && isOptString(data, 'referredTo', 160)
@@ -2026,8 +2014,7 @@ service cloud.firestore {
         && data.amendments is list && data.amendments.size() <= 30
         && (data.amendments.size() == 0 || data.amendments[0] is map)
         && isNonNegNumber(data.consultationFee)
-        && data.createdAt is timestamp
-        && data.updatedAt is timestamp;
+        && hasTs(data);
     }
 
     function isValidPrescription(data, tenantId) {
@@ -2037,16 +2024,16 @@ service cloud.firestore {
           'status', 'totalAmount', 'notes', 'modifications', 'createdAt', 'updatedAt'
         ], ['linkedPatientUid', 'consultationId', 'dispensedByUid', 'dispensedByName', 'dispensedAtIso', 'linkedSaleId'])
         && data.tenantId == tenantId
-        && isValidString(data.prescriptionNumber, 1, 64)
+        && reqStr(data.prescriptionNumber, 64)
         && isValidId(data.patientId)
-        && isValidString(data.patientNumber, 1, 64)
-        && isValidString(data.patientName, 1, 140)
-        && isValidString(data.patientPhone, 0, 40)
+        && reqStr(data.patientNumber, 64)
+        && reqStr(data.patientName, 140)
+        && optStr(data.patientPhone, 40)
         && isOptId(data, 'linkedPatientUid')
         && isOptId(data, 'consultationId')
         && isValidId(data.prescribedByUid)
-        && isValidString(data.prescribedByName, 1, 120)
-        && isValidString(data.department, 1, 80)
+        && reqStr(data.prescribedByName, 120)
+        && reqStr(data.department, 80)
         && data.items is list && data.items.size() >= 1 && data.items.size() <= 40 && data.items[0] is map
         && data.status in ['pending', 'verified', 'partially_dispensed', 'dispensed', 'cancelled']
         && isOptId(data, 'dispensedByUid')
@@ -2054,11 +2041,10 @@ service cloud.firestore {
         && isOptString(data, 'dispensedAtIso', 48)
         && isOptId(data, 'linkedSaleId')
         && isNonNegNumber(data.totalAmount)
-        && isValidString(data.notes, 0, 800)
+        && optStr(data.notes, 800)
         && data.modifications is list && data.modifications.size() <= 30
         && (data.modifications.size() == 0 || data.modifications[0] is map)
-        && data.createdAt is timestamp
-        && data.updatedAt is timestamp;
+        && hasTs(data);
     }
 
     function isValidLabTest(data, tenantId) {
@@ -2069,46 +2055,45 @@ service cloud.firestore {
         ])
         && data.keys().size() == 14
         && data.tenantId == tenantId
-        && isValidString(data.code, 1, 40)
-        && isValidString(data.name, 1, 140)
-        && isValidString(data.category, 1, 80)
-        && isValidString(data.sampleType, 1, 80)
-        && isValidString(data.preparationInstructions, 0, 500)
-        && isValidString(data.referenceRange, 0, 200)
-        && isValidString(data.unit, 0, 40)
+        && reqStr(data.code, 40)
+        && reqStr(data.name, 140)
+        && reqStr(data.category, 80)
+        && reqStr(data.sampleType, 80)
+        && optStr(data.preparationInstructions, 500)
+        && optStr(data.referenceRange, 200)
+        && optStr(data.unit, 40)
         && isNonNegNumber(data.price)
         && isNonNegNumber(data.turnaroundHours)
         && data.isActive is bool
         && isValidId(data.createdBy)
-        && data.createdAt is timestamp
-        && data.updatedAt is timestamp;
+        && hasTs(data);
     }
 
     function isValidLabOrder(data, tenantId) {
       return hasKeys(data, ['tenantId', 'orderNumber', 'patientId', 'patientNumber', 'patientName', 'testId', 'testCode', 'testName', 'sampleType', 'referenceRange', 'unit', 'price', 'status', 'priority', 'requestedByUid', 'requestedByName', 'resultValue', 'resultInterpretation', 'isCriticalResult', 'billingStatus', 'createdAt', 'updatedAt'], ['linkedPatientUid', 'consultationId', 'sampleCollectedBy', 'sampleCollectedAtIso', 'rejectionReason', 'enteredByUid', 'enteredByName', 'enteredAtIso', 'verifiedByUid', 'verifiedByName', 'verifiedAtIso'])
         && data.tenantId == tenantId
-        && isValidString(data.orderNumber, 1, 64)
+        && reqStr(data.orderNumber, 64)
         && isValidId(data.patientId)
-        && isValidString(data.patientNumber, 1, 64)
-        && isValidString(data.patientName, 1, 140)
+        && reqStr(data.patientNumber, 64)
+        && reqStr(data.patientName, 140)
         && isOptId(data, 'linkedPatientUid')
         && isOptId(data, 'consultationId')
         && (data.testId == '' || isValidId(data.testId))
-        && isValidString(data.testCode, 0, 40)
-        && isValidString(data.testName, 1, 140)
-        && isValidString(data.sampleType, 0, 80)
-        && isValidString(data.referenceRange, 0, 200)
-        && isValidString(data.unit, 0, 40)
+        && optStr(data.testCode, 40)
+        && reqStr(data.testName, 140)
+        && optStr(data.sampleType, 80)
+        && optStr(data.referenceRange, 200)
+        && optStr(data.unit, 40)
         && isNonNegNumber(data.price)
         && data.status in ['requested', 'sample_collected', 'in_progress', 'results_entered', 'verified', 'rejected']
         && data.priority in ['routine', 'urgent', 'stat']
         && isValidId(data.requestedByUid)
-        && isValidString(data.requestedByName, 1, 120)
+        && reqStr(data.requestedByName, 120)
         && isOptString(data, 'sampleCollectedBy', 120)
         && isOptString(data, 'sampleCollectedAtIso', 48)
         && isOptString(data, 'rejectionReason', 400)
-        && isValidString(data.resultValue, 0, 600)
-        && isValidString(data.resultInterpretation, 0, 1200)
+        && optStr(data.resultValue, 600)
+        && optStr(data.resultInterpretation, 1200)
         && data.isCriticalResult is bool
         && isOptId(data, 'enteredByUid')
         && isOptString(data, 'enteredByName', 120)
@@ -2117,52 +2102,50 @@ service cloud.firestore {
         && isOptString(data, 'verifiedByName', 120)
         && isOptString(data, 'verifiedAtIso', 48)
         && data.billingStatus in ['unbilled', 'billed', 'paid', 'insurance_claimed']
-        && data.createdAt is timestamp
-        && data.updatedAt is timestamp;
+        && hasTs(data);
     }
 
     function isValidDentalRecord(data, tenantId) {
       return hasKeys(data, ['tenantId', 'patientId', 'patientNumber', 'patientName', 'dentistUid', 'dentistName', 'visitDate', 'toothChart', 'diagnosis', 'procedureName', 'procedurePrice', 'treatmentPlan', 'prescriptionSummary', 'billingStatus', 'notes', 'createdAt', 'updatedAt'], ['followUpDate'])
         && data.tenantId == tenantId
         && isValidId(data.patientId)
-        && isValidString(data.patientNumber, 1, 64)
-        && isValidString(data.patientName, 1, 140)
+        && reqStr(data.patientNumber, 64)
+        && reqStr(data.patientName, 140)
         && isValidId(data.dentistUid)
-        && isValidString(data.dentistName, 1, 120)
+        && reqStr(data.dentistName, 120)
         && isValidString(data.visitDate, 4, 32)
         && data.toothChart is list && data.toothChart.size() <= 40
         && (data.toothChart.size() == 0 || data.toothChart[0] is map)
-        && isValidString(data.diagnosis, 0, 600)
-        && isValidString(data.procedureName, 0, 200)
+        && optStr(data.diagnosis, 600)
+        && optStr(data.procedureName, 200)
         && isNonNegNumber(data.procedurePrice)
-        && isValidString(data.treatmentPlan, 0, 1200)
-        && isValidString(data.prescriptionSummary, 0, 800)
+        && optStr(data.treatmentPlan, 1200)
+        && optStr(data.prescriptionSummary, 800)
         && isOptString(data, 'followUpDate', 32)
         && data.billingStatus in ['unbilled', 'billed', 'paid', 'insurance_claimed']
-        && isValidString(data.notes, 0, 1000)
-        && data.createdAt is timestamp
-        && data.updatedAt is timestamp;
+        && optStr(data.notes, 1000)
+        && hasTs(data);
     }
 
     function isValidRadiologyOrder(data, tenantId) {
       return hasKeys(data, ['tenantId', 'orderNumber', 'patientId', 'patientNumber', 'patientName', 'modality', 'studyName', 'clinicalIndication', 'price', 'status', 'requestedByUid', 'requestedByName', 'findings', 'impression', 'billingStatus', 'createdAt', 'updatedAt'], ['linkedPatientUid', 'consultationId', 'scheduledFor', 'attachmentUrl', 'reportedByUid', 'reportedByName', 'verifiedByUid', 'verifiedByName', 'verifiedAtIso'])
         && data.tenantId == tenantId
-        && isValidString(data.orderNumber, 1, 64)
+        && reqStr(data.orderNumber, 64)
         && isValidId(data.patientId)
-        && isValidString(data.patientNumber, 1, 64)
-        && isValidString(data.patientName, 1, 140)
+        && reqStr(data.patientNumber, 64)
+        && reqStr(data.patientName, 140)
         && isOptId(data, 'linkedPatientUid')
         && isOptId(data, 'consultationId')
         && data.modality in ['X-Ray', 'Ultrasound', 'CT Scan', 'MRI', 'ECG', 'Dental X-Ray', 'Other']
-        && isValidString(data.studyName, 1, 160)
-        && isValidString(data.clinicalIndication, 0, 600)
+        && reqStr(data.studyName, 160)
+        && optStr(data.clinicalIndication, 600)
         && isNonNegNumber(data.price)
         && data.status in ['requested', 'scheduled', 'in_progress', 'reported', 'verified', 'cancelled']
         && isOptString(data, 'scheduledFor', 48)
         && isValidId(data.requestedByUid)
-        && isValidString(data.requestedByName, 1, 120)
-        && isValidString(data.findings, 0, 2000)
-        && isValidString(data.impression, 0, 1200)
+        && reqStr(data.requestedByName, 120)
+        && optStr(data.findings, 2000)
+        && optStr(data.impression, 1200)
         && isOptString(data, 'attachmentUrl', 350000)
         && isOptId(data, 'reportedByUid')
         && isOptString(data, 'reportedByName', 120)
@@ -2170,8 +2153,7 @@ service cloud.firestore {
         && isOptString(data, 'verifiedByName', 120)
         && isOptString(data, 'verifiedAtIso', 48)
         && data.billingStatus in ['unbilled', 'billed', 'paid', 'insurance_claimed']
-        && data.createdAt is timestamp
-        && data.updatedAt is timestamp;
+        && hasTs(data);
     }
 
     function isValidHospitalWard(data, tenantId) {
@@ -2181,15 +2163,14 @@ service cloud.firestore {
         ])
         && data.keys().size() == 10
         && data.tenantId == tenantId
-        && isValidString(data.name, 1, 100)
+        && reqStr(data.name, 100)
         && data.wardType in ['general', 'private', 'maternity', 'pediatric', 'icu', 'surgical', 'emergency']
-        && isValidString(data.department, 1, 80)
+        && reqStr(data.department, 80)
         && isNonNegNumber(data.dailyBedRate)
         && data.capacity is int && data.capacity >= 1 && data.capacity <= 500
         && data.isActive is bool
         && isValidId(data.createdBy)
-        && data.createdAt is timestamp
-        && data.updatedAt is timestamp;
+        && hasTs(data);
     }
 
     function isValidHospitalBed(data, tenantId) {
@@ -2200,34 +2181,34 @@ service cloud.firestore {
         && data.keys().size() == 11
         && data.tenantId == tenantId
         && isValidId(data.wardId)
-        && isValidString(data.wardName, 1, 100)
-        && isValidString(data.bedNumber, 1, 32)
-        && isValidString(data.roomNumber, 0, 32)
+        && reqStr(data.wardName, 100)
+        && reqStr(data.bedNumber, 32)
+        && optStr(data.roomNumber, 32)
         && isNonNegNumber(data.dailyRate)
         && data.status in ['available', 'occupied', 'reserved', 'cleaning', 'maintenance']
         && (data.currentAdmissionId == '' || isValidId(data.currentAdmissionId))
         && (data.currentPatientId == '' || isValidId(data.currentPatientId))
-        && isValidString(data.currentPatientName, 0, 140)
+        && optStr(data.currentPatientName, 140)
         && data.updatedAt is timestamp;
     }
 
     function isValidInpatientAdmission(data, tenantId) {
       return hasKeys(data, ['tenantId', 'admissionNumber', 'patientId', 'patientNumber', 'patientName', 'admittingDoctorUid', 'admittingDoctorName', 'department', 'wardId', 'wardName', 'bedId', 'bedNumber', 'admissionDate', 'admissionReason', 'initialDiagnosis', 'status', 'charges', 'totalCharges', 'amountPaid', 'insuranceCovered', 'balanceDue', 'clinicalDischargeAuthorized', 'financialCleared', 'createdAt', 'updatedAt'], ['clinicalDischargeByName', 'clinicalDischargeAtIso', 'dischargeSummary', 'dischargeMedications', 'dischargeFollowUpDate', 'financialClearedByName', 'financialClearedAtIso'])
         && data.tenantId == tenantId
-        && isValidString(data.admissionNumber, 1, 64)
+        && reqStr(data.admissionNumber, 64)
         && isValidId(data.patientId)
-        && isValidString(data.patientNumber, 1, 64)
-        && isValidString(data.patientName, 1, 140)
+        && reqStr(data.patientNumber, 64)
+        && reqStr(data.patientName, 140)
         && isValidId(data.admittingDoctorUid)
-        && isValidString(data.admittingDoctorName, 1, 120)
-        && isValidString(data.department, 1, 80)
+        && reqStr(data.admittingDoctorName, 120)
+        && reqStr(data.department, 80)
         && isValidId(data.wardId)
-        && isValidString(data.wardName, 1, 100)
+        && reqStr(data.wardName, 100)
         && isValidId(data.bedId)
-        && isValidString(data.bedNumber, 1, 32)
+        && reqStr(data.bedNumber, 32)
         && isValidString(data.admissionDate, 4, 32)
-        && isValidString(data.admissionReason, 0, 600)
-        && isValidString(data.initialDiagnosis, 0, 600)
+        && optStr(data.admissionReason, 600)
+        && optStr(data.initialDiagnosis, 600)
         && data.status in ['admitted', 'transferred', 'clinically_discharged', 'discharged']
         && data.charges is list && data.charges.size() <= 100
         && (data.charges.size() == 0 || data.charges[0] is map)
@@ -2244,8 +2225,7 @@ service cloud.firestore {
         && data.financialCleared is bool
         && isOptString(data, 'financialClearedByName', 120)
         && isOptString(data, 'financialClearedAtIso', 48)
-        && data.createdAt is timestamp
-        && data.updatedAt is timestamp;
+        && hasTs(data);
     }
 
     function isValidNursingCareNote(data, tenantId) {
@@ -2253,17 +2233,17 @@ service cloud.firestore {
         && data.tenantId == tenantId
         && isValidId(data.admissionId)
         && isValidId(data.patientId)
-        && isValidString(data.patientName, 1, 140)
+        && reqStr(data.patientName, 140)
         && data.noteType in ['vitals', 'observation', 'medication_admin', 'fluid_io', 'care_plan', 'shift_handover']
         && data.shift in ['morning', 'afternoon', 'night']
-        && isValidString(data.summary, 1, 1500)
+        && reqStr(data.summary, 1500)
         && isOptString(data, 'medicationGiven', 200)
         && isOptString(data, 'dosageGiven', 120)
         && isOptNonNeg(data, 'fluidIntakeMl')
         && isOptNonNeg(data, 'fluidOutputMl')
         && isOptString(data, 'vitalsSnapshot', 400)
         && data.nurseUid == request.auth.uid
-        && isValidString(data.nurseName, 1, 120)
+        && reqStr(data.nurseName, 120)
         && isValidString(data.recordedAtIso, 4, 48)
         && data.createdAt is timestamp;
     }
@@ -2276,37 +2256,36 @@ service cloud.firestore {
         ])
         && data.keys().size() == 15
         && data.tenantId == tenantId
-        && isValidString(data.name, 1, 120)
+        && reqStr(data.name, 120)
         && data.schemeType in ['nhif', 'private', 'corporate', 'community']
         && isNonNegNumber(data.defaultCoveragePercent) && data.defaultCoveragePercent <= 100
         && isNonNegNumber(data.defaultCopayPercent) && data.defaultCopayPercent <= 100
         && isNonNegNumber(data.annualLimit)
         && isOptStringList(data, 'excludedCategories', 30)
         && data.requiresPreAuth is bool
-        && isValidString(data.contactPhone, 0, 40)
-        && isValidString(data.contactEmail, 0, 200)
-        && isValidString(data.notes, 0, 800)
+        && optStr(data.contactPhone, 40)
+        && optStr(data.contactEmail, 200)
+        && optStr(data.notes, 800)
         && data.isActive is bool
         && isValidId(data.createdBy)
-        && data.createdAt is timestamp
-        && data.updatedAt is timestamp;
+        && hasTs(data);
     }
 
     function isValidInsuranceClaim(data, tenantId) {
       return hasKeys(data, ['tenantId', 'claimNumber', 'insurerId', 'insurerName', 'patientId', 'patientNumber', 'patientName', 'membershipNumber', 'memberType', 'verificationStatus', 'serviceDate', 'department', 'servicesSummary', 'totalServiceCost', 'insurerCoveredAmount', 'patientCopayment', 'nonCoveredCharges', 'amountPaidByPatient', 'amountClaimedFromInsurer', 'approvedAmount', 'amountPaidByInsurer', 'outstandingInsurerBalance', 'status', 'notes', 'createdByUid', 'createdByName', 'createdAt', 'updatedAt'], ['rejectionReason', 'submissionReference'])
         && data.tenantId == tenantId
-        && isValidString(data.claimNumber, 1, 64)
+        && reqStr(data.claimNumber, 64)
         && (data.insurerId == '' || isValidId(data.insurerId))
-        && isValidString(data.insurerName, 1, 120)
+        && reqStr(data.insurerName, 120)
         && isValidId(data.patientId)
-        && isValidString(data.patientNumber, 1, 64)
-        && isValidString(data.patientName, 1, 140)
-        && isValidString(data.membershipNumber, 0, 80)
+        && reqStr(data.patientNumber, 64)
+        && reqStr(data.patientName, 140)
+        && optStr(data.membershipNumber, 80)
         && data.memberType in ['principal', 'dependant']
         && data.verificationStatus in ['unverified', 'verified', 'expired', 'rejected']
         && isValidString(data.serviceDate, 4, 32)
-        && isValidString(data.department, 1, 80)
-        && isValidString(data.servicesSummary, 1, 800)
+        && reqStr(data.department, 80)
+        && reqStr(data.servicesSummary, 800)
         && isNonNegNumber(data.totalServiceCost)
         && isNonNegNumber(data.insurerCoveredAmount)
         && isNonNegNumber(data.patientCopayment)
@@ -2319,11 +2298,10 @@ service cloud.firestore {
         && data.status in ['draft', 'pending_review', 'submitted', 'approved', 'partially_approved', 'rejected', 'paid']
         && isOptString(data, 'rejectionReason', 400)
         && isOptString(data, 'submissionReference', 100)
-        && isValidString(data.notes, 0, 800)
+        && optStr(data.notes, 800)
         && isValidId(data.createdByUid)
-        && isValidString(data.createdByName, 1, 120)
-        && data.createdAt is timestamp
-        && data.updatedAt is timestamp;
+        && reqStr(data.createdByName, 120)
+        && hasTs(data);
     }
 
     function isValidMedicalServiceItem(data, tenantId) {
@@ -2333,17 +2311,16 @@ service cloud.firestore {
         ])
         && data.keys().size() == 12
         && data.tenantId == tenantId
-        && isValidString(data.code, 1, 40)
-        && isValidString(data.name, 1, 140)
+        && reqStr(data.code, 40)
+        && reqStr(data.name, 140)
         && data.department in ['Consultation', 'Laboratory', 'Dental', 'Radiology', 'Inpatient', 'Pharmacy', 'Procedure', 'Other']
         && isNonNegNumber(data.cashPrice)
         && isNonNegNumber(data.insuranceTariffPrice)
         && data.isInsuranceCovered is bool
-        && isValidString(data.description, 0, 600)
+        && optStr(data.description, 600)
         && data.isActive is bool
         && isValidId(data.createdBy)
-        && data.createdAt is timestamp
-        && data.updatedAt is timestamp;
+        && hasTs(data);
     }
 
     function isValidPharmacyPO(data, tenantId) {
@@ -2353,20 +2330,19 @@ service cloud.firestore {
           'createdByUid', 'createdByName', 'createdAt', 'updatedAt'
         ], ['receivedDate'])
         && data.tenantId == tenantId
-        && isValidString(data.poNumber, 1, 64)
+        && reqStr(data.poNumber, 64)
         && (data.supplierId == '' || isValidId(data.supplierId))
-        && isValidString(data.supplierName, 1, 120)
+        && reqStr(data.supplierName, 120)
         && isValidString(data.orderDate, 4, 32)
-        && isValidString(data.expectedDate, 0, 32)
+        && optStr(data.expectedDate, 32)
         && isOptString(data, 'receivedDate', 32)
         && data.status in ['draft', 'ordered', 'partially_received', 'received', 'cancelled']
         && data.items is list && data.items.size() >= 1 && data.items.size() <= 50 && data.items[0] is map
         && isNonNegNumber(data.totalAmount)
-        && isValidString(data.notes, 0, 600)
+        && optStr(data.notes, 600)
         && isValidId(data.createdByUid)
-        && isValidString(data.createdByName, 1, 120)
-        && data.createdAt is timestamp
-        && data.updatedAt is timestamp;
+        && reqStr(data.createdByName, 120)
+        && hasTs(data);
     }
 
     function isValidPatientAccessLog(data, tenantId) {
@@ -2377,15 +2353,15 @@ service cloud.firestore {
         && data.keys().size() == 9
         && data.tenantId == tenantId
         && isValidId(data.patientId)
-        && isValidString(data.patientName, 1, 140)
+        && reqStr(data.patientName, 140)
         && data.actorUid == request.auth.uid
-        && isValidString(data.actorEmail, 0, 200)
-        && isValidString(data.actorRole, 1, 60)
+        && optStr(data.actorEmail, 200)
+        && reqStr(data.actorRole, 60)
         && data.action in [
           'VIEW_EMR', 'CREATE_PATIENT', 'UPDATE_PATIENT', 'CREATE_CONSULTATION',
           'AMEND_CONSULTATION', 'VIEW_LAB', 'DISPENSE_RX', 'ADMIT_PATIENT', 'DISCHARGE_PATIENT'
         ]
-        && isValidString(data.details, 0, 400)
+        && optStr(data.details, 400)
         && data.createdAt is timestamp;
     }
 
@@ -2393,17 +2369,68 @@ service cloud.firestore {
       return hasKeys(data, [
           'superAdminUid', 'superAdminEmail', 'tenantId', 'tenantName',
           'reason', 'restrictedInvestigation', 'ownerNotified', 'startedAt', 'actionsSummary'
-        ], ['endedAt'])
+        ], ['endedAt', 'superAdminName', 'authMechanism', 'actionsPerformed', 'actionCount'])
         && data.superAdminUid == request.auth.uid
         && isValidString(data.superAdminEmail, 3, 200)
+        && isOptString(data, 'superAdminName', 120)
         && isValidId(data.tenantId)
-        && isValidString(data.tenantName, 1, 120)
+        && reqStr(data.tenantName, 120)
         && isValidString(data.reason, 3, 400)
         && data.restrictedInvestigation is bool
         && data.ownerNotified is bool
+        && data.get('authMechanism', 'legacy') in ['verified_super_admin_session', 'legacy']
         && data.startedAt is timestamp
-        && (!('endedAt' in data) || data.endedAt is timestamp)
-        && isValidString(data.actionsSummary, 0, 600);
+        && isOptTs(data, 'endedAt')
+        && optStr(data.actionsSummary, 600)
+        && isOptStringList(data, 'actionsPerformed', 40)
+        && isOptNonNeg(data, 'actionCount');
+    }
+
+    function isValidPlatformCommTemplate(data) {
+      return hasKeys(data, [
+          'name', 'category', 'language', 'title', 'body', 'createdBy', 'createdAt', 'updatedAt'
+        ], ['isDefault'])
+        && reqStr(data.name, 120)
+        && data.category in ['system_maintenance', 'new_features', 'subscription_renewal', 'new_year_greetings', 'holiday_greetings', 'important_notice', 'thank_you', 'promotional', 'general_custom']
+        && data.language in ['en', 'sw', 'bilingual']
+        && reqStr(data.title, 140)
+        && reqStr(data.body, 1200)
+        && isOptBool(data, 'isDefault')
+        && isValidId(data.createdBy)
+        && hasTs(data);
+    }
+
+    function isValidPlatformCommLog(data) {
+      return hasKeys(data, [
+          'title', 'message', 'channel', 'recipientMethod', 'recipientMethodLabel',
+          'totalRecipients', 'smsRecipientCount', 'inAppTenantCount', 'sentCount',
+          'deliveredCount', 'failedCount', 'pendingCount', 'estimatedSmsSegments',
+          'status', 'senderUid', 'senderEmail', 'senderName', 'targetTenantIds',
+          'recipientSamples', 'createdAt', 'updatedAt'
+        ], ['templateId', 'templateName', 'errorSummary'])
+        && reqStr(data.title, 140)
+        && reqStr(data.message, 1200)
+        && isOptString(data, 'templateId', 128)
+        && isOptString(data, 'templateName', 120)
+        && data.channel in ['sms', 'in_app', 'both']
+        && data.recipientMethod in ['paste_phones', 'shop_owners', 'customers', 'specific_shops', 'staff_members', 'all_users', 'custom_selection']
+        && reqStr(data.recipientMethodLabel, 80)
+        && isNonNegNumber(data.totalRecipients)
+        && isNonNegNumber(data.smsRecipientCount)
+        && isNonNegNumber(data.inAppTenantCount)
+        && isNonNegNumber(data.sentCount)
+        && isNonNegNumber(data.deliveredCount)
+        && isNonNegNumber(data.failedCount)
+        && isNonNegNumber(data.pendingCount)
+        && isNonNegNumber(data.estimatedSmsSegments)
+        && data.status in ['sent', 'delivered', 'partial', 'failed', 'pending']
+        && data.senderUid == request.auth.uid
+        && isValidString(data.senderEmail, 3, 200)
+        && reqStr(data.senderName, 120)
+        && isOptStringList(data, 'targetTenantIds', 50)
+        && isOptStringList(data, 'recipientSamples', 20)
+        && isOptString(data, 'errorSummary', 400)
+        && hasTs(data);
     }
 
     function isNotStaffAccount() {
@@ -2423,7 +2450,7 @@ service cloud.firestore {
           'previousOwnerName', 'notes', 'rejectionReason', 'approvedByUid', 'approvedByEmail',
           'reviewedAtIso', 'transferredAtIso'
         ])
-        && (!('transferMethod' in data) || data.transferMethod in ['direct_admin', 'invitation', 'owner_request'])
+        && isOptEnum(data, 'transferMethod', ['direct_admin', 'invitation', 'owner_request'])
         && isOptString(data, 'inviteCode', 40)
         && isOptString(data, 'inviteeEmail', 200)
         && isOptString(data, 'inviteePhone', 40)
@@ -2440,11 +2467,11 @@ service cloud.firestore {
         && isOptString(data, 'previousOwnerUid', 128)
         && isOptString(data, 'previousOwnerEmail', 200)
         && isOptString(data, 'previousOwnerName', 120)
-        && (data.status == 'invited' ? isValidString(data.requestedByUid, 0, 128) : isValidId(data.requestedByUid))
-        && (data.status == 'invited' ? isValidString(data.requestedByEmail, 0, 200) : isValidString(data.requestedByEmail, 3, 200))
+        && (data.status == 'invited' ? optStr(data.requestedByUid, 128) : isValidId(data.requestedByUid))
+        && (data.status == 'invited' ? optStr(data.requestedByEmail, 200) : isValidString(data.requestedByEmail, 3, 200))
         && data.requestedByEmailVerified is bool
-        && (data.status == 'invited' ? isValidString(data.requestedFullName, 0, 120) : isValidString(data.requestedFullName, 2, 120))
-        && (data.status == 'invited' ? isValidString(data.contactPhone, 0, 40) : isValidString(data.contactPhone, 5, 40))
+        && (data.status == 'invited' ? optStr(data.requestedFullName, 120) : isValidString(data.requestedFullName, 2, 120))
+        && (data.status == 'invited' ? optStr(data.contactPhone, 40) : isValidString(data.contactPhone, 5, 40))
         && isOptString(data, 'notes', 500)
         && data.status in ['invited', 'accepted_by_recipient', 'pending', 'approved', 'rejected', 'cancelled']
         && isOptString(data, 'rejectionReason', 500)
@@ -2452,8 +2479,7 @@ service cloud.firestore {
         && isOptString(data, 'approvedByEmail', 200)
         && isOptString(data, 'reviewedAtIso', 64)
         && isOptString(data, 'transferredAtIso', 64)
-        && data.createdAt is timestamp
-        && data.updatedAt is timestamp;
+        && hasTs(data);
     }
 
     // =========================================================
@@ -3509,7 +3535,7 @@ service cloud.firestore {
         && incoming().updatedAt == request.time
         && existing().status == 'pending'
         && incoming().status in ['approved', 'rejected']
-        && isValidString(incoming().adminNotes, 0, 500)
+        && optStr(incoming().adminNotes, 500)
         && incoming().reviewedByUid == request.auth.uid
         && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'adminNotes', 'reviewedByUid', 'updatedAt']);
       allow delete: if isAdmin() && isValidId(paymentId);
@@ -3557,7 +3583,7 @@ service cloud.firestore {
         && incoming().createdAt == existing().createdAt
         && incoming().updatedAt == request.time
         && incoming().status in ['open', 'in_progress', 'resolved', 'closed']
-        && isValidString(incoming().adminReply, 0, 1000)
+        && optStr(incoming().adminReply, 1000)
         && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'adminReply', 'updatedAt']);
       allow delete: if isAdmin() && isValidId(ticketId);
     }
@@ -3620,7 +3646,7 @@ service cloud.firestore {
         && isValidId(inquiryId)
         && incoming().createdAt == existing().createdAt
         && incoming().status in ['new', 'reviewed', 'replied']
-        && isValidString(incoming().adminNotes, 0, 1000)
+        && optStr(incoming().adminNotes, 1000)
         && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'adminNotes']);
       allow delete: if isAdmin() && isValidId(inquiryId);
     }
@@ -3643,17 +3669,19 @@ service cloud.firestore {
     // 15. Super Admin Support Access Logs (Immutable audit trail of tenant support sessions)
     match /supportAccessLogs/{sessionId} {
       allow read: if isAdmin();
-      allow create: if isAdmin()
+      allow create, update: if isAdmin()
         && isValidId(sessionId)
         && isValidSupportAccessLog(incoming())
-        && incoming().startedAt == request.time;
-      allow update: if isAdmin()
-        && isValidId(sessionId)
-        && incoming().superAdminUid == existing().superAdminUid
-        && incoming().tenantId == existing().tenantId
-        && incoming().startedAt == existing().startedAt
-        && isOptString(incoming(), 'actionsSummary', 1000)
-        && incoming().diff(existing()).affectedKeys().hasOnly(['endedAt', 'actionsSummary']);
+        && (
+          (resource == null && incoming().startedAt == request.time)
+          || (
+            resource != null
+            && incoming().superAdminUid == existing().superAdminUid
+            && incoming().tenantId == existing().tenantId
+            && incoming().startedAt == existing().startedAt
+            && incoming().diff(existing()).affectedKeys().hasOnly(['endedAt', 'actionsSummary', 'actionsPerformed', 'actionCount'])
+          )
+        );
       allow delete: if false;
     }
 
@@ -3791,6 +3819,36 @@ service cloud.firestore {
           )
         );
       allow delete: if isSignedIn() && isValidId(phoneKey) && (isAdmin() || existing().uid == request.auth.uid);
+    }
+
+    // 20. Super Admin Communication Center Templates (Strictly Super Admin only)
+    match /platformCommTemplates/{templateId} {
+      allow read: if isAdmin();
+      allow create, update: if isAdmin()
+        && isValidId(templateId)
+        && isValidPlatformCommTemplate(incoming())
+        && incoming().updatedAt == request.time
+        && (
+          (resource == null && incoming().createdBy == request.auth.uid && incoming().createdAt == request.time)
+          || (
+            resource != null
+            && incoming().createdBy == existing().createdBy
+            && incoming().createdAt == existing().createdAt
+            && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'category', 'language', 'title', 'body', 'updatedAt'])
+          )
+        );
+      allow delete: if isAdmin() && isValidId(templateId);
+    }
+
+    // 21. Super Admin Communication Broadcast History (Immutable audit trail; strictly Super Admin only)
+    match /platformCommLogs/{logId} {
+      allow read: if isAdmin();
+      allow create: if isAdmin()
+        && isValidId(logId)
+        && isValidPlatformCommLog(incoming())
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update, delete: if false;
     }
   }
 }

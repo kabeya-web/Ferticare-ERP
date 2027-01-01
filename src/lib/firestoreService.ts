@@ -89,6 +89,12 @@ import {
   type OwnershipTransferRequest,
   type PaymentMethod,
   type PaymentPurpose,
+  type PlatformCommChannel,
+  type PlatformCommLog,
+  type PlatformCommRecipient,
+  type PlatformCommRecipientMethod,
+  type PlatformCommTemplate,
+  type PlatformCommTemplateCategory,
   type PlatformNotification,
   type PlatformSettings,
   type Product,
@@ -158,6 +164,41 @@ export const DEFAULT_PLATFORM_SETTINGS: Omit<PlatformSettings, 'id' | 'updatedAt
 // AUDIT LOGGING (IMMUTABLE)
 // =========================================================
 
+// Active Super Admin support session context (tracks workspace actions in central Super Admin audit log)
+let activeSupportSessionTracker: { sessionId: string; tenantId: string } | null = null;
+
+export function setActiveSupportSessionTracker(
+  ctx: { sessionId: string; tenantId: string } | null
+): void {
+  activeSupportSessionTracker = ctx;
+}
+
+export async function recordSupportSessionAction(
+  sessionId: string,
+  actionLabel: string,
+  details?: string
+): Promise<void> {
+  const user = auth.currentUser;
+  if (!user || !sessionId || !actionLabel.trim()) return;
+  try {
+    const idToken = await user.getIdToken();
+    await safeFetchJson('/api/admin/support-access/action', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${idToken}`,
+      },
+      body: JSON.stringify({
+        sessionId,
+        actionLabel: clampStr(actionLabel, 120),
+        details: details ? clampStr(details, 180) : '',
+      }),
+    });
+  } catch {
+    // Non-blocking audit trail supplement
+  }
+}
+
 export async function logAuditEvent(params: {
   tenantId: string;
   action: string;
@@ -188,6 +229,18 @@ export async function logAuditEvent(params: {
     await setDoc(doc(db, 'auditLogs', logId), payload);
     if (params.tenantId) {
       await setDoc(doc(db, 'tenants', params.tenantId, 'auditLogs', logId), payload);
+    }
+    if (
+      activeSupportSessionTracker &&
+      params.tenantId === activeSupportSessionTracker.tenantId &&
+      params.action !== 'SUPER_ADMIN_SUPPORT_ENTER' &&
+      params.action !== 'SUPER_ADMIN_SUPPORT_EXIT'
+    ) {
+      void recordSupportSessionAction(
+        activeSupportSessionTracker.sessionId,
+        params.action,
+        params.summary
+      );
     }
   } catch {
     // Non-blocking audit write
@@ -7658,48 +7711,74 @@ export async function startSupportAccessSession(params: {
   const user = auth.currentUser;
   if (!user) throw new Error('Not signed in');
   const reason = params.reason.trim();
-  if (reason.length < 3) throw new Error('A support access reason is mandatory.');
+  if (reason.length < 5) throw new Error('A clear support access reason (at least 5 characters) is mandatory.');
 
+  // Verified server-side Super Admin support session:
+  // - Confirms Super Admin role on the server
+  // - Suppresses shop-owner login notifications / alerts (ownerNotified = false, NO platformNotifications write)
+  // - Records full Super Admin audit entry in supportAccessLogs and central auditLogs
+  try {
+    const idToken = await user.getIdToken();
+    const res = await safeFetchJson<{
+      success?: boolean;
+      sessionId?: string;
+      error?: string;
+    }>('/api/admin/support-access/start', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${idToken}`,
+      },
+      body: JSON.stringify({
+        tenantId: params.tenant.id,
+        reason: clampStr(reason, 400),
+        restrictedInvestigation: Boolean(params.restrictedInvestigation),
+      }),
+    });
+    if (res.ok && res.data?.success && res.data.sessionId) {
+      setActiveSupportSessionTracker({ sessionId: res.data.sessionId, tenantId: params.tenant.id });
+      return res.data.sessionId;
+    }
+    if (res.status === 401 || res.status === 403 || res.status === 400) {
+      throw new Error(res.error || 'Only verified Platform Super Admins can start support access sessions.');
+    }
+  } catch (apiErr) {
+    if (apiErr instanceof Error && /Super Admin|reason|required|Forbidden|Authentication/i.test(apiErr.message)) {
+      throw apiErr;
+    }
+  }
+
+  // Direct Firestore fallback (strictly protected by isAdmin() rules; STILL suppresses owner login notifications)
   const sessionId = generateSafeId('sup');
-  const ownerNotified = !params.restrictedInvestigation;
   const path = `supportAccessLogs/${sessionId}`;
-
   try {
     const batch = writeBatch(db);
     batch.set(doc(db, 'supportAccessLogs', sessionId), {
       superAdminUid: user.uid,
       superAdminEmail: clampStr(user.email || '', FIELD_LIMITS.EMAIL_MAX),
+      superAdminName: clampStr(user.displayName || user.email || 'Super Admin', FIELD_LIMITS.NAME_MAX),
       tenantId: params.tenant.id,
       tenantName: clampStr(params.tenant.name, FIELD_LIMITS.NAME_MAX),
       reason: clampStr(reason, 400),
       restrictedInvestigation: Boolean(params.restrictedInvestigation),
-      ownerNotified,
+      ownerNotified: false,
+      authMechanism: 'verified_super_admin_session',
       startedAt: serverTimestamp(),
-      actionsSummary: 'Support session started',
+      actionsSummary: 'Authorized Super Admin support session started',
+      actionsPerformed: [
+        clampStr(`[${new Date().toISOString()}] Opened ${params.tenant.name} workspace via authorized Super Admin support session`, 220),
+      ],
+      actionCount: 1,
     });
 
-    if (ownerNotified) {
-      const notifId = generateSafeId('ntf');
-      batch.set(doc(db, 'platformNotifications', notifId), {
-        title: clampStr('Platform Support Access Notice', 140),
-        message: clampStr(
-          `Super Admin (${user.email || 'Platform Support'}) entered ${params.tenant.name} workspace for authorized support. Reason: ${reason}`,
-          800
-        ),
-        targetTenantId: params.tenant.id,
-        severity: 'info',
-        createdBy: user.uid,
-        createdAt: serverTimestamp(),
-      });
-    }
-
     await batch.commit();
+    setActiveSupportSessionTracker({ sessionId, tenantId: params.tenant.id });
     await logAuditEvent({
       tenantId: params.tenant.id,
       action: 'SUPER_ADMIN_SUPPORT_ENTER',
       entityType: 'supportAccess',
       entityId: sessionId,
-      summary: `Super Admin entered ${params.tenant.name} (notified=${ownerNotified}): ${reason}`,
+      summary: `Authorized Super Admin entered ${params.tenant.name} workspace (owner login alert suppressed): ${reason}`,
     });
     return sessionId;
   } catch (err) {
@@ -7708,6 +7787,29 @@ export async function startSupportAccessSession(params: {
 }
 
 export async function endSupportAccessSession(sessionId: string, actionsSummary?: string): Promise<void> {
+  const user = auth.currentUser;
+  setActiveSupportSessionTracker(null);
+  if (user) {
+    try {
+      const idToken = await user.getIdToken();
+      const res = await safeFetchJson<{ success?: boolean }>('/api/admin/support-access/end', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${idToken}`,
+        },
+        body: JSON.stringify({
+          sessionId,
+          actionsSummary: clampStr(actionsSummary || 'Support session closed cleanly by Super Admin.', 600),
+        }),
+      });
+      if (res.ok && res.data?.success) {
+        return;
+      }
+    } catch {
+      // Fall through to direct Firestore update
+    }
+  }
   const path = `supportAccessLogs/${sessionId}`;
   try {
     await updateDoc(doc(db, 'supportAccessLogs', sessionId), {
@@ -9518,6 +9620,187 @@ export async function adminUpdateShopSubscriptionDiscount(params: {
     newValue: String(params.discountAmount),
   });
 }
+
+// =========================================================================
+// SUPER ADMIN COMMUNICATION CENTER (TEMPLATES, RECIPIENTS, BROADCAST, LOGS)
+// =========================================================================
+
+export interface AdminCommDirectoryResponse {
+  shops: Array<{
+    id: string;
+    name: string;
+    ownerId: string;
+    ownerName: string;
+    phone: string;
+    email: string;
+    region: string;
+    district: string;
+    subscriptionStatus: string;
+    businessType: string;
+  }>;
+  shopOwners: PlatformCommRecipient[];
+  staffMembers: PlatformCommRecipient[];
+  customers: PlatformCommRecipient[];
+  allUsers: PlatformCommRecipient[];
+  smsGateway: {
+    configured: boolean;
+    enabled: boolean;
+    senderId: string;
+    balance: string;
+  };
+}
+
+export async function fetchAdminCommDirectory(tenantId?: string): Promise<AdminCommDirectoryResponse> {
+  const user = auth.currentUser;
+  if (!user) throw new Error('Not signed in');
+  const idToken = await user.getIdToken();
+  const qs = tenantId ? `?tenantId=${encodeURIComponent(tenantId)}` : '';
+  const res = await safeFetchJson<AdminCommDirectoryResponse & { success?: boolean; error?: string }>(
+    `/api/admin/communication/recipients${qs}`,
+    {
+      method: 'GET',
+      headers: { Authorization: `Bearer ${idToken}` },
+    }
+  );
+  if (!res.ok || !res.data?.success) {
+    throw new Error(res.error || 'Failed to load platform recipients directory.');
+  }
+  return {
+    shops: res.data.shops || [],
+    shopOwners: res.data.shopOwners || [],
+    staffMembers: res.data.staffMembers || [],
+    customers: res.data.customers || [],
+    allUsers: res.data.allUsers || [],
+    smsGateway: res.data.smsGateway || { configured: false, enabled: false, senderId: '', balance: '' },
+  };
+}
+
+export interface AdminCommBroadcastResult {
+  success: boolean;
+  logId: string;
+  status: 'sent' | 'delivered' | 'partial' | 'failed' | 'pending';
+  totalRecipients: number;
+  smsRecipientCount: number;
+  inAppTenantCount: number;
+  sentCount: number;
+  deliveredCount: number;
+  failedCount: number;
+  pendingCount: number;
+  estimatedSmsSegments: number;
+  errorSummary?: string;
+}
+
+export async function sendAdminCommBroadcast(params: {
+  title: string;
+  message: string;
+  channel: PlatformCommChannel;
+  recipientMethod: PlatformCommRecipientMethod;
+  templateId?: string;
+  templateName?: string;
+  severity?: 'info' | 'warning' | 'urgent';
+  broadcastAllTenants?: boolean;
+  recipients: Array<{
+    name: string;
+    phone?: string;
+    normalizedPhone?: string;
+    tenantId?: string;
+    uid?: string;
+  }>;
+  targetTenantIds?: string[];
+}): Promise<AdminCommBroadcastResult> {
+  const user = auth.currentUser;
+  if (!user) throw new Error('Not signed in');
+  const idToken = await user.getIdToken();
+  const res = await safeFetchJson<AdminCommBroadcastResult & { error?: string }>(
+    '/api/admin/communication/broadcast',
+    {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${idToken}`,
+      },
+      body: JSON.stringify(params),
+    }
+  );
+  if (!res.ok || !res.data) {
+    throw new Error(res.error || 'Failed to send broadcast.');
+  }
+  return res.data;
+}
+
+export async function listPlatformCommTemplates(): Promise<PlatformCommTemplate[]> {
+  const path = 'platformCommTemplates';
+  try {
+    const q = query(collection(db, 'platformCommTemplates'), orderBy('updatedAt', 'desc'), limit(100));
+    const snap = await getDocs(q);
+    return mapDocs<PlatformCommTemplate>(snap);
+  } catch (err) {
+    handleFirestoreError(err, OperationType.LIST, path);
+  }
+}
+
+export async function savePlatformCommTemplate(input: {
+  id?: string;
+  name: string;
+  category: PlatformCommTemplateCategory;
+  language: 'en' | 'sw' | 'bilingual';
+  title: string;
+  body: string;
+}): Promise<string> {
+  const user = auth.currentUser;
+  if (!user) throw new Error('Not signed in');
+  const isEdit = Boolean(input.id);
+  const templateId = input.id ? sanitizeId(input.id, 'tpl') : generateSafeId('tpl');
+  const path = `platformCommTemplates/${templateId}`;
+  try {
+    if (isEdit) {
+      await updateDoc(doc(db, 'platformCommTemplates', templateId), {
+        name: clampStr(input.name, 120),
+        category: input.category,
+        language: input.language,
+        title: clampStr(input.title, 140),
+        body: clampStr(input.body, 1200),
+        updatedAt: serverTimestamp(),
+      });
+    } else {
+      await setDoc(doc(db, 'platformCommTemplates', templateId), {
+        name: clampStr(input.name, 120),
+        category: input.category,
+        language: input.language,
+        title: clampStr(input.title, 140),
+        body: clampStr(input.body, 1200),
+        isDefault: false,
+        createdBy: user.uid,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    }
+    return templateId;
+  } catch (err) {
+    handleFirestoreError(err, isEdit ? OperationType.UPDATE : OperationType.CREATE, path);
+  }
+}
+
+export async function deletePlatformCommTemplate(templateId: string): Promise<void> {
+  const path = `platformCommTemplates/${templateId}`;
+  try {
+    await deleteDoc(doc(db, 'platformCommTemplates', templateId));
+  } catch (err) {
+    handleFirestoreError(err, OperationType.DELETE, path);
+  }
+}
+
+export async function listPlatformCommLogs(maxRows = 100): Promise<PlatformCommLog[]> {
+  const path = 'platformCommLogs';
+  try {
+    const q = query(collection(db, 'platformCommLogs'), orderBy('createdAt', 'desc'), limit(maxRows));
+    const snap = await getDocs(q);
+    return mapDocs<PlatformCommLog>(snap);
+  } catch (err) {
+    handleFirestoreError(err, OperationType.LIST, path);
+  }
+}
+
 
 
 

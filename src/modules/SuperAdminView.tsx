@@ -39,6 +39,7 @@ import { BackupCenterPanel } from './BackupCenterPanel';
 import { ChangeShopOwnerModal } from './ChangeShopOwnerModal';
 import { LoginAdsPanel } from './LoginAdsPanel';
 import { OwnershipTransfersHub } from './OwnershipTransfersHub';
+import { SuperAdminCommunicationView } from './SuperAdminCommunicationView';
 import { WebsiteCmsPanel } from './WebsiteCmsPanel';
 import { SubscriptionDateManagerModal } from '../components/SubscriptionDateManagerModal';
 import { auth } from '../lib/firebase';
@@ -123,6 +124,7 @@ type AdminTab =
   | 'website'
   | 'settings'
   | 'sms'
+  | 'communication_center'
   | 'support'
   | 'audit';
 
@@ -923,6 +925,7 @@ export function SuperAdminView({ onEnteredSupportShop }: { onEnteredSupportShop?
             { id: 'website', label: 'Website & CMS', icon: <Globe className="w-3.5 h-3.5" /> },
             { id: 'settings', label: 'Platform Settings', icon: <Settings className="w-3.5 h-3.5" /> },
             { id: 'sms', label: 'Platform SMS', icon: <KeyRound className="w-3.5 h-3.5" /> },
+            { id: 'communication_center', label: 'Communication Center', icon: <MessageSquare className="w-3.5 h-3.5" /> },
             {
               id: 'support',
               label: `Support & Notices${kpis.openTickets > 0 ? ` (${kpis.openTickets})` : ''}`,
@@ -3043,6 +3046,11 @@ export function SuperAdminView({ onEnteredSupportShop }: { onEnteredSupportShop?
         </div>
       )}
 
+      {/* SUPER ADMIN COMMUNICATION CENTER */}
+      {activeTab === 'communication_center' && (
+        <SuperAdminCommunicationView onJumpToSmsSettings={() => setActiveTab('sms')} />
+      )}
+
       {/* TAB 8: GLOBAL AUDIT TRAIL & SUPPORT ACCESS LOGS */}
       {activeTab === 'audit' && (
         <div className="space-y-5">
@@ -3055,29 +3063,49 @@ export function SuperAdminView({ onEnteredSupportShop }: { onEnteredSupportShop?
               <table className="w-full text-left border-collapse text-xs">
                 <thead>
                   <tr className="border-b border-slate-200 dark:border-slate-800 text-[10px] font-bold uppercase text-slate-500">
-                    <th className="py-2 px-3">Started</th>
-                    <th className="py-2 px-3">Target Shop</th>
-                    <th className="py-2 px-3">Reason</th>
-                    <th className="py-2 px-3">Owner Notified</th>
+                    <th className="py-2 px-3">Date & Time</th>
+                    <th className="py-2 px-3">Super Admin</th>
+                    <th className="py-2 px-3">Shop Accessed</th>
+                    <th className="py-2 px-3">Reason & Actions Performed</th>
+                    <th className="py-2 px-3">Owner Alert</th>
                     <th className="py-2 px-3">Status</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
                   {supportAccessLogs.map((sa) => (
                     <tr key={sa.id}>
-                      <td className="py-2 px-3 font-mono-num text-slate-500 whitespace-nowrap">
-                        {formatDateTime(sa.startedAt)}
-                      </td>
-                      <td className="py-2 px-3 font-bold text-slate-900 dark:text-white">{sa.tenantName}</td>
-                      <td className="py-2 px-3 text-slate-700 dark:text-slate-300">{sa.reason}</td>
-                      <td className="py-2 px-3">
-                        {sa.ownerNotified ? (
-                          <span className="text-emerald-700 font-semibold">Yes</span>
-                        ) : (
-                          <span className="text-amber-700 font-semibold">Restricted Investigation</span>
+                      <td className="py-2 px-3 font-mono-num text-slate-500 whitespace-nowrap align-top">
+                        <div>{formatDateTime(sa.startedAt)}</div>
+                        {sa.endedAt && (
+                          <div className="text-[10px] text-slate-400">Ended: {formatDateTime(sa.endedAt)}</div>
                         )}
                       </td>
-                      <td className="py-2 px-3 uppercase font-bold text-[10px]">
+                      <td className="py-2 px-3 align-top">
+                        <div className="font-semibold text-slate-900 dark:text-white">{sa.superAdminName || sa.superAdminEmail}</div>
+                        <div className="text-[10px] text-slate-500">{sa.superAdminEmail}</div>
+                      </td>
+                      <td className="py-2 px-3 font-bold text-slate-900 dark:text-white align-top">{sa.tenantName}</td>
+                      <td className="py-2 px-3 text-slate-700 dark:text-slate-300 align-top max-w-md space-y-1">
+                        <div>{sa.reason}</div>
+                        {sa.actionsSummary && (
+                          <div className="text-[11px] text-slate-500">{sa.actionsSummary}</div>
+                        )}
+                        {Array.isArray(sa.actionsPerformed) && sa.actionsPerformed.length > 0 && (
+                          <ul className="text-[10px] text-slate-500 space-y-0.5 pt-1 border-t border-slate-100 dark:border-slate-800">
+                            {sa.actionsPerformed.slice(-4).map((act, idx) => (
+                              <li key={idx} className="truncate">{act}</li>
+                            ))}
+                          </ul>
+                        )}
+                      </td>
+                      <td className="py-2 px-3 align-top">
+                        {sa.ownerNotified ? (
+                          <span className="text-slate-600 dark:text-slate-400 font-medium">Notified (Legacy)</span>
+                        ) : (
+                          <span className="text-emerald-700 dark:text-emerald-400 font-semibold">Suppressed (Admin Support)</span>
+                        )}
+                      </td>
+                      <td className="py-2 px-3 uppercase font-bold text-[10px] align-top">
                         {sa.endedAt ? 'closed' : 'active'}
                       </td>
                     </tr>
@@ -3142,8 +3170,11 @@ export function SuperAdminView({ onEnteredSupportShop }: { onEnteredSupportShop?
               </button>
             </div>
             <p className="text-xs text-slate-600 dark:text-slate-300 leading-relaxed">
-              This session grants full administrative troubleshooting access inside <strong>{supportModalTenant.name}</strong>. Entry, reason, and exit are permanently logged in the audit trail.
+              This verified Super Admin session grants administrative troubleshooting access inside <strong>{supportModalTenant.name}</strong>. Your identity, timestamp, reason, and actions performed are permanently recorded in the central Super Admin Audit Log.
             </p>
+            <div className="p-3 rounded-xl bg-emerald-50 dark:bg-emerald-950/30 border border-emerald-200 dark:border-emerald-800 text-xs text-emerald-800 dark:text-emerald-200">
+              <strong>Admin Login Notification Control:</strong> No login notification, SMS, email, or false security alert will be sent to the shop owner during authorized Super Admin workspace access. Normal business notifications remain active.
+            </div>
             <div className="space-y-3">
               <div>
                 <label className="block text-xs font-semibold mb-1">
@@ -3158,15 +3189,15 @@ export function SuperAdminView({ onEnteredSupportShop }: { onEnteredSupportShop?
                   className="w-full px-3 py-2 text-xs bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl"
                 />
               </div>
-              <label className="flex items-start gap-2 text-xs text-slate-700 dark:text-slate-300 cursor-pointer p-2.5 rounded-xl bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-800">
+              <label className="flex items-start gap-2 text-xs text-slate-700 dark:text-slate-300 cursor-pointer p-2.5 rounded-xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700">
                 <input
                   type="checkbox"
                   checked={supportRestricted}
                   onChange={(e) => setSupportRestricted(e.target.checked)}
-                  className="mt-0.5 rounded text-amber-600"
+                  className="mt-0.5 rounded text-[#132B67]"
                 />
                 <span>
-                  <strong>Restricted Security Investigation:</strong> Suppress automatic shop owner notification (still logged permanently in Super Admin security audit).
+                  <strong>Flag as Restricted Security Investigation</strong> in the Super Admin audit log.
                 </span>
               </label>
             </div>

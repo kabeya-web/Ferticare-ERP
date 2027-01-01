@@ -1136,21 +1136,74 @@
     },
     "SupportAccessLog": {
       "title": "Super Admin Support Access Audit Log",
-      "description": "Immutable record of every Super Admin support session inside a tenant shop workspace.",
+      "description": "Immutable record of every Super Admin support session inside a tenant shop workspace (owner login alerts suppressed for authorized Super Admin access).",
       "type": "object",
       "properties": {
         "superAdminUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
         "superAdminEmail": { "type": "string", "maxLength": 200 },
+        "superAdminName": { "type": "string", "maxLength": 120 },
         "tenantId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
         "tenantName": { "type": "string", "minLength": 1, "maxLength": 120 },
         "reason": { "type": "string", "minLength": 3, "maxLength": 400 },
         "restrictedInvestigation": { "type": "boolean" },
         "ownerNotified": { "type": "boolean" },
+        "authMechanism": { "type": "string", "enum": ["verified_super_admin_session", "legacy"] },
         "startedAt": { "type": "string", "format": "date-time" },
         "endedAt": { "type": "string", "format": "date-time" },
-        "actionsSummary": { "type": "string", "maxLength": 600 }
+        "actionsSummary": { "type": "string", "maxLength": 600 },
+        "actionsPerformed": { "type": "array" },
+        "actionCount": { "type": "number" }
       },
       "required": ["superAdminUid", "superAdminEmail", "tenantId", "tenantName", "reason", "restrictedInvestigation", "ownerNotified", "startedAt", "actionsSummary"]
+    },
+    "PlatformCommTemplate": {
+      "title": "Super Admin Communication Template",
+      "description": "Reusable custom English/Kiswahili announcement and broadcast message templates managed by Super Admin.",
+      "type": "object",
+      "properties": {
+        "name": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "category": { "type": "string", "enum": ["system_maintenance", "new_features", "subscription_renewal", "new_year_greetings", "holiday_greetings", "important_notice", "thank_you", "promotional", "general_custom"] },
+        "language": { "type": "string", "enum": ["en", "sw", "bilingual"] },
+        "title": { "type": "string", "minLength": 1, "maxLength": 140 },
+        "body": { "type": "string", "minLength": 1, "maxLength": 1200 },
+        "isDefault": { "type": "boolean" },
+        "createdBy": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["name", "category", "language", "title", "body", "createdBy", "createdAt", "updatedAt"]
+    },
+    "PlatformCommLog": {
+      "title": "Super Admin Communication Broadcast Log",
+      "description": "Audit and delivery history of platform-wide SMS and In-App notifications sent from the Super Admin Communication Center.",
+      "type": "object",
+      "properties": {
+        "title": { "type": "string", "minLength": 1, "maxLength": 140 },
+        "message": { "type": "string", "minLength": 1, "maxLength": 1200 },
+        "templateId": { "type": "string", "maxLength": 128 },
+        "templateName": { "type": "string", "maxLength": 120 },
+        "channel": { "type": "string", "enum": ["sms", "in_app", "both"] },
+        "recipientMethod": { "type": "string", "enum": ["paste_phones", "shop_owners", "customers", "specific_shops", "staff_members", "all_users", "custom_selection"] },
+        "recipientMethodLabel": { "type": "string", "maxLength": 80 },
+        "totalRecipients": { "type": "number" },
+        "smsRecipientCount": { "type": "number" },
+        "inAppTenantCount": { "type": "number" },
+        "sentCount": { "type": "number" },
+        "deliveredCount": { "type": "number" },
+        "failedCount": { "type": "number" },
+        "pendingCount": { "type": "number" },
+        "estimatedSmsSegments": { "type": "number" },
+        "status": { "type": "string", "enum": ["sent", "delivered", "partial", "failed", "pending"] },
+        "senderUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "senderEmail": { "type": "string", "maxLength": 200 },
+        "senderName": { "type": "string", "maxLength": 120 },
+        "targetTenantIds": { "type": "array" },
+        "recipientSamples": { "type": "array" },
+        "errorSummary": { "type": "string", "maxLength": 400 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["title", "message", "channel", "recipientMethod", "recipientMethodLabel", "totalRecipients", "smsRecipientCount", "inAppTenantCount", "sentCount", "deliveredCount", "failedCount", "pendingCount", "estimatedSmsSegments", "status", "senderUid", "senderEmail", "senderName", "targetTenantIds", "recipientSamples", "createdAt", "updatedAt"]
     },
     "OwnershipTransferRequest": {
       "title": "Shop Ownership Transfer Request or Invitation",
@@ -1291,7 +1344,9 @@
     "/subscriptionHistory/{historyId}": { "schema": { "$ref": "#/entities/SubscriptionHistory" }, "description": "Immutable System Admin subscription date and package modification history." },
     "/auditLogs/{logId}": { "schema": { "$ref": "#/entities/AuditLog" }, "description": "Platform-wide immutable security audit logs." },
     "/supportTickets/{ticketId}": { "schema": { "$ref": "#/entities/SupportTicket" }, "description": "Tenant support requests." },
-    "/platformNotifications/{notifId}": { "schema": { "$ref": "#/entities/PlatformNotification" }, "description": "Platform announcements." }
+    "/platformNotifications/{notifId}": { "schema": { "$ref": "#/entities/PlatformNotification" }, "description": "Platform announcements." },
+    "/platformCommTemplates/{templateId}": { "schema": { "$ref": "#/entities/PlatformCommTemplate" }, "description": "Super Admin Communication Center custom bilingual templates." },
+    "/platformCommLogs/{logId}": { "schema": { "$ref": "#/entities/PlatformCommLog" }, "description": "Super Admin Communication Center broadcast delivery history." }
   }
 }
 

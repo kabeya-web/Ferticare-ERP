@@ -1787,14 +1787,101 @@ export interface SupportAccessLog {
   id: string;
   superAdminUid: string;
   superAdminEmail: string;
+  superAdminName?: string;
   tenantId: string;
   tenantName: string;
   reason: string;
   restrictedInvestigation: boolean;
   ownerNotified: boolean;
+  authMechanism?: 'verified_super_admin_session' | 'legacy';
   startedAt: Timestamp | null;
   endedAt?: Timestamp | null;
   actionsSummary: string;
+  actionsPerformed?: string[];
+  actionCount?: number;
+}
+
+export type PlatformCommChannel = 'sms' | 'in_app' | 'both';
+
+export type PlatformCommRecipientMethod =
+  | 'paste_phones'
+  | 'shop_owners'
+  | 'customers'
+  | 'specific_shops'
+  | 'staff_members'
+  | 'all_users'
+  | 'custom_selection';
+
+export type PlatformCommTemplateCategory =
+  | 'system_maintenance'
+  | 'new_features'
+  | 'subscription_renewal'
+  | 'new_year_greetings'
+  | 'holiday_greetings'
+  | 'important_notice'
+  | 'thank_you'
+  | 'promotional'
+  | 'general_custom';
+
+export type PlatformCommDeliveryStatus =
+  | 'sent'
+  | 'delivered'
+  | 'partial'
+  | 'failed'
+  | 'pending';
+
+export interface PlatformCommTemplate {
+  id: string;
+  name: string;
+  category: PlatformCommTemplateCategory;
+  language: 'en' | 'sw' | 'bilingual';
+  title: string;
+  body: string;
+  isDefault?: boolean;
+  createdBy: string;
+  createdAt: Timestamp | null;
+  updatedAt: Timestamp | null;
+}
+
+export interface PlatformCommRecipient {
+  key: string;
+  name: string;
+  phone: string;
+  normalizedPhone: string;
+  email?: string;
+  role: 'shop_owner' | 'staff' | 'customer' | 'external' | 'user';
+  tenantId?: string;
+  tenantName?: string;
+  uid?: string;
+  groupLabel?: string;
+}
+
+export interface PlatformCommLog {
+  id: string;
+  title: string;
+  message: string;
+  templateId?: string;
+  templateName?: string;
+  channel: PlatformCommChannel;
+  recipientMethod: PlatformCommRecipientMethod;
+  recipientMethodLabel: string;
+  totalRecipients: number;
+  smsRecipientCount: number;
+  inAppTenantCount: number;
+  sentCount: number;
+  deliveredCount: number;
+  failedCount: number;
+  pendingCount: number;
+  estimatedSmsSegments: number;
+  status: PlatformCommDeliveryStatus;
+  senderUid: string;
+  senderEmail: string;
+  senderName: string;
+  targetTenantIds: string[];
+  recipientSamples: string[];
+  errorSummary?: string;
+  createdAt: Timestamp | null;
+  updatedAt: Timestamp | null;
 }
 
 export interface BackupManifestEntry {

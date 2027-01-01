@@ -6,6 +6,12 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createRemoteJWKSet, jwtVerify } from 'jose';
 import { GoogleGenAI } from '@google/genai';
+import {
+  chunkArray,
+  estimateSmsSegments,
+  normalizeAndValidatePhone,
+  RECIPIENT_METHOD_LABELS,
+} from './src/lib/communicationCenterEngine';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -7603,6 +7609,820 @@ ${JSON.stringify(compactCustomers)}`;
         return;
       }
       res.status(400).json({ success: false, errorCode: 'ADMIN_BATCH_REVIEW_ERROR', error: msg });
+    }
+  });
+
+  // =========================================================================
+  // SUPER ADMIN COMMUNICATION CENTER APIs (VERIFIED SUPER ADMIN ONLY)
+  // =========================================================================
+
+  app.get('/api/admin/communication/recipients', async (req: Request, res: Response) => {
+    try {
+      const admin = await requireSuperAdmin(req);
+      const filterTenantId = typeof req.query.tenantId === 'string' && VALID_ID_REGEX.test(req.query.tenantId.trim())
+        ? req.query.tenantId.trim()
+        : '';
+
+      const [tenants, users, platSettings] = await Promise.all([
+        fetchFirestoreCollectionAsUser('tenants', admin.token, 200).catch(() => []),
+        fetchFirestoreCollectionAsUser('users', admin.token, 300).catch(() => []),
+        fetchFirestoreDocAsUser('platformSettings/default', admin.token).catch(() => null),
+      ]);
+
+      const userByUid = new Map<string, Record<string, unknown>>();
+      for (const u of users) {
+        const uid = String(u.id || u.uid || '').trim();
+        if (uid) userByUid.set(uid, u);
+      }
+
+      const tenantNameMap = new Map<string, string>();
+      const shops = tenants
+        .map((t) => {
+          const id = String(t.id || '').trim();
+          const name = String(t.name || 'Unnamed Shop').trim();
+          if (id) tenantNameMap.set(id, name);
+          return {
+            id,
+            name,
+            ownerId: String(t.ownerId || '').trim(),
+            ownerName: String(t.ownerName || '').trim(),
+            phone: String(t.phone || '').trim(),
+            email: String(t.email || '').trim(),
+            region: String(t.region || '').trim(),
+            district: String(t.district || '').trim(),
+            subscriptionStatus: String(t.subscriptionStatus || 'trial'),
+            businessType: String(t.businessType || 'pharmacy'),
+          };
+        })
+        .filter((s) => Boolean(s.id));
+
+      // 1. Build Shop Owners list (combine tenant owner contact + user profile contact)
+      const shopOwners: Array<{
+        key: string;
+        name: string;
+        phone: string;
+        normalizedPhone: string;
+        email: string;
+        role: 'shop_owner';
+        tenantId: string;
+        tenantName: string;
+        uid: string;
+        groupLabel: string;
+      }> = [];
+
+      for (const s of shops) {
+        if (filterTenantId && s.id !== filterTenantId) continue;
+        const ownerUser = s.ownerId ? userByUid.get(s.ownerId) : undefined;
+        const rawPhone = String(ownerUser?.phone || s.phone || '').trim();
+        const phoneCheck = rawPhone ? normalizeAndValidatePhone(rawPhone) : null;
+        const ownerEmail = String(ownerUser?.email || s.email || '').trim();
+        const ownerName = String(ownerUser?.displayName || s.ownerName || s.name).trim();
+        shopOwners.push({
+          key: `owner:${s.id}:${s.ownerId || ownerEmail || rawPhone}`,
+          name: ownerName,
+          phone: rawPhone,
+          normalizedPhone: phoneCheck?.valid ? phoneCheck.normalized : '',
+          email: ownerEmail,
+          role: 'shop_owner',
+          tenantId: s.id,
+          tenantName: s.name,
+          uid: s.ownerId,
+          groupLabel: s.region || s.businessType || 'Shop Owner',
+        });
+      }
+
+      // 2. Build All Registered Users list
+      const allUsers = users
+        .map((u) => {
+          const uid = String(u.id || u.uid || '').trim();
+          const tid = String(u.tenantId || '').trim();
+          if (filterTenantId && tid !== filterTenantId) return null;
+          const rawPhone = String(u.phone || '').trim();
+          const phoneCheck = rawPhone ? normalizeAndValidatePhone(rawPhone) : null;
+          const roleRaw = String(u.role || 'user').trim();
+          const mappedRole =
+            roleRaw === 'shop_owner'
+              ? 'shop_owner'
+              : roleRaw === 'shop_staff'
+                ? 'staff'
+                : roleRaw === 'customer'
+                  ? 'customer'
+                  : 'user';
+          return {
+            key: `user:${uid}`,
+            name: String(u.displayName || u.email || 'Registered User').trim(),
+            phone: rawPhone,
+            normalizedPhone: phoneCheck?.valid ? phoneCheck.normalized : '',
+            email: String(u.email || '').trim(),
+            role: mappedRole,
+            tenantId: tid,
+            tenantName: tid ? tenantNameMap.get(tid) || tid : 'Platform User',
+            uid,
+            groupLabel: roleRaw,
+          };
+        })
+        .filter((x): x is NonNullable<typeof x> => x !== null);
+
+      // 3. Fetch Staff Members and Customers across shops in controlled batches
+      const targetShops = filterTenantId
+        ? shops.filter((s) => s.id === filterTenantId)
+        : shops.slice(0, 40);
+
+      const staffMembers: Array<{
+        key: string;
+        name: string;
+        phone: string;
+        normalizedPhone: string;
+        email: string;
+        role: 'staff';
+        tenantId: string;
+        tenantName: string;
+        uid: string;
+        groupLabel: string;
+      }> = [];
+
+      const customers: Array<{
+        key: string;
+        name: string;
+        phone: string;
+        normalizedPhone: string;
+        email: string;
+        role: 'customer';
+        tenantId: string;
+        tenantName: string;
+        uid: string;
+        groupLabel: string;
+      }> = [];
+
+      const shopBatches = chunkArray(targetShops, 6);
+      for (const batch of shopBatches) {
+        const results = await Promise.all(
+          batch.map(async (shop) => {
+            const [emps, custs] = await Promise.all([
+              fetchFirestoreCollectionAsUser(`tenants/${shop.id}/employees`, admin.token, 60).catch(() => []),
+              fetchFirestoreCollectionAsUser(`tenants/${shop.id}/customers`, admin.token, 150).catch(() => []),
+            ]);
+            return { shop, emps, custs };
+          })
+        );
+
+        for (const { shop, emps, custs } of results) {
+          for (const e of emps) {
+            if (e.isActive === false) continue;
+            const empId = String(e.id || '').trim();
+            const rawPhone = String(e.phone || '').trim();
+            const phoneCheck = rawPhone ? normalizeAndValidatePhone(rawPhone) : null;
+            staffMembers.push({
+              key: `staff:${shop.id}:${empId}`,
+              name: String(e.fullName || e.name || e.email || 'Staff Member').trim(),
+              phone: rawPhone,
+              normalizedPhone: phoneCheck?.valid ? phoneCheck.normalized : '',
+              email: String(e.email || '').trim(),
+              role: 'staff',
+              tenantId: shop.id,
+              tenantName: shop.name,
+              uid: String(e.userId || e.uid || '').trim(),
+              groupLabel: String(e.role || e.position || 'Staff').trim(),
+            });
+          }
+
+          for (const c of custs) {
+            const custId = String(c.id || '').trim();
+            const rawPhone = String(c.phone || c.whatsappPhone || '').trim();
+            const phoneCheck = rawPhone ? normalizeAndValidatePhone(rawPhone) : null;
+            const groupLabel = String(c.customerGroup || c.category || c.segment || shop.name).trim();
+            customers.push({
+              key: `cust:${shop.id}:${custId}`,
+              name: String(c.fullName || c.name || 'Customer').trim(),
+              phone: rawPhone,
+              normalizedPhone: phoneCheck?.valid ? phoneCheck.normalized : '',
+              email: String(c.email || '').trim(),
+              role: 'customer',
+              tenantId: shop.id,
+              tenantName: shop.name,
+              uid: '',
+              groupLabel,
+            });
+          }
+        }
+      }
+
+      const hasServerEnvToken = Boolean(process.env.PLATFORM_NEXTSMS_API_TOKEN);
+      const smsGateway = {
+        configured: Boolean(platSettings?.platformSmsHasToken) || hasServerEnvToken,
+        enabled: Boolean(platSettings?.platformSmsEnabled) || hasServerEnvToken,
+        senderId: String(platSettings?.platformSmsSenderId || '').trim(),
+        balance: String(platSettings?.platformSmsBalance || '').trim(),
+      };
+
+      res.json({
+        success: true,
+        shops,
+        shopOwners,
+        staffMembers,
+        customers,
+        allUsers,
+        smsGateway,
+      });
+    } catch (err) {
+      if (err instanceof AdminAuthError) {
+        res.status(403).json({ success: false, errorCode: err.errorCode, error: err.diagnosticMessage });
+        return;
+      }
+      if (err instanceof FirestoreAccessError) {
+        res.status(err.firestoreStatus).json({ success: false, errorCode: 'FIRESTORE_DENIED', error: err.firestoreDetail });
+        return;
+      }
+      const msg = err instanceof Error ? err.message : 'Failed to load communication recipients.';
+      if (msg === 'UNAUTHENTICATED') {
+        res.status(401).json({ success: false, errorCode: 'UNAUTHENTICATED', error: 'Authentication required.' });
+        return;
+      }
+      res.status(500).json({ success: false, errorCode: 'ADMIN_COMM_RECIPIENTS_ERROR', error: msg });
+    }
+  });
+
+  app.post('/api/admin/communication/broadcast', async (req: Request, res: Response) => {
+    try {
+      const admin = await requireSuperAdmin(req);
+      const body = (req.body || {}) as {
+        title?: unknown;
+        message?: unknown;
+        channel?: unknown;
+        recipientMethod?: unknown;
+        templateId?: unknown;
+        templateName?: unknown;
+        severity?: unknown;
+        broadcastAllTenants?: unknown;
+        recipients?: unknown;
+        targetTenantIds?: unknown;
+      };
+
+      const title = typeof body.title === 'string' ? body.title.trim().slice(0, 140) : '';
+      const message = typeof body.message === 'string' ? body.message.trim().slice(0, 1200) : '';
+      const channel = body.channel === 'sms' || body.channel === 'in_app' || body.channel === 'both' ? body.channel : null;
+      const validMethods = new Set(Object.keys(RECIPIENT_METHOD_LABELS));
+      const recipientMethod =
+        typeof body.recipientMethod === 'string' && validMethods.has(body.recipientMethod)
+          ? (body.recipientMethod as keyof typeof RECIPIENT_METHOD_LABELS)
+          : 'custom_selection';
+      const severity =
+        body.severity === 'warning' || body.severity === 'urgent' ? body.severity : 'info';
+      const templateId =
+        typeof body.templateId === 'string' && VALID_ID_REGEX.test(body.templateId.trim())
+          ? body.templateId.trim()
+          : '';
+      const templateName = typeof body.templateName === 'string' ? body.templateName.trim().slice(0, 120) : '';
+      const broadcastAllTenants = Boolean(body.broadcastAllTenants);
+
+      if (!title || title.length < 2) {
+        res.status(400).json({ success: false, errorCode: 'INVALID_TITLE', error: 'Message title is required (at least 2 characters).' });
+        return;
+      }
+      if (!message || message.length < 3) {
+        res.status(400).json({ success: false, errorCode: 'INVALID_MESSAGE', error: 'Message content is required (at least 3 characters).' });
+        return;
+      }
+      if (!channel) {
+        res.status(400).json({ success: false, errorCode: 'INVALID_CHANNEL', error: 'Channel must be sms, in_app, or both.' });
+        return;
+      }
+
+      const rawRecipients = Array.isArray(body.recipients) ? body.recipients.slice(0, 500) : [];
+      const seenPhones = new Set<string>();
+      const validSmsTargets: Array<{ phone: string; name: string }> = [];
+      const tenantIdSet = new Set<string>();
+      const sampleLabels: string[] = [];
+
+      for (const item of rawRecipients) {
+        if (!item || typeof item !== 'object') continue;
+        const rec = item as Record<string, unknown>;
+        const name = typeof rec.name === 'string' ? rec.name.trim().slice(0, 80) : '';
+        const tid = typeof rec.tenantId === 'string' ? rec.tenantId.trim() : '';
+        if (tid && VALID_ID_REGEX.test(tid)) {
+          tenantIdSet.add(tid);
+        }
+        const rawPhone =
+          typeof rec.normalizedPhone === 'string' && rec.normalizedPhone.trim()
+            ? rec.normalizedPhone.trim()
+            : typeof rec.phone === 'string'
+              ? rec.phone.trim()
+              : '';
+        if (rawPhone) {
+          const check = normalizeAndValidatePhone(rawPhone);
+          if (check.valid && !seenPhones.has(check.normalized)) {
+            seenPhones.add(check.normalized);
+            validSmsTargets.push({ phone: check.normalized, name: name || check.normalized });
+            if (sampleLabels.length < 15) {
+              sampleLabels.push(name ? `${name} (${check.normalized})` : check.normalized);
+            }
+          }
+        } else if (name && sampleLabels.length < 15) {
+          sampleLabels.push(name);
+        }
+      }
+
+      if (Array.isArray(body.targetTenantIds)) {
+        for (const t of body.targetTenantIds) {
+          if (typeof t === 'string') {
+            const clean = t.trim();
+            if (clean && clean !== 'all' && VALID_ID_REGEX.test(clean)) {
+              tenantIdSet.add(clean);
+            }
+          }
+        }
+      }
+
+      const targetTenantIds = Array.from(tenantIdSet).slice(0, 200);
+      const wantsSms = channel === 'sms' || channel === 'both';
+      const wantsInApp = channel === 'in_app' || channel === 'both';
+
+      if (wantsSms && validSmsTargets.length === 0 && !wantsInApp) {
+        res.status(400).json({
+          success: false,
+          errorCode: 'NO_VALID_PHONES',
+          error: 'No valid phone numbers found among the selected recipients.',
+        });
+        return;
+      }
+      if (wantsInApp && !broadcastAllTenants && targetTenantIds.length === 0 && !wantsSms) {
+        res.status(400).json({
+          success: false,
+          errorCode: 'NO_TARGET_SHOPS',
+          error: 'In-app notifications require at least one registered shop or All Users selection.',
+        });
+        return;
+      }
+
+      // Resolve platform NextSMS credentials strictly server-side if SMS channel selected
+      let nextSmsToken = '';
+      let nextSmsSenderId = '';
+      if (wantsSms && validSmsTargets.length > 0) {
+        const platSettings = (await fetchFirestoreDocAsUser('platformSettings/default', admin.token).catch(() => null)) || {};
+        nextSmsToken = process.env.PLATFORM_NEXTSMS_API_TOKEN || '';
+        if (!nextSmsToken) {
+          const secretDoc = await fetchFirestoreDocAsUser('platformSecrets/nextsms', admin.token).catch(() => null);
+          if (secretDoc) {
+            nextSmsToken = decryptSecret(secretDoc);
+          }
+        }
+        nextSmsSenderId = String(platSettings.platformSmsSenderId || process.env.PLATFORM_NEXTSMS_SENDER_ID || '').trim();
+        if (!nextSmsToken) {
+          res.status(400).json({
+            success: false,
+            errorCode: 'SMS_NOT_CONFIGURED',
+            error: 'Platform NextSMS API token is not configured. Configure it in Platform SMS settings before sending SMS.',
+          });
+          return;
+        }
+        if (!nextSmsSenderId) {
+          res.status(400).json({
+            success: false,
+            errorCode: 'NO_SENDER_ID',
+            error: 'Platform NextSMS Sender ID is not configured. Set an approved Sender ID in Platform SMS settings.',
+          });
+          return;
+        }
+      }
+
+      const logId = makeMultiShopId('comm');
+      const smsEstimate = estimateSmsSegments(message, wantsSms ? validSmsTargets.length : 0);
+
+      let sentCount = 0;
+      let deliveredCount = 0;
+      let failedCount = 0;
+      let pendingCount = 0;
+      const errorSamples: string[] = [];
+
+      // 1. Chunked / batched SMS dispatch via existing NextSMS v2 integration
+      if (wantsSms && validSmsTargets.length > 0) {
+        const smsChunks = chunkArray(validSmsTargets, 8);
+        for (let cIdx = 0; cIdx < smsChunks.length; cIdx += 1) {
+          const chunk = smsChunks[cIdx];
+          const results = await Promise.all(
+            chunk.map((target, tIdx) => {
+              const ref = `${logId}_${cIdx}_${tIdx}`.slice(0, 64);
+              return callNextSmsSendSingle(nextSmsToken, nextSmsSenderId, target.phone, message, ref).then((r) => ({
+                target,
+                result: r,
+              }));
+            })
+          );
+          for (const { target, result } of results) {
+            if (result.ok) {
+              if (result.deliveryStatus === 'delivered') {
+                deliveredCount += 1;
+              } else {
+                sentCount += 1;
+              }
+            } else {
+              failedCount += 1;
+              if (errorSamples.length < 5) {
+                errorSamples.push(`${target.phone}: ${String(result.error || result.errorCode || 'Failed').slice(0, 90)}`);
+              }
+            }
+          }
+        }
+      }
+
+      // 2. Chunked / batched In-App Notification dispatch via existing platformNotifications collection
+      let inAppTenantCount = 0;
+      if (wantsInApp) {
+        const notifTargets = broadcastAllTenants ? ['all'] : targetTenantIds;
+        inAppTenantCount = notifTargets.length;
+        const notifWrites: FirestoreBatchWriteSpec[] = notifTargets.map((tid) => ({
+          docPath: `platformNotifications/${makeMultiShopId('ntf')}`,
+          fields: {
+            title: clampServerStr(title, 140),
+            message: clampServerStr(message, 800),
+            targetTenantId: tid,
+            severity,
+            createdBy: admin.uid,
+          },
+          serverTimestampFields: ['createdAt'],
+        }));
+
+        const writeChunks = chunkArray(notifWrites, 80);
+        for (const chunk of writeChunks) {
+          try {
+            await commitFirestoreBatchAsUser(chunk, admin.token);
+            deliveredCount += chunk.length;
+          } catch (batchErr) {
+            failedCount += chunk.length;
+            if (errorSamples.length < 5) {
+              errorSamples.push(
+                `In-app batch failed: ${batchErr instanceof Error ? batchErr.message.slice(0, 90) : 'Write error'}`
+              );
+            }
+          }
+        }
+      }
+
+      const totalSucceeded = sentCount + deliveredCount;
+      const status: 'sent' | 'delivered' | 'partial' | 'failed' | 'pending' =
+        totalSucceeded === 0 && failedCount > 0
+          ? 'failed'
+          : failedCount > 0 && totalSucceeded > 0
+            ? 'partial'
+            : deliveredCount > 0 && sentCount === 0
+              ? 'delivered'
+              : totalSucceeded > 0
+                ? 'sent'
+                : 'pending';
+
+      const totalRecipients = Math.max(
+        rawRecipients.length,
+        validSmsTargets.length,
+        broadcastAllTenants ? Math.max(1, targetTenantIds.length) : targetTenantIds.length
+      );
+      const adminName = clampServerStr(admin.email.split('@')[0] || 'Super Admin', 120) || 'Super Admin';
+      const errorSummary = clampServerStr(errorSamples.join(' | '), 400);
+
+      // Persist Communication Log + Central Audit Log atomically
+      const auditId = makeMultiShopId('log');
+      const persistWrites: FirestoreBatchWriteSpec[] = [
+        {
+          docPath: `platformCommLogs/${logId}`,
+          fields: {
+            title: clampServerStr(title, 140),
+            message: clampServerStr(message, 1200),
+            templateId: templateId || '',
+            templateName: clampServerStr(templateName, 120),
+            channel,
+            recipientMethod,
+            recipientMethodLabel: RECIPIENT_METHOD_LABELS[recipientMethod],
+            totalRecipients,
+            smsRecipientCount: wantsSms ? validSmsTargets.length : 0,
+            inAppTenantCount,
+            sentCount,
+            deliveredCount,
+            failedCount,
+            pendingCount,
+            estimatedSmsSegments: smsEstimate.totalEstimatedUnits,
+            status,
+            senderUid: admin.uid,
+            senderEmail: clampServerStr(admin.email, 200),
+            senderName: adminName,
+            targetTenantIds: broadcastAllTenants ? ['all'] : targetTenantIds.slice(0, 50),
+            recipientSamples: sampleLabels.slice(0, 15),
+            errorSummary,
+          },
+          serverTimestampFields: ['createdAt', 'updatedAt'],
+        },
+        {
+          docPath: `auditLogs/${auditId}`,
+          fields: {
+            tenantId: '',
+            actorUid: admin.uid,
+            actorEmail: clampServerStr(admin.email, 200),
+            actorName: adminName,
+            action: 'SUPER_ADMIN_COMM_BROADCAST',
+            entityType: 'platformCommLog',
+            entityId: logId,
+            summary: clampServerStr(
+              `Super Admin sent ${channel.toUpperCase()} broadcast "${title}" to ${totalRecipients} recipient(s) via ${RECIPIENT_METHOD_LABELS[recipientMethod]} (status=${status}, ok=${totalSucceeded}, failed=${failedCount}).`,
+              400
+            ),
+            newValue: status,
+          },
+          serverTimestampFields: ['createdAt'],
+        },
+      ];
+
+      await commitFirestoreBatchAsUser(persistWrites, admin.token);
+
+      res.json({
+        success: status !== 'failed',
+        logId,
+        status,
+        totalRecipients,
+        smsRecipientCount: wantsSms ? validSmsTargets.length : 0,
+        inAppTenantCount,
+        sentCount,
+        deliveredCount,
+        failedCount,
+        pendingCount,
+        estimatedSmsSegments: smsEstimate.totalEstimatedUnits,
+        errorSummary,
+      });
+    } catch (err) {
+      if (err instanceof AdminAuthError) {
+        res.status(403).json({ success: false, errorCode: err.errorCode, error: err.diagnosticMessage });
+        return;
+      }
+      if (err instanceof FirestoreAccessError) {
+        res.status(err.firestoreStatus).json({ success: false, errorCode: 'FIRESTORE_DENIED', error: err.firestoreDetail });
+        return;
+      }
+      const msg = err instanceof Error ? err.message : 'Communication broadcast failed.';
+      if (msg === 'UNAUTHENTICATED') {
+        res.status(401).json({ success: false, errorCode: 'UNAUTHENTICATED', error: 'Authentication required.' });
+        return;
+      }
+      res.status(500).json({ success: false, errorCode: 'ADMIN_COMM_BROADCAST_ERROR', error: msg });
+    }
+  });
+
+  // =========================================================================
+  // SUPER ADMIN SUPPORT ACCESS SESSION CONTROL (NO OWNER LOGIN ALERTS; FULL AUDIT)
+  // =========================================================================
+
+  app.post('/api/admin/support-access/start', async (req: Request, res: Response) => {
+    try {
+      const admin = await requireSuperAdmin(req);
+      const body = (req.body || {}) as {
+        tenantId?: unknown;
+        reason?: unknown;
+        restrictedInvestigation?: unknown;
+      };
+      const tenantId = typeof body.tenantId === 'string' ? body.tenantId.trim() : '';
+      const reason = typeof body.reason === 'string' ? body.reason.trim().slice(0, 400) : '';
+      const restrictedInvestigation = Boolean(body.restrictedInvestigation);
+
+      if (!tenantId || !VALID_ID_REGEX.test(tenantId)) {
+        res.status(400).json({ success: false, errorCode: 'INVALID_TENANT_ID', error: 'Valid shop ID is required.' });
+        return;
+      }
+      if (reason.length < 5) {
+        res.status(400).json({ success: false, errorCode: 'INVALID_REASON', error: 'A clear support access reason (at least 5 characters) is required.' });
+        return;
+      }
+
+      const tenantDoc = await fetchFirestoreDocAsUser(`tenants/${tenantId}`, admin.token);
+      if (!tenantDoc) {
+        res.status(404).json({ success: false, errorCode: 'TENANT_NOT_FOUND', error: 'Target shop not found.' });
+        return;
+      }
+
+      const tenantName = clampServerStr(String(tenantDoc.name || tenantId), 120);
+      const adminName = clampServerStr(admin.email.split('@')[0] || 'Super Admin', 120) || 'Super Admin';
+      const sessionId = makeMultiShopId('sup');
+      const auditId = makeMultiShopId('log');
+      const startedIso = new Date().toISOString();
+      const initialAction = clampServerStr(
+        `[${startedIso}] Opened ${tenantName} workspace via authorized Super Admin support session`,
+        220
+      );
+
+      // SECURITY & NOTIFICATION CONTROL:
+      // Authorized Super Admin workspace access is verified server-side via requireSuperAdmin().
+      // ownerNotified is explicitly FALSE and ZERO platformNotifications / login alerts / SMS / emails
+      // are sent to the shop owner. Complete audit trail is recorded in supportAccessLogs & central auditLogs.
+      const writes: FirestoreBatchWriteSpec[] = [
+        {
+          docPath: `supportAccessLogs/${sessionId}`,
+          fields: {
+            superAdminUid: admin.uid,
+            superAdminEmail: clampServerStr(admin.email, 200),
+            superAdminName: adminName,
+            tenantId,
+            tenantName,
+            reason,
+            restrictedInvestigation,
+            ownerNotified: false,
+            authMechanism: 'verified_super_admin_session',
+            actionsSummary: clampServerStr('Authorized Super Admin support session started', 600),
+            actionsPerformed: [initialAction],
+            actionCount: 1,
+          },
+          serverTimestampFields: ['startedAt'],
+        },
+        {
+          docPath: `auditLogs/${auditId}`,
+          fields: {
+            tenantId,
+            actorUid: admin.uid,
+            actorEmail: clampServerStr(admin.email, 200),
+            actorName: adminName,
+            action: 'SUPER_ADMIN_SUPPORT_ENTER',
+            entityType: 'supportAccess',
+            entityId: sessionId,
+            summary: clampServerStr(
+              `Authorized Super Admin (${admin.email}) entered ${tenantName} workspace (owner login alert suppressed). Reason: ${reason}`,
+              400
+            ),
+            newValue: 'verified_super_admin_session',
+          },
+          serverTimestampFields: ['createdAt'],
+        },
+      ];
+
+      await commitFirestoreBatchAsUser(writes, admin.token);
+
+      res.json({
+        success: true,
+        sessionId,
+        tenantId,
+        tenantName,
+        ownerNotified: false,
+        authMechanism: 'verified_super_admin_session',
+        startedAtIso: startedIso,
+      });
+    } catch (err) {
+      if (err instanceof AdminAuthError) {
+        res.status(403).json({ success: false, errorCode: err.errorCode, error: err.diagnosticMessage });
+        return;
+      }
+      if (err instanceof FirestoreAccessError) {
+        res.status(err.firestoreStatus).json({ success: false, errorCode: 'FIRESTORE_DENIED', error: err.firestoreDetail });
+        return;
+      }
+      const msg = err instanceof Error ? err.message : 'Failed to start support access session.';
+      if (msg === 'UNAUTHENTICATED') {
+        res.status(401).json({ success: false, errorCode: 'UNAUTHENTICATED', error: 'Authentication required.' });
+        return;
+      }
+      res.status(500).json({ success: false, errorCode: 'SUPPORT_ACCESS_START_ERROR', error: msg });
+    }
+  });
+
+  app.post('/api/admin/support-access/action', async (req: Request, res: Response) => {
+    try {
+      const admin = await requireSuperAdmin(req);
+      const body = (req.body || {}) as {
+        sessionId?: unknown;
+        actionLabel?: unknown;
+        details?: unknown;
+      };
+      const sessionId = typeof body.sessionId === 'string' ? body.sessionId.trim() : '';
+      const actionLabel = typeof body.actionLabel === 'string' ? body.actionLabel.trim().slice(0, 120) : '';
+      const details = typeof body.details === 'string' ? body.details.trim().slice(0, 180) : '';
+
+      if (!sessionId || !VALID_ID_REGEX.test(sessionId)) {
+        res.status(400).json({ success: false, errorCode: 'INVALID_SESSION_ID', error: 'Valid support session ID is required.' });
+        return;
+      }
+      if (actionLabel.length < 2) {
+        res.status(400).json({ success: false, errorCode: 'INVALID_ACTION', error: 'Action description is required.' });
+        return;
+      }
+
+      const existingSession = await fetchFirestoreDocAsUser(`supportAccessLogs/${sessionId}`, admin.token);
+      if (!existingSession) {
+        res.status(404).json({ success: false, errorCode: 'SESSION_NOT_FOUND', error: 'Support session not found.' });
+        return;
+      }
+
+      const prevActions = Array.isArray(existingSession.actionsPerformed)
+        ? existingSession.actionsPerformed.map((x) => String(x)).filter(Boolean)
+        : [];
+      const entry = clampServerStr(
+        `[${new Date().toISOString()}] ${actionLabel}${details ? ` — ${details}` : ''}`,
+        220
+      );
+      const nextActions = [...prevActions, entry].slice(-40);
+      const nextCount = Number(existingSession.actionCount || prevActions.length) + 1;
+      const summary = clampServerStr(
+        `${nextCount} action(s) recorded. Latest: ${actionLabel}${details ? ` (${details})` : ''}`,
+        600
+      );
+
+      const writes: FirestoreBatchWriteSpec[] = [
+        {
+          docPath: `supportAccessLogs/${sessionId}`,
+          fields: {
+            actionsPerformed: nextActions,
+            actionCount: nextCount,
+            actionsSummary: summary,
+          },
+          updateMaskFields: ['actionsPerformed', 'actionCount', 'actionsSummary'],
+        },
+      ];
+
+      await commitFirestoreBatchAsUser(writes, admin.token);
+      res.json({ success: true, sessionId, actionCount: nextCount });
+    } catch (err) {
+      if (err instanceof AdminAuthError) {
+        res.status(403).json({ success: false, errorCode: err.errorCode, error: err.diagnosticMessage });
+        return;
+      }
+      const msg = err instanceof Error ? err.message : 'Failed to record support session action.';
+      if (msg === 'UNAUTHENTICATED') {
+        res.status(401).json({ success: false, errorCode: 'UNAUTHENTICATED', error: 'Authentication required.' });
+        return;
+      }
+      res.status(500).json({ success: false, errorCode: 'SUPPORT_ACCESS_ACTION_ERROR', error: msg });
+    }
+  });
+
+  app.post('/api/admin/support-access/end', async (req: Request, res: Response) => {
+    try {
+      const admin = await requireSuperAdmin(req);
+      const body = (req.body || {}) as {
+        sessionId?: unknown;
+        actionsSummary?: unknown;
+      };
+      const sessionId = typeof body.sessionId === 'string' ? body.sessionId.trim() : '';
+      if (!sessionId || !VALID_ID_REGEX.test(sessionId)) {
+        res.status(400).json({ success: false, errorCode: 'INVALID_SESSION_ID', error: 'Valid support session ID is required.' });
+        return;
+      }
+
+      const existingSession = await fetchFirestoreDocAsUser(`supportAccessLogs/${sessionId}`, admin.token);
+      if (!existingSession) {
+        res.status(404).json({ success: false, errorCode: 'SESSION_NOT_FOUND', error: 'Support session not found.' });
+        return;
+      }
+
+      const tenantId = String(existingSession.tenantId || '');
+      const tenantName = String(existingSession.tenantName || tenantId);
+      const adminName = clampServerStr(admin.email.split('@')[0] || 'Super Admin', 120) || 'Super Admin';
+      const prevActions = Array.isArray(existingSession.actionsPerformed)
+        ? existingSession.actionsPerformed.map((x) => String(x)).filter(Boolean)
+        : [];
+      const closeEntry = clampServerStr(`[${new Date().toISOString()}] Closed Super Admin support session cleanly`, 220);
+      const nextActions = [...prevActions, closeEntry].slice(-40);
+      const nextCount = Number(existingSession.actionCount || prevActions.length) + 1;
+      const customSummary = typeof body.actionsSummary === 'string' && body.actionsSummary.trim()
+        ? body.actionsSummary.trim()
+        : `Support session on ${tenantName} closed cleanly (${nextCount} action(s) logged).`;
+
+      const auditId = makeMultiShopId('log');
+      const writes: FirestoreBatchWriteSpec[] = [
+        {
+          docPath: `supportAccessLogs/${sessionId}`,
+          fields: {
+            actionsPerformed: nextActions,
+            actionCount: nextCount,
+            actionsSummary: clampServerStr(customSummary, 600),
+          },
+          updateMaskFields: ['endedAt', 'actionsPerformed', 'actionCount', 'actionsSummary'],
+          serverTimestampFields: ['endedAt'],
+        },
+        {
+          docPath: `auditLogs/${auditId}`,
+          fields: {
+            tenantId,
+            actorUid: admin.uid,
+            actorEmail: clampServerStr(admin.email, 200),
+            actorName: adminName,
+            action: 'SUPER_ADMIN_SUPPORT_EXIT',
+            entityType: 'supportAccess',
+            entityId: sessionId,
+            summary: clampServerStr(customSummary, 400),
+            newValue: 'closed',
+          },
+          serverTimestampFields: ['createdAt'],
+        },
+      ];
+
+      await commitFirestoreBatchAsUser(writes, admin.token);
+      res.json({ success: true, sessionId, actionCount: nextCount });
+    } catch (err) {
+      if (err instanceof AdminAuthError) {
+        res.status(403).json({ success: false, errorCode: err.errorCode, error: err.diagnosticMessage });
+        return;
+      }
+      if (err instanceof FirestoreAccessError) {
+        res.status(err.firestoreStatus).json({ success: false, errorCode: 'FIRESTORE_DENIED', error: err.firestoreDetail });
+        return;
+      }
+      const msg = err instanceof Error ? err.message : 'Failed to close support access session.';
+      if (msg === 'UNAUTHENTICATED') {
+        res.status(401).json({ success: false, errorCode: 'UNAUTHENTICATED', error: 'Authentication required.' });
+        return;
+      }
+      res.status(500).json({ success: false, errorCode: 'SUPPORT_ACCESS_END_ERROR', error: msg });
     }
   });
 

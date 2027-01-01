@@ -22,7 +22,9 @@ import {
   isTransientFirestoreError,
   listAuthorizedShopsForUser,
   listMyOwnershipTransferRequests,
+  recordSupportSessionAction,
   resolveLoginIdentifierToEmail,
+  setActiveSupportSessionTracker,
   startSupportAccessSession,
   switchUserActiveTenant,
   syncPhoneLoginIndex,
@@ -102,6 +104,7 @@ interface AuthContextValue {
   supportSession: ActiveSupportSession | null;
   enterSupportAccess: (targetTenant: Tenant, reason: string, restrictedInvestigation: boolean) => Promise<void>;
   exitSupportAccess: () => Promise<void>;
+  recordSupportAction: (actionLabel: string, details?: string) => Promise<void>;
   refreshAccount: () => Promise<void>;
   signInGoogle: () => Promise<void>;
   signInEmail: (email: string, password: string) => Promise<void>;
@@ -767,12 +770,19 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       restrictedInvestigation,
       startedAtIso: new Date().toISOString(),
     });
+    setActiveSupportSessionTracker({ sessionId, tenantId: targetTenant.id });
+  };
+
+  const recordSupportAction = async (actionLabel: string, details?: string) => {
+    if (!supportSession || !isSuperAdmin) return;
+    await recordSupportSessionAction(supportSession.sessionId, actionLabel, details);
   };
 
   const exitSupportAccess = async () => {
     if (!supportSession) return;
     const current = supportSession;
     setSupportSession(null);
+    setActiveSupportSessionTracker(null);
     try {
       await endSupportAccessSession(
         current.sessionId,
@@ -787,6 +797,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     if (supportSession) {
       await exitSupportAccess();
     }
+    setActiveSupportSessionTracker(null);
     await firebaseSignOut(auth);
   };
 
@@ -960,6 +971,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         supportSession,
         enterSupportAccess,
         exitSupportAccess,
+        recordSupportAction,
         refreshAccount,
         signInGoogle,
         signInEmail,
